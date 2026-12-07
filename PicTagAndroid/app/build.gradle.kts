@@ -14,8 +14,8 @@ android {
         applicationId = "com.pictag.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 124
-        versionName = "1.2.4"
+        versionCode = 125
+        versionName = "1.2.5"
 
         ndk {
             // The tagging models and the user's device are 64-bit. Shipping

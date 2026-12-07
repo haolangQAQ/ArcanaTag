@@ -8,6 +8,7 @@ import android.graphics.Paint
 import android.net.Uri
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.pictag.app.data.AiFeatureCodec
 import com.pictag.app.data.AlbumEntity
 import com.pictag.app.data.AlbumMediaCrossRef
 import com.pictag.app.data.AlbumWithItems
@@ -16,6 +17,7 @@ import com.pictag.app.data.AutoTagger
 import com.pictag.app.data.CropNormalizedRect
 import com.pictag.app.data.CropSaveMode
 import com.pictag.app.data.CryptoManager
+import com.pictag.app.data.MediaAiFeatureEntity
 import com.pictag.app.data.MediaEntity
 import com.pictag.app.data.MediaRepository
 import com.pictag.app.data.NaturalSort
@@ -135,18 +137,40 @@ class SeriesRenameCropTest {
                 encryptedName = "s$idx.bin",
                 encryptedThumbName = null,
                 sizeBytes = 1500,
-                width = 1080,
-                height = 1920,
+                width = 1140,
+                height = 1600,
                 durationMs = null,
                 takenAt = baseTime + 50_000_000L + idx * 10_000L,
                 importedAt = baseTime + 50_000_000L,
                 contentHash = "hs$idx",
-                tagsJson = """["白毛","猫耳","连衣裙"]""",
+                tagsJson = """["漫画","白毛","猫耳","连衣裙"]""",
+            )
+        }
+        val aiFeatures = (1..4).associate { idx ->
+            val siglip = FloatArray(512) { d ->
+                when {
+                    d < 256 -> 1f
+                    d in (256 + (idx - 1) * 20) until (256 + idx * 20) -> 0.8f
+                    else -> 0f
+                }
+            }
+            val dino = FloatArray(384) { d ->
+                when {
+                    d < 256 -> 1f
+                    d in (256 + (idx - 1) * 20) until (256 + idx * 20) -> 2.45f
+                    else -> 0f
+                }
+            }
+            (10L + idx) to MediaAiFeatureEntity(
+                mediaId = 10L + idx,
+                siglipVec = AiFeatureCodec.encodeFloat16Vector(siglip),
+                dinov2Vec = AiFeatureCodec.encodeFloat16Vector(dino),
+                stageMask = 35,
             )
         }
 
         val all = listOf(comic1, comic2, alt1, alt2) + seqList
-        val detected = SeriesClusterDetector.detect(all, emptyList(), emptySet())
+        val detected = SeriesClusterDetector.detect(all, emptyList(), emptySet(), aiFeatures)
 
         val filenameCluster = detected.firstOrNull { it.kind == SeriesClusterKind.FILENAME_SERIES }
         assertNotNull(filenameCluster)
@@ -165,6 +189,7 @@ class SeriesRenameCropTest {
             all,
             emptyList(),
             setOf(visualCluster.signature),
+            aiFeatures,
         )
         assertTrue(filtered.none { it.signature == visualCluster.signature })
 
@@ -179,6 +204,7 @@ class SeriesRenameCropTest {
                 ),
             ),
             emptySet(),
+            aiFeatures,
         )
         assertTrue(withAlbum.none { it.kind == SeriesClusterKind.FILENAME_SERIES })
     }

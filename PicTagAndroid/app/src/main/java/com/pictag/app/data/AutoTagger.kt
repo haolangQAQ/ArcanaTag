@@ -159,13 +159,93 @@ private data class JtpTagEntry(
  * - Stage 3 (~279 MB): B3 RedRocket JTP-3 Hydra INT4 (only opens after Stage 2 closes).
  * - Search (~93 MB, on-demand with 30s idle release): Chinese-CLIP Text Q8 + `BertWordPieceTokenizer`.
  */
+internal class ManagedCloseable(
+    private val closeBlock: () -> Unit,
+) {
+    private val lock = Any()
+    private var inFlight = 0
+    private var closeRequested = false
+    private var closed = false
+
+    val isActive: Boolean
+        get() = synchronized(lock) { !closeRequested && !closed }
+
+    val activeCount: Int
+        get() = synchronized(lock) { inFlight }
+
+    val isClosed: Boolean
+        get() = synchronized(lock) { closed }
+
+    fun tryAcquire(): Boolean = synchronized(lock) {
+        if (closeRequested || closed) return false
+        inFlight++
+        true
+    }
+
+    fun releaseUse() {
+        val shouldCloseNow = synchronized(lock) {
+            if (inFlight > 0) inFlight--
+            if (closeRequested && inFlight == 0 && !closed) {
+                closed = true
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldCloseNow) {
+            runCatching { closeBlock() }
+        }
+    }
+
+    fun requestClose() {
+        val shouldCloseNow = synchronized(lock) {
+            if (closed) return
+            closeRequested = true
+            if (inFlight == 0) {
+                closed = true
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldCloseNow) {
+            runCatching { closeBlock() }
+        }
+    }
+
+    inline fun <T> useIfActive(block: () -> T): T? {
+        if (!tryAcquire()) return null
+        return try {
+            block()
+        } finally {
+            releaseUse()
+        }
+    }
+}
+
+internal class ManagedOrtSession(
+    val session: OrtSession,
+    @Suppress("unused") val buffer: ByteBuffer?,
+    val inputName: String,
+) {
+    private val guard = ManagedCloseable { session.close() }
+
+    val isActive: Boolean
+        get() = guard.isActive
+
+    fun requestClose() {
+        guard.requestClose()
+    }
+
+    inline fun <T> useSession(block: (session: OrtSession, inputName: String) -> T): T? =
+        guard.useIfActive { block(session, inputName) }
+}
+
 open class AutoTagger(private val context: Context) {
     private val env: OrtEnvironment by lazy { OrtEnvironment.getEnvironment() }
 
     // Stage 1: Light Group
-    private var wdSession: OrtSession? = null
-    private var wdBuffer: ByteBuffer? = null
-    private var wdInputName: String = ""
+    @Volatile private var wdSlot: ManagedOrtSession? = null
 
     // v2 student_pro_q8 的附加输出（同一次前向即可拿到，供 JTP/门控/美学复用）
     @Volatile private var lastStudentJtp: FloatArray = FloatArray(0)
@@ -173,48 +253,26 @@ open class AutoTagger(private val context: Context) {
     @Volatile private var lastStudentAesthetic: Float = 0f
 
     // Camie v2 可选插件（GPL-3.0，按需加载，用完可释放）
-    private var camieSession: OrtSession? = null
-    private var camieBuffer: ByteBuffer? = null
-    private var camieInputName: String = ""
+    @Volatile private var camieSlot: ManagedOrtSession? = null
     private var camieTagNames: List<String> = emptyList()
     private var camieHeadIndex: IntArray = IntArray(0)
 
-    private var nudeSession: OrtSession? = null
-    private var nudeBuffer: ByteBuffer? = null
-    private var nudeInputName: String = ""
-
-    private var nsfwSession: OrtSession? = null
-    private var nsfwBuffer: ByteBuffer? = null
-    private var nsfwInputName: String = ""
-
-    private var c2Session: OrtSession? = null
-    private var c2Buffer: ByteBuffer? = null
-    private var c2InputName: String = ""
-
-    private var c4Session: OrtSession? = null
-    private var c4Buffer: ByteBuffer? = null
-    private var c4InputName: String = ""
-
+    @Volatile private var nudeSlot: ManagedOrtSession? = null
+    @Volatile private var nsfwSlot: ManagedOrtSession? = null
+    @Volatile private var c2Slot: ManagedOrtSession? = null
+    @Volatile private var c4Slot: ManagedOrtSession? = null
 
     // Stage 2: SigLIP2 Vision
-    private var siglipVisionSession: OrtSession? = null
-    private var siglipVisionBuffer: ByteBuffer? = null
-    private var siglipVisionInputName: String = ""
+    @Volatile private var siglipVisionSlot: ManagedOrtSession? = null
 
     /** B2 新增：DINOv2-Small 384 维视觉/差分塔。 */
-    private var dinoSession: OrtSession? = null
-    private var dinoBuffer: ByteBuffer? = null
-    private var dinoInputName: String = ""
+    @Volatile private var dinoSlot: ManagedOrtSession? = null
 
     // Stage 3: B3 JTP-3 Hydra
-    private var jtpSession: OrtSession? = null
-    private var jtpBuffer: ByteBuffer? = null
-    private var jtpInputName: String = ""
+    @Volatile private var jtpSlot: ManagedOrtSession? = null
 
     // On-Demand Text Search
-    private var siglipTextSession: OrtSession? = null
-    private var siglipTextBuffer: ByteBuffer? = null
-    private var siglipTextInputName: String = ""
+    @Volatile private var siglipTextSlot: ManagedOrtSession? = null
     private var tokenizer: BertWordPieceTokenizer? = null
     private val textQueryCache = LruCache<String, FloatArray>(64)
     private val textReleaseLock = Any()
@@ -241,11 +299,11 @@ open class AutoTagger(private val context: Context) {
     }
 
     /** True only after Stage 1 native ORT sessions actually loaded on device. */
-    open fun supportsAiBackfill(): Boolean = wdSession != null
+    open fun supportsAiBackfill(): Boolean = wdSlot?.isActive == true
 
     @Synchronized
     open fun ensureLoaded(onStatus: (String) -> Unit) {
-        if (wdSession != null) return
+        if (wdSlot?.isActive == true) return
 
         // Enforce 3-stage memory isolation: close heavy Stage 2 / Stage 3 / Search / Depth / Translate first.
         releaseSiglipVisionSession()
@@ -271,21 +329,19 @@ open class AutoTagger(private val context: Context) {
         }
         lastThreads = threads
 
-        wdBuffer = wdMapped
-        wdSession = createSessionFromBuffer(wdMapped, threads, allowAccel = true)
-        wdInputName = wdSession!!.inputNames.first()
+        val wdSessionCreated = createSessionFromBuffer(wdMapped, threads, allowAccel = true)
+        wdSlot = ManagedOrtSession(wdSessionCreated, wdMapped, wdSessionCreated.inputNames.first())
 
         // 其余辅助模型（A3 NudeNet / A6 NSFW / C2 文字检测）改为门控命中后懒加载，
         // 避免点「开始打标」瞬间在原生堆集中分配大量张量工作区导致低内存设备 OOM/闪退。
         c4Mapped?.let { buf ->
             runCatching {
-                c4Buffer = buf
-                c4Session = createPlainSessionFromBuffer(buf, threads)
-                c4InputName = c4Session!!.inputNames.first()
+                val created = createPlainSessionFromBuffer(buf, threads)
+                c4Slot = ManagedOrtSession(created, buf, created.inputNames.first())
             }.onFailure { releaseC4Session() }
         }
 
-        val activeAux = listOfNotNull(c4Session?.let { "C4" }).joinToString("+")
+        val activeAux = listOfNotNull(c4Slot?.takeIf { it.isActive }?.let { "C4" }).joinToString("+")
         modelStatus = "零拷贝内存映射 · Student-Pro v2 (${wdTagNames.size}词条)" +
             (if (activeAux.isNotEmpty()) "+$activeAux" else "") +
             " + 按需辅助模型 · 多视野精细增强"
@@ -306,7 +362,7 @@ open class AutoTagger(private val context: Context) {
 
     @Synchronized
     open fun ensureSiglipVisionOnly(onStatus: (String) -> Unit = {}): Boolean {
-        if (siglipVisionSession != null) return true
+        if (siglipVisionSlot?.isActive == true) return true
         releaseStage1Sessions()
         releaseJtp3Session()
         releaseSiglipTextSession()
@@ -316,9 +372,8 @@ open class AutoTagger(private val context: Context) {
             onStatus("正在加载画面语义索引模型 Chinese-CLIP…")
             val mapped = mapAssetBuffer(ASSET_SIGLIP_VISION, SIGLIP_VISION_SHA256) ?: return false
             val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
-            siglipVisionBuffer = mapped
-            siglipVisionSession = createPlainSessionFromBuffer(mapped, threads)
-            siglipVisionInputName = siglipVisionSession!!.inputNames.first()
+            val created = createPlainSessionFromBuffer(mapped, threads)
+            siglipVisionSlot = ManagedOrtSession(created, mapped, created.inputNames.first())
             true
         } catch (_: Throwable) {
             releaseSiglipVisionSession()
@@ -332,7 +387,7 @@ open class AutoTagger(private val context: Context) {
         return try {
             ensureLoaded(onStatus)
             ensureJtpMetadataLoaded()
-            wdSession != null
+            wdSlot?.isActive == true
         } catch (_: Throwable) {
             false
         }
@@ -340,9 +395,9 @@ open class AutoTagger(private val context: Context) {
 
     @Synchronized
     fun releaseWd14Session() {
-        runCatching { wdSession?.close() }
-        wdSession = null
-        wdBuffer = null
+        val old = wdSlot
+        wdSlot = null
+        old?.requestClose()
     }
 
     @Synchronized
@@ -354,16 +409,23 @@ open class AutoTagger(private val context: Context) {
         releaseC4Session()
     }
 
+    /** 后台打标收到内存告警时仅通知可选辅助模型延迟释放，绝不销毁正在运行的主推理会话。 */
     @Synchronized
-    private fun ensureNudeLoaded(): OrtSession? {
-        nudeSession?.let { return it }
+    fun releaseAuxSessionsOnly() {
+        releaseCamieSession()
+        releaseNudeSession()
+        releaseNsfwSession()
+        releaseC2Session()
+        releaseSiglipTextSession()
+    }
+
+    @Synchronized
+    private fun ensureNudeLoaded(): ManagedOrtSession? {
+        nudeSlot?.takeIf { it.isActive }?.let { return it }
         return runCatching {
             val mapped = mapAssetBuffer(ASSET_NUDE, NUDE_SHA256) ?: return null
-            nudeBuffer = mapped
-            createPlainSessionFromBuffer(mapped, lastThreads).also {
-                nudeSession = it
-                nudeInputName = it.inputNames.first()
-            }
+            val created = createPlainSessionFromBuffer(mapped, lastThreads)
+            ManagedOrtSession(created, mapped, created.inputNames.first()).also { nudeSlot = it }
         }.onFailure {
             AppLogger.e("AutoTagger", "NudeNet 加载失败", it)
             releaseNudeSession()
@@ -371,15 +433,12 @@ open class AutoTagger(private val context: Context) {
     }
 
     @Synchronized
-    private fun ensureNsfwLoaded(): OrtSession? {
-        nsfwSession?.let { return it }
+    private fun ensureNsfwLoaded(): ManagedOrtSession? {
+        nsfwSlot?.takeIf { it.isActive }?.let { return it }
         return runCatching {
             val mapped = mapAssetBuffer(ASSET_A6, A6_SHA256) ?: return null
-            nsfwBuffer = mapped
-            createPlainSessionFromBuffer(mapped, lastThreads).also {
-                nsfwSession = it
-                nsfwInputName = it.inputNames.first()
-            }
+            val created = createPlainSessionFromBuffer(mapped, lastThreads)
+            ManagedOrtSession(created, mapped, created.inputNames.first()).also { nsfwSlot = it }
         }.onFailure {
             AppLogger.e("AutoTagger", "A6 NSFW 加载失败", it)
             releaseNsfwSession()
@@ -387,15 +446,12 @@ open class AutoTagger(private val context: Context) {
     }
 
     @Synchronized
-    private fun ensureC2Loaded(): OrtSession? {
-        c2Session?.let { return it }
+    private fun ensureC2Loaded(): ManagedOrtSession? {
+        c2Slot?.takeIf { it.isActive }?.let { return it }
         return runCatching {
             val mapped = mapAssetBuffer(ASSET_C2, C2_SHA256) ?: return null
-            c2Buffer = mapped
-            createPlainSessionFromBuffer(mapped, lastThreads).also {
-                c2Session = it
-                c2InputName = it.inputNames.first()
-            }
+            val created = createPlainSessionFromBuffer(mapped, lastThreads)
+            ManagedOrtSession(created, mapped, created.inputNames.first()).also { c2Slot = it }
         }.onFailure {
             AppLogger.e("AutoTagger", "C2 文字检测加载失败", it)
             releaseC2Session()
@@ -403,23 +459,23 @@ open class AutoTagger(private val context: Context) {
     }
 
     private fun releaseNudeSession() {
-        runCatching { nudeSession?.close() }
-        nudeSession = null
-        nudeBuffer = null
+        val old = nudeSlot
+        nudeSlot = null
+        old?.requestClose()
     }
 
     @Synchronized
     fun releaseSiglipVisionSession() {
-        runCatching { siglipVisionSession?.close() }
-        siglipVisionSession = null
-        siglipVisionBuffer = null
+        val old = siglipVisionSlot
+        siglipVisionSlot = null
+        old?.requestClose()
     }
 
     @Synchronized
     fun releaseJtp3Session() {
-        runCatching { jtpSession?.close() }
-        jtpSession = null
-        jtpBuffer = null
+        val old = jtpSlot
+        jtpSlot = null
+        old?.requestClose()
     }
 
     @Synchronized
@@ -428,27 +484,27 @@ open class AutoTagger(private val context: Context) {
             pendingTextRelease?.cancel(false)
             pendingTextRelease = null
         }
-        runCatching { siglipTextSession?.close() }
-        siglipTextSession = null
-        siglipTextBuffer = null
+        val old = siglipTextSlot
+        siglipTextSlot = null
+        old?.requestClose()
     }
 
     private fun releaseNsfwSession() {
-        runCatching { nsfwSession?.close() }
-        nsfwSession = null
-        nsfwBuffer = null
+        val old = nsfwSlot
+        nsfwSlot = null
+        old?.requestClose()
     }
 
     private fun releaseC2Session() {
-        runCatching { c2Session?.close() }
-        c2Session = null
-        c2Buffer = null
+        val old = c2Slot
+        c2Slot = null
+        old?.requestClose()
     }
 
     private fun releaseC4Session() {
-        runCatching { c4Session?.close() }
-        c4Session = null
-        c4Buffer = null
+        val old = c4Slot
+        c4Slot = null
+        old?.requestClose()
     }
 
 
@@ -535,40 +591,41 @@ open class AutoTagger(private val context: Context) {
         }
         return try {
             val tok = tokenizer ?: BertWordPieceTokenizer.load(context).also { tokenizer = it }
-            if (siglipTextSession == null) {
+            if (siglipTextSlot?.isActive != true) {
                 val mapped = mapAssetBuffer(ASSET_SIGLIP_TEXT, SIGLIP_TEXT_SHA256) ?: return null
                 val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
-                siglipTextBuffer = mapped
-                siglipTextSession = createPlainSessionFromBuffer(mapped, threads)
-                siglipTextInputName = "input_ids"
+                val created = createPlainSessionFromBuffer(mapped, threads)
+                siglipTextSlot = ManagedOrtSession(created, mapped, "input_ids")
             }
-            val session = siglipTextSession ?: return null
+            val slot = siglipTextSlot ?: return null
             // BERT WordPiece：input_ids + attention_mask 两个 int64 输入，长度固定 52
             val encoded = tok.encode(normalizedKey, BertWordPieceTokenizer.DEFAULT_MAX_LENGTH)
-            val idsTensor = OnnxTensor.createTensor(
-                env,
-                LongBuffer.wrap(encoded.inputIds),
-                longArrayOf(1, encoded.inputIds.size.toLong()),
-            )
-            val maskTensor = OnnxTensor.createTensor(
-                env,
-                LongBuffer.wrap(encoded.attentionMask),
-                longArrayOf(1, encoded.attentionMask.size.toLong()),
-            )
-            val pooled = try {
-                session.run(
-                    mapOf("input_ids" to idsTensor, "attention_mask" to maskTensor),
-                    setOf("text_embeds"),
-                ).use { result ->
-                    val outTensor = result.get("text_embeds").orElse(result.get(0)) as OnnxTensor
-                    val buf = outTensor.floatBuffer
-                    buf.rewind()
-                    FloatArray(buf.remaining()).also { buf.get(it) }
+            val pooled = slot.useSession { session, _ ->
+                val idsTensor = OnnxTensor.createTensor(
+                    env,
+                    LongBuffer.wrap(encoded.inputIds),
+                    longArrayOf(1, encoded.inputIds.size.toLong()),
+                )
+                val maskTensor = OnnxTensor.createTensor(
+                    env,
+                    LongBuffer.wrap(encoded.attentionMask),
+                    longArrayOf(1, encoded.attentionMask.size.toLong()),
+                )
+                try {
+                    session.run(
+                        mapOf("input_ids" to idsTensor, "attention_mask" to maskTensor),
+                        setOf("text_embeds"),
+                    ).use { result ->
+                        val outTensor = result.get("text_embeds").orElse(result.get(0)) as OnnxTensor
+                        val buf = outTensor.floatBuffer
+                        buf.rewind()
+                        FloatArray(buf.remaining()).also { buf.get(it) }
+                    }
+                } finally {
+                    idsTensor.close()
+                    maskTensor.close()
                 }
-            } finally {
-                idsTensor.close()
-                maskTensor.close()
-            }
+            } ?: return null
             val normed = AiFeatureCodec.l2Normalize(pooled)
             textQueryCache.put(normalizedKey, normed)
             scheduleTextSessionIdleRelease()
@@ -790,6 +847,7 @@ open class AutoTagger(private val context: Context) {
 
         try {
             for (index in sampleTimesMs.indices) {
+                if (Thread.currentThread().isInterrupted) throw InterruptedException("打标已取消")
                 val baseFrac = 0.05f + 0.78f * index / sampleTimesMs.size
                 onStage("读取动图关键帧 ${index + 1}/${sampleTimesMs.size}…", baseFrac)
                 val frame = decodeGifFrameAt(file, sampleTimesMs[index], 640) ?: continue
@@ -853,6 +911,7 @@ open class AutoTagger(private val context: Context) {
                     if (bestFrameBitmap == null || energy > bestFrameEnergy) {
                         bestFrameEnergy = energy
                         bestFrameProbs = wdProbs
+                        bestAesthetic = lastStudentAesthetic
                         bestFrameBitmap?.recycle()
                         bestFrameBitmap = limited.copy(Bitmap.Config.ARGB_8888, false)
                     }
@@ -867,7 +926,9 @@ open class AutoTagger(private val context: Context) {
             val c2Result = runC2TextDetector(rep)
             bestTextRatio = c2Result.textRatio
             bestFace = runC4AnimeFace(rep)
-            bestAesthetic = studentAestheticOf(rep)
+            if (bestAesthetic <= 0f) {
+                bestAesthetic = studentAestheticOf(rep)
+            }
             bestFrameBlockHash = AiFeatureCodec.computeBlockSignature(rep, c2Result.cellBoxes)
             repJpeg = runCatching {
                 val thumb256 = Bitmap.createScaledBitmap(rep, 256, 256, true)
@@ -970,7 +1031,7 @@ open class AutoTagger(private val context: Context) {
 
     /** Stage 2: Extract 768-dim Float16 SigLIP2 vector from a cached 256px representative JPEG frame. */
     open fun extractSiglipForEncodedFrame(encodedBytes: ByteArray): ByteArray? {
-        if (siglipVisionSession == null || encodedBytes.isEmpty()) return null
+        if (siglipVisionSlot?.isActive != true || encodedBytes.isEmpty()) return null
         val decoded = BitmapFactory.decodeByteArray(encodedBytes, 0, encodedBytes.size) ?: return null
         return try {
             runSiglipVision(decoded)?.let { AiFeatureCodec.encodeFloat16Vector(it, normalizeFirst = true) }
@@ -982,16 +1043,15 @@ open class AutoTagger(private val context: Context) {
     /** B2：按需加载 DINOv2-Small（384 维），不占用语义塔的会话。 */
     @Synchronized
     open fun ensureDinoVisionOnly(onStatus: (String) -> Unit = {}): Boolean {
-        if (dinoSession != null) return true
+        if (dinoSlot?.isActive == true) return true
         runCatching { DepthEstimator.releaseSession() }
         runCatching { MarianTranslator.release() }
         return try {
             onStatus("正在加载视觉/差分特征模型 DINOv2…")
             val mapped = mapAssetBuffer(ASSET_DINOV2, DINOV2_SHA256) ?: return false
             val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
-            dinoBuffer = mapped
-            dinoSession = createPlainSessionFromBuffer(mapped, threads)
-            dinoInputName = dinoSession!!.inputNames.first()
+            val created = createPlainSessionFromBuffer(mapped, threads)
+            dinoSlot = ManagedOrtSession(created, mapped, created.inputNames.first())
             true
         } catch (_: Throwable) {
             releaseDinoSession()
@@ -1001,14 +1061,14 @@ open class AutoTagger(private val context: Context) {
 
     @Synchronized
     fun releaseDinoSession() {
-        runCatching { dinoSession?.close() }
-        dinoSession = null
-        dinoBuffer = null
+        val old = dinoSlot
+        dinoSlot = null
+        old?.requestClose()
     }
 
     /** B2：提取 384 维 DINOv2 视觉/差分向量（Float16）。 */
     open fun extractDinoForImage(file: File): ByteArray? {
-        if (dinoSession == null) return null
+        if (dinoSlot?.isActive != true) return null
         val gifInfo = GifHeaderParser.inspect(file)
         val decoded = if (gifInfo.isGif) {
             decodeGifFrameAt(file, (gifInfo.totalDurationMs * 0.45f).toInt(), 1024)
@@ -1024,7 +1084,7 @@ open class AutoTagger(private val context: Context) {
 
     /** Stage 2: Extract 512-dim Float16 semantic (Chinese-CLIP) vector from image file. */
     open fun extractSiglipForImage(file: File): ByteArray? {
-        if (siglipVisionSession == null) return null
+        if (siglipVisionSlot?.isActive != true) return null
         val gifInfo = GifHeaderParser.inspect(file)
         val decoded = if (gifInfo.isGif) {
             decodeGifFrameAt(file, (gifInfo.totalDurationMs * 0.45f).toInt(), 1024)
@@ -1040,7 +1100,7 @@ open class AutoTagger(private val context: Context) {
 
     /** Stage 2: Extract 768-dim Float16 SigLIP2 vector from midpoint video frame. */
     open fun extractSiglipForVideo(file: File, fallbackDurationMs: Long?): ByteArray? {
-        if (siglipVisionSession == null) return null
+        if (siglipVisionSlot?.isActive != true) return null
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(file.absolutePath)
@@ -1053,7 +1113,7 @@ open class AutoTagger(private val context: Context) {
     }
 
     open fun extractSiglipForVideoUri(uri: Uri, fallbackDurationMs: Long?): ByteArray? {
-        if (siglipVisionSession == null) return null
+        if (siglipVisionSlot?.isActive != true) return null
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(context, uri)
@@ -1066,7 +1126,7 @@ open class AutoTagger(private val context: Context) {
     }
 
     open fun extractSiglipForVideoDataSource(dataSource: MediaDataSource, fallbackDurationMs: Long?): ByteArray? {
-        if (siglipVisionSession == null) return null
+        if (siglipVisionSlot?.isActive != true) return null
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(dataSource)
@@ -1103,7 +1163,7 @@ open class AutoTagger(private val context: Context) {
         existingFeature: MediaAiFeatureEntity?,
         existingIsR18: Boolean,
     ): JtpStageOutput? {
-        if (wdSession == null) ensureLoaded {}
+        if (wdSlot?.isActive != true) ensureLoaded {}
         val gifInfo = GifHeaderParser.inspect(file)
         val decoded = if (gifInfo.isGif) {
             decodeGifFrameAt(file, (gifInfo.totalDurationMs * 0.45f).toInt(), 1536)
@@ -1243,6 +1303,7 @@ open class AutoTagger(private val context: Context) {
         var repJpeg: ByteArray? = null
         try {
             for (index in frameTimes.indices) {
+                if (Thread.currentThread().isInterrupted) throw InterruptedException("打标已取消")
                 val timeUs = frameTimes[index]
                 val base = 0.05f + 0.80f * index / frameTimes.size
                 onStage("读取视频关键帧 ${index + 1}/${frameTimes.size}…", base)
@@ -1309,6 +1370,7 @@ open class AutoTagger(private val context: Context) {
                     if (bestFrameBitmap == null || energy > bestFrameEnergy) {
                         bestFrameEnergy = energy
                         bestFrameProbs = wdProbs
+                        bestAesthetic = lastStudentAesthetic
                         bestFrameBitmap?.recycle()
                         bestFrameBitmap = limited.copy(Bitmap.Config.ARGB_8888, false)
                     }
@@ -1334,7 +1396,9 @@ open class AutoTagger(private val context: Context) {
 
             bestFrameBitmap?.let { rep ->
                 onStage("提取视频封面特征与画质评分…", 0.90f)
-                bestAesthetic = studentAestheticOf(rep)
+                if (bestAesthetic <= 0f) {
+                    bestAesthetic = studentAestheticOf(rep)
+                }
                 bestFace = runC4AnimeFace(rep)
                 bestFrameBlockHash = AiFeatureCodec.computeBlockSignature(rep, emptyList())
                 repJpeg = runCatching {
@@ -1695,100 +1759,102 @@ open class AutoTagger(private val context: Context) {
         bitmap: Bitmap,
         includeAll: Boolean = false,
     ): Pair<FloatArray, Map<String, Float>> {
-        val session = wdSession ?: throw IllegalStateException("ConvNeXt v3 未加载")
+        val slot = wdSlot ?: throw IllegalStateException("ConvNeXt v3 未加载")
         val input = wdConvNextInput(bitmap)
-        val tensor = OnnxTensor.createTensor(
-            env,
-            FloatBuffer.wrap(input),
-            longArrayOf(1, 3, 448, 448),
-        )
-        try {
-            val flat = session.run(mapOf(wdInputName to tensor)).use { result ->
-                // v2 四输出：0=danbooru_probs 1=jtp_probs 2=aesthetic_score 3=gate_probs
-                if (result.size() >= 4) {
-                    (result.get(1) as? OnnxTensor)?.let { t ->
-                        t.floatBuffer.rewind()
-                        val buf = FloatArray(t.floatBuffer.remaining())
-                        t.floatBuffer.get(buf)
-                        lastStudentJtp = buf
+        val flat = slot.useSession { session, inputName ->
+            val tensor = OnnxTensor.createTensor(
+                env,
+                FloatBuffer.wrap(input),
+                longArrayOf(1, 3, 448, 448),
+            )
+            try {
+                session.run(mapOf(inputName to tensor)).use { result ->
+                    // v2 四输出：0=danbooru_probs 1=jtp_probs 2=aesthetic_score 3=gate_probs
+                    if (result.size() >= 4) {
+                        (result.get(1) as? OnnxTensor)?.let { t ->
+                            t.floatBuffer.rewind()
+                            val buf = FloatArray(t.floatBuffer.remaining())
+                            t.floatBuffer.get(buf)
+                            lastStudentJtp = buf
+                        }
+                        (result.get(2) as? OnnxTensor)?.let { t ->
+                            t.floatBuffer.rewind()
+                            if (t.floatBuffer.remaining() > 0) lastStudentAesthetic = t.floatBuffer.get(0)
+                        }
+                        (result.get(3) as? OnnxTensor)?.let { t ->
+                            t.floatBuffer.rewind()
+                            val buf = FloatArray(t.floatBuffer.remaining())
+                            t.floatBuffer.get(buf)
+                            lastStudentGate = buf
+                        }
                     }
-                    (result.get(2) as? OnnxTensor)?.let { t ->
-                        t.floatBuffer.rewind()
-                        if (t.floatBuffer.remaining() > 0) lastStudentAesthetic = t.floatBuffer.get(0)
-                    }
-                    (result.get(3) as? OnnxTensor)?.let { t ->
-                        t.floatBuffer.rewind()
-                        val buf = FloatArray(t.floatBuffer.remaining())
-                        t.floatBuffer.get(buf)
-                        lastStudentGate = buf
-                    }
+                    val output = result.get(0) as OnnxTensor
+                    val buffer = output.floatBuffer
+                    buffer.rewind()
+                    FloatArray(buffer.remaining()).also { buffer.get(it) }
                 }
-                val output = result.get(0) as OnnxTensor
-                val buffer = output.floatBuffer
-                buffer.rewind()
-                FloatArray(buffer.remaining()).also { buffer.get(it) }
+            } finally {
+                tensor.close()
             }
-            if (flat.size != wdTagNames.size) {
-                throw IllegalStateException("ConvNeXt v3 输出 ${flat.size} 与词表 ${wdTagNames.size} 不一致")
-            }
-            var rawMin = Float.MAX_VALUE
-            var rawMax = -Float.MAX_VALUE
-            var rawSum = 0.0
-            var rawHigh = 0
-            for (value in flat) {
-                if (value < rawMin) rawMin = value
-                if (value > rawMax) rawMax = value
-                rawSum += value
-                if (value > 0.35f) rawHigh++
-            }
-            val rawMean = rawSum / flat.size
-            val needsSigmoid = rawMin < -0.01f || rawMax > 1.01f
-            if (needsSigmoid) {
-                for (index in flat.indices) {
-                    flat[index] = (1.0 / (1.0 + exp(-flat[index].toDouble()))).toFloat()
-                }
-            } else {
-                for (index in flat.indices) {
-                    flat[index] = flat[index].coerceIn(0f, 1f)
-                }
-            }
-            if (includeAll) {
-                lastRawStats = String.format(
-                    java.util.Locale.US,
-                    "min=%.4f max=%.4f mean=%.6f high(>0.35)=%d sigmoid=%s",
-                    rawMin,
-                    rawMax,
-                    rawMean,
-                    rawHigh,
-                    needsSigmoid,
-                )
-            } else {
-                var scoreSum = 0.0
-                for (value in flat) scoreSum += value
-                val scoreMean = scoreSum / flat.size
-                if (scoreMean.isNaN() || scoreMean > 0.12) {
-                    throw IllegalStateException(
-                        "识别输出异常（平均分 " +
-                            String.format(java.util.Locale.US, "%.4f", scoreMean) +
-                            "），请到设置 → 模型诊断查看详细数据。",
-                    )
-                }
-            }
-            val scores = HashMap<String, Float>()
-            if (includeAll) {
-                for (index in wdTagNames.indices) {
-                    scores[wdTagNames[index]] = flat[index]
-                }
-            } else {
-                for (name in catalog!!.scoreNames()) {
-                    val index = wdTagIndex[name] ?: continue
-                    scores[name] = flat[index]
-                }
-            }
-            return flat to scores
-        } finally {
-            tensor.close()
+        } ?: throw InterruptedException("ConvNeXt v3 会话已关闭")
+        if (flat.size != wdTagNames.size) {
+            throw IllegalStateException("ConvNeXt v3 输出 ${flat.size} 与词表 ${wdTagNames.size} 不一致")
         }
+        var rawMin = Float.MAX_VALUE
+        var rawMax = -Float.MAX_VALUE
+        var rawSum = 0.0
+        var rawHigh = 0
+        for (value in flat) {
+            if (value < rawMin) rawMin = value
+            if (value > rawMax) rawMax = value
+            rawSum += value
+            if (value > 0.35f) rawHigh++
+        }
+        val rawMean = rawSum / flat.size
+        val needsSigmoid = rawMin < -0.01f || rawMax > 1.01f
+        if (needsSigmoid) {
+            for (index in flat.indices) {
+                flat[index] = (1.0 / (1.0 + exp(-flat[index].toDouble()))).toFloat()
+            }
+        } else {
+            for (index in flat.indices) {
+                flat[index] = flat[index].coerceIn(0f, 1f)
+            }
+        }
+        if (includeAll) {
+            lastRawStats = String.format(
+                java.util.Locale.US,
+                "min=%.4f max=%.4f mean=%.6f high(>0.35)=%d sigmoid=%s",
+                rawMin,
+                rawMax,
+                rawMean,
+                rawHigh,
+                needsSigmoid,
+            )
+        } else {
+            var scoreSum = 0.0
+            for (value in flat) scoreSum += value
+            val scoreMean = scoreSum / flat.size
+            if (scoreMean.isNaN() || scoreMean > 0.12) {
+                throw IllegalStateException(
+                    "识别输出异常（平均分 " +
+                        String.format(java.util.Locale.US, "%.4f", scoreMean) +
+                        "），请到设置 → 模型诊断查看详细数据。",
+                )
+            }
+        }
+        val scores = HashMap<String, Float>()
+        if (includeAll) {
+            for (index in wdTagNames.indices) {
+                scores[wdTagNames[index]] = flat[index]
+            }
+        } else {
+            for (name in catalog!!.scoreNames()) {
+                val index = wdTagIndex[name] ?: continue
+                scores[name] = flat[index]
+            }
+        }
+        return flat to scores
     }
 
     /** 三档路由：16G+ 全量融合；8G/12G 默认只在疑难样本上触发，开启串行高精后 100% 触发。 */
@@ -1804,8 +1870,9 @@ open class AutoTagger(private val context: Context) {
     }
 
     /** Camie v2 词表：pruned_index 必须连续，danbooru_head_index 用于把结果映射回学生词表。 */
+    @Synchronized
     private fun ensureCamieLoaded(): Boolean {
-        if (camieSession != null) return true
+        if (camieSlot?.isActive == true) return true
         return try {
             if (camieTagNames.isEmpty()) {
                 val bytes = readVerifiedAssetBytes(ASSET_CAMIE_TAGS, CAMIE_TAGS_SHA256) ?: return false
@@ -1825,9 +1892,8 @@ open class AutoTagger(private val context: Context) {
             }
             val mapped = mapAssetBuffer(ASSET_CAMIE, CAMIE_SHA256) ?: return false
             val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, 3)
-            camieBuffer = mapped
-            camieSession = createPlainSessionFromBuffer(mapped, threads)
-            camieInputName = camieSession!!.inputNames.first()
+            val created = createPlainSessionFromBuffer(mapped, threads)
+            camieSlot = ManagedOrtSession(created, mapped, created.inputNames.first())
             true
         } catch (_: Throwable) {
             releaseCamieSession()
@@ -1836,9 +1902,9 @@ open class AutoTagger(private val context: Context) {
     }
 
     internal fun releaseCamieSession() {
-        runCatching { camieSession?.close() }
-        camieSession = null
-        camieBuffer = null
+        val old = camieSlot
+        camieSlot = null
+        old?.requestClose()
     }
 
     /** 512x512、(124,116,104) 填底、ImageNet 归一化、NCHW（与 model_io_contract 一致）。 */
@@ -1882,29 +1948,33 @@ open class AutoTagger(private val context: Context) {
     /** 返回已 sigmoid 的 refined_predictions（长度 = camie 词表大小）。 */
     internal fun runCamie(bitmap: Bitmap): FloatArray? {
         if (!ensureCamieLoaded()) return null
-        val session = camieSession ?: return null
+        val slot = camieSlot ?: return null
         val input = camieInput(bitmap)
-        val tensor = OnnxTensor.createTensor(
-            env,
-            FloatBuffer.wrap(input),
-            longArrayOf(1, 3, CAMIE_SIZE.toLong(), CAMIE_SIZE.toLong()),
-        )
         return try {
-            session.run(mapOf(camieInputName to tensor)).use { result ->
-                val out = result.get(1) as OnnxTensor // refined_predictions
-                val buf = out.floatBuffer
-                buf.rewind()
-                val logits = FloatArray(buf.remaining())
-                buf.get(logits)
-                for (i in logits.indices) {
-                    logits[i] = (1.0 / (1.0 + exp(-logits[i].toDouble()))).toFloat()
+            slot.useSession { session, inputName ->
+                val tensor = OnnxTensor.createTensor(
+                    env,
+                    FloatBuffer.wrap(input),
+                    longArrayOf(1, 3, CAMIE_SIZE.toLong(), CAMIE_SIZE.toLong()),
+                )
+                try {
+                    session.run(mapOf(inputName to tensor)).use { result ->
+                        val out = result.get(1) as OnnxTensor // refined_predictions
+                        val buf = out.floatBuffer
+                        buf.rewind()
+                        val logits = FloatArray(buf.remaining())
+                        buf.get(logits)
+                        for (i in logits.indices) {
+                            logits[i] = (1.0 / (1.0 + exp(-logits[i].toDouble()))).toFloat()
+                        }
+                        logits
+                    }
+                } finally {
+                    tensor.close()
                 }
-                logits
             }
         } catch (_: Throwable) {
             null
-        } finally {
-            tensor.close()
         }
     }
 
@@ -1953,24 +2023,26 @@ open class AutoTagger(private val context: Context) {
     }
 
     private fun runNudeDetections(bitmap: Bitmap): NudeDetections {
-        val session = ensureNudeLoaded() ?: return NudeDetections()
+        val slot = ensureNudeLoaded() ?: return NudeDetections()
         val input = topLeftSquareInput(bitmap, NUDE_SIZE, Color.BLACK)
-        val tensor = OnnxTensor.createTensor(
-            env,
-            FloatBuffer.wrap(input),
-            longArrayOf(1, 3, NUDE_SIZE.toLong(), NUDE_SIZE.toLong()),
-        )
-        try {
-            val flat = session.run(mapOf(nudeInputName to tensor)).use { result ->
-                val output = result.get(0) as OnnxTensor
-                val buffer = output.floatBuffer
-                buffer.rewind()
-                FloatArray(buffer.remaining()).also { buffer.get(it) }
+        val flat = slot.useSession { session, inputName ->
+            val tensor = OnnxTensor.createTensor(
+                env,
+                FloatBuffer.wrap(input),
+                longArrayOf(1, 3, NUDE_SIZE.toLong(), NUDE_SIZE.toLong()),
+            )
+            try {
+                session.run(mapOf(inputName to tensor)).use { result ->
+                    val output = result.get(0) as OnnxTensor
+                    val buffer = output.floatBuffer
+                    buffer.rewind()
+                    FloatArray(buffer.remaining()).also { buffer.get(it) }
+                }
+            } finally {
+                tensor.close()
             }
-            return parseNudeOutput(flat)
-        } finally {
-            tensor.close()
-        }
+        } ?: return NudeDetections()
+        return parseNudeOutput(flat)
     }
 
     /** 解析 NudeNet 输出 [22, anchors]（按类连续布局），供单测直接喂合成张量。 */
@@ -2023,7 +2095,7 @@ open class AutoTagger(private val context: Context) {
 
     /** A6: GantMan NSFW MobileNetV2 (drawings/hentai/neutral/porn/sexy), returns hentai + porn. */
     private fun runNsfwMobileNet(bitmap: Bitmap): Float {
-        val session = ensureNsfwLoaded() ?: return 0f
+        val slot = ensureNsfwLoaded() ?: return 0f
         return runCatching {
             bitmap.density = Bitmap.DENSITY_NONE
             val scaled = Bitmap.createScaledBitmap(bitmap, 224, 224, true)
@@ -2038,24 +2110,26 @@ open class AutoTagger(private val context: Context) {
                 data[off++] = ((px ushr 8) and 0xFF) / 255f
                 data[off++] = (px and 0xFF) / 255f
             }
-            val tensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(data), longArrayOf(1, 224, 224, 3))
-            try {
-                val out = session.run(mapOf(nsfwInputName to tensor)).use { res ->
-                    val t = res.get(0) as OnnxTensor
-                    val buf = t.floatBuffer
-                    buf.rewind()
-                    FloatArray(buf.remaining()).also { buf.get(it) }
+            val out = slot.useSession { session, inputName ->
+                val tensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(data), longArrayOf(1, 224, 224, 3))
+                try {
+                    session.run(mapOf(inputName to tensor)).use { res ->
+                        val t = res.get(0) as OnnxTensor
+                        val buf = t.floatBuffer
+                        buf.rewind()
+                        FloatArray(buf.remaining()).also { buf.get(it) }
+                    }
+                } finally {
+                    tensor.close()
                 }
-                if (out.size >= 5) (out[1] + out[3]).coerceIn(0f, 1f) else 0f
-            } finally {
-                tensor.close()
-            }
+            } ?: return@runCatching 0f
+            if (out.size >= 5) (out[1] + out[3]).coerceIn(0f, 1f) else 0f
         }.getOrDefault(0f)
     }
 
     /** C2: DBNet ResNet18 text/bubble probability map -> global text ratio + 4x4 bubble cell boxes. */
     private fun runC2TextDetector(bitmap: Bitmap): C2TextResult {
-        val session = ensureC2Loaded() ?: return C2TextResult()
+        val slot = ensureC2Loaded() ?: return C2TextResult()
         return runCatching {
             bitmap.density = Bitmap.DENSITY_NONE
             val size = 640
@@ -2075,148 +2149,152 @@ open class AutoTagger(private val context: Context) {
                 data[plane + i] = (g - 116.28f) / 57.12f
                 data[plane * 2 + i] = (b - 103.53f) / 57.375f
             }
-            val tensor = OnnxTensor.createTensor(
-                env,
-                FloatBuffer.wrap(data),
-                longArrayOf(1, 3, size.toLong(), size.toLong()),
-            )
-            try {
-                val map = session.run(mapOf(c2InputName to tensor)).use { res ->
-                    val t = res.get(0) as OnnxTensor
-                    val buf = t.floatBuffer
-                    buf.rewind()
-                    FloatArray(buf.remaining()).also { buf.get(it) }
-                }
-                if (map.size < plane) return@runCatching C2TextResult()
-                var hitTotal = 0
-                val cellHits = IntArray(16)
-                val cellSize = size / 4 // 160
-                for (y in 0 until size) {
-                    val by = y / cellSize
-                    val row = y * size
-                    for (x in 0 until size) {
-                        if (map[row + x] > 0.30f) {
-                            hitTotal++
-                            cellHits[by * 4 + (x / cellSize)]++
-                        }
-                    }
-                }
-                val cellPixels = (cellSize * cellSize).toFloat()
-                val boxes = ArrayList<RectF>()
-                for (c in 0 until 16) {
-                    if (cellHits[c] / cellPixels >= 0.16f) {
-                        val bx = c % 4
-                        val by = c / 4
-                        boxes += RectF(bx * 0.25f, by * 0.25f, (bx + 1) * 0.25f, (by + 1) * 0.25f)
-                    }
-                }
-                C2TextResult(
-                    textRatio = (hitTotal.toFloat() / plane).coerceIn(0f, 1f),
-                    cellBoxes = boxes,
+            val map = slot.useSession { session, inputName ->
+                val tensor = OnnxTensor.createTensor(
+                    env,
+                    FloatBuffer.wrap(data),
+                    longArrayOf(1, 3, size.toLong(), size.toLong()),
                 )
-            } finally {
-                tensor.close()
+                try {
+                    session.run(mapOf(inputName to tensor)).use { res ->
+                        val t = res.get(0) as OnnxTensor
+                        val buf = t.floatBuffer
+                        buf.rewind()
+                        FloatArray(buf.remaining()).also { buf.get(it) }
+                    }
+                } finally {
+                    tensor.close()
+                }
+            } ?: return@runCatching C2TextResult()
+            if (map.size < plane) return@runCatching C2TextResult()
+            var hitTotal = 0
+            val cellHits = IntArray(16)
+            val cellSize = size / 4 // 160
+            for (y in 0 until size) {
+                val by = y / cellSize
+                val row = y * size
+                for (x in 0 until size) {
+                    if (map[row + x] > 0.30f) {
+                        hitTotal++
+                        cellHits[by * 4 + (x / cellSize)]++
+                    }
+                }
             }
+            val cellPixels = (cellSize * cellSize).toFloat()
+            val boxes = ArrayList<RectF>()
+            for (c in 0 until 16) {
+                if (cellHits[c] / cellPixels >= 0.16f) {
+                    val bx = c % 4
+                    val by = c / 4
+                    boxes += RectF(bx * 0.25f, by * 0.25f, (bx + 1) * 0.25f, (by + 1) * 0.25f)
+                }
+            }
+            C2TextResult(
+                textRatio = (hitTotal.toFloat() / plane).coerceIn(0f, 1f),
+                cellBoxes = boxes,
+            )
         }.getOrDefault(C2TextResult())
     }
 
     /** C4: YOLOv8n anime face detection with NMS and normalized focal center/box output. */
     private fun runC4AnimeFace(bitmap: Bitmap): C4FaceResult {
-        val session = c4Session ?: return C4FaceResult()
+        val slot = c4Slot ?: return C4FaceResult()
         return runCatching {
             val origW = bitmap.width.coerceAtLeast(1)
             val origH = bitmap.height.coerceAtLeast(1)
             val side = maxOf(origW, origH).toFloat()
             val input = topLeftSquareInput(bitmap, 640, Color.rgb(114, 114, 114))
-            val tensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(input), longArrayOf(1, 3, 640, 640))
-            try {
-                var shape: LongArray = longArrayOf()
-                val flat = session.run(mapOf(c4InputName to tensor)).use { res ->
-                    val t = res.get(0) as OnnxTensor
-                    shape = t.info.shape
-                    val buf = t.floatBuffer
-                    buf.rewind()
-                    FloatArray(buf.remaining()).also { buf.get(it) }
-                }
-                val rowsFirst = shape.size >= 3 && shape[1] == 5L
-                val anchors = if (rowsFirst) (flat.size / 5) else (flat.size / 5)
-                if (anchors <= 0) return@runCatching C4FaceResult()
-
-                data class Det(val x1: Float, val y1: Float, val x2: Float, val y2: Float, val score: Float)
-                val candidates = ArrayList<Det>(16)
-                for (a in 0 until anchors) {
-                    val cx: Float
-                    val cy: Float
-                    val bw: Float
-                    val bh: Float
-                    val score: Float
-                    if (rowsFirst) {
-                        cx = flat[a]
-                        cy = flat[anchors + a]
-                        bw = flat[2 * anchors + a]
-                        bh = flat[3 * anchors + a]
-                        score = flat[4 * anchors + a]
-                    } else {
-                        val base = a * 5
-                        cx = flat[base]
-                        cy = flat[base + 1]
-                        bw = flat[base + 2]
-                        bh = flat[base + 3]
-                        score = flat[base + 4]
+            var shape: LongArray = longArrayOf()
+            val flat = slot.useSession { session, inputName ->
+                val tensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(input), longArrayOf(1, 3, 640, 640))
+                try {
+                    session.run(mapOf(inputName to tensor)).use { res ->
+                        val t = res.get(0) as OnnxTensor
+                        shape = t.info.shape
+                        val buf = t.floatBuffer
+                        buf.rewind()
+                        FloatArray(buf.remaining()).also { buf.get(it) }
                     }
-                    if (score < 0.32f || bw <= 2f || bh <= 2f) continue
-                    val scale = side / 640f
-                    val x1 = ((cx - bw * 0.5f) * scale / origW).coerceIn(0f, 1f)
-                    val y1 = ((cy - bh * 0.5f) * scale / origH).coerceIn(0f, 1f)
-                    val x2 = ((cx + bw * 0.5f) * scale / origW).coerceIn(0f, 1f)
-                    val y2 = ((cy + bh * 0.5f) * scale / origH).coerceIn(0f, 1f)
-                    if (x2 > x1 + 0.01f && y2 > y1 + 0.01f) {
-                        candidates += Det(x1, y1, x2, y2, score)
-                    }
+                } finally {
+                    tensor.close()
                 }
-                if (candidates.isEmpty()) return@runCatching C4FaceResult()
-                candidates.sortByDescending { it.score }
+            } ?: return@runCatching C4FaceResult()
+            val rowsFirst = shape.size >= 3 && shape[1] == 5L
+            val anchors = if (rowsFirst) (flat.size / 5) else (flat.size / 5)
+            if (anchors <= 0) return@runCatching C4FaceResult()
 
-                val kept = ArrayList<Det>(candidates.size)
-                for (det in candidates) {
-                    var overlaps = false
-                    for (prev in kept) {
-                        val ix1 = maxOf(det.x1, prev.x1)
-                        val iy1 = maxOf(det.y1, prev.y1)
-                        val ix2 = minOf(det.x2, prev.x2)
-                        val iy2 = minOf(det.y2, prev.y2)
-                        val inter = maxOf(0f, ix2 - ix1) * maxOf(0f, iy2 - iy1)
-                        val union = (det.x2 - det.x1) * (det.y2 - det.y1) +
-                            (prev.x2 - prev.x1) * (prev.y2 - prev.y1) - inter
-                        if (union > 0f && inter / union > 0.45f) {
-                            overlaps = true
-                            break
-                        }
-                    }
-                    if (!overlaps) kept += det
+            data class Det(val x1: Float, val y1: Float, val x2: Float, val y2: Float, val score: Float)
+            val candidates = ArrayList<Det>(16)
+            for (a in 0 until anchors) {
+                val cx: Float
+                val cy: Float
+                val bw: Float
+                val bh: Float
+                val score: Float
+                if (rowsFirst) {
+                    cx = flat[a]
+                    cy = flat[anchors + a]
+                    bw = flat[2 * anchors + a]
+                    bh = flat[3 * anchors + a]
+                    score = flat[4 * anchors + a]
+                } else {
+                    val base = a * 5
+                    cx = flat[base]
+                    cy = flat[base + 1]
+                    bw = flat[base + 2]
+                    bh = flat[base + 3]
+                    score = flat[base + 4]
                 }
-
-                // Prefer highest score among prominent faces
-                val primary = kept.maxBy { det ->
-                    val area = ((det.x2 - det.x1) * (det.y2 - det.y1)).coerceAtLeast(0.002f)
-                    det.score * (0.7f + 0.3f * minOf(1f, area * 12f))
+                if (score < 0.32f || bw <= 2f || bh <= 2f) continue
+                val scale = side / 640f
+                val x1 = ((cx - bw * 0.5f) * scale / origW).coerceIn(0f, 1f)
+                val y1 = ((cy - bh * 0.5f) * scale / origH).coerceIn(0f, 1f)
+                val x2 = ((cx + bw * 0.5f) * scale / origW).coerceIn(0f, 1f)
+                val y2 = ((cy + bh * 0.5f) * scale / origH).coerceIn(0f, 1f)
+                if (x2 > x1 + 0.01f && y2 > y1 + 0.01f) {
+                    candidates += Det(x1, y1, x2, y2, score)
                 }
-                C4FaceResult(
-                    centerX = ((primary.x1 + primary.x2) * 0.5f).coerceIn(0f, 1f),
-                    centerY = ((primary.y1 + primary.y2) * 0.5f).coerceIn(0f, 1f),
-                    boxNorm = String.format(
-                        java.util.Locale.US,
-                        "%.4f,%.4f,%.4f,%.4f",
-                        primary.x1,
-                        primary.y1,
-                        primary.x2,
-                        primary.y2,
-                    ),
-                    faceCount = kept.size,
-                )
-            } finally {
-                tensor.close()
             }
+            if (candidates.isEmpty()) return@runCatching C4FaceResult()
+            candidates.sortByDescending { it.score }
+
+            val kept = ArrayList<Det>(candidates.size)
+            for (det in candidates) {
+                var overlaps = false
+                for (prev in kept) {
+                    val ix1 = maxOf(det.x1, prev.x1)
+                    val iy1 = maxOf(det.y1, prev.y1)
+                    val ix2 = minOf(det.x2, prev.x2)
+                    val iy2 = minOf(det.y2, prev.y2)
+                    val inter = maxOf(0f, ix2 - ix1) * maxOf(0f, iy2 - iy1)
+                    val union = (det.x2 - det.x1) * (det.y2 - det.y1) +
+                        (prev.x2 - prev.x1) * (prev.y2 - prev.y1) - inter
+                    if (union > 0f && inter / union > 0.45f) {
+                        overlaps = true
+                        break
+                    }
+                }
+                if (!overlaps) kept += det
+            }
+
+            // Prefer highest score among prominent faces
+            val primary = kept.maxBy { det ->
+                val area = ((det.x2 - det.x1) * (det.y2 - det.y1)).coerceAtLeast(0.002f)
+                det.score * (0.7f + 0.3f * minOf(1f, area * 12f))
+            }
+            C4FaceResult(
+                centerX = ((primary.x1 + primary.x2) * 0.5f).coerceIn(0f, 1f),
+                centerY = ((primary.y1 + primary.y2) * 0.5f).coerceIn(0f, 1f),
+                boxNorm = String.format(
+                    java.util.Locale.US,
+                    "%.4f,%.4f,%.4f,%.4f",
+                    primary.x1,
+                    primary.y1,
+                    primary.x2,
+                    primary.y2,
+                ),
+                faceCount = kept.size,
+            )
         }.getOrDefault(C4FaceResult())
     }
 
@@ -2235,50 +2313,54 @@ open class AutoTagger(private val context: Context) {
 
 
     private fun runSiglipVision(bitmap: Bitmap): FloatArray? {
-        val session = siglipVisionSession ?: return null
+        val slot = siglipVisionSlot ?: return null
         return runCatching {
             val size = VisionPreprocess.INPUT_SIZE
             val pixels = bitmapToPixels(bitmap, size)
             val data = VisionPreprocess.buildClip(pixels, size, size)
-            val tensor = OnnxTensor.createTensor(
-                env,
-                FloatBuffer.wrap(data),
-                longArrayOf(1, 3, size.toLong(), size.toLong()),
-            )
-            try {
-                session.run(mapOf(siglipVisionInputName to tensor), setOf("image_embeds")).use { res ->
-                    val outTensor = res.get("image_embeds").orElse(res.get(0)) as OnnxTensor
-                    val buf = outTensor.floatBuffer
-                    buf.rewind()
-                    FloatArray(buf.remaining()).also { buf.get(it) }
+            slot.useSession { session, inputName ->
+                val tensor = OnnxTensor.createTensor(
+                    env,
+                    FloatBuffer.wrap(data),
+                    longArrayOf(1, 3, size.toLong(), size.toLong()),
+                )
+                try {
+                    session.run(mapOf(inputName to tensor), setOf("image_embeds")).use { res ->
+                        val outTensor = res.get("image_embeds").orElse(res.get(0)) as OnnxTensor
+                        val buf = outTensor.floatBuffer
+                        buf.rewind()
+                        FloatArray(buf.remaining()).also { buf.get(it) }
+                    }
+                } finally {
+                    tensor.close()
                 }
-            } finally {
-                tensor.close()
             }
         }.getOrNull()
     }
 
     /** B2 视觉/差分塔：DINOv2-Small 224×224 + ImageNet 归一化 → 384 维（`cls_embedding`）。 */
     private fun runDinoVision(bitmap: Bitmap): FloatArray? {
-        val session = dinoSession ?: return null
+        val slot = dinoSlot ?: return null
         return runCatching {
             val size = VisionPreprocess.INPUT_SIZE
             val pixels = bitmapToPixels(bitmap, size)
             val data = VisionPreprocess.buildImageNet(pixels, size, size)
-            val tensor = OnnxTensor.createTensor(
-                env,
-                FloatBuffer.wrap(data),
-                longArrayOf(1, 3, size.toLong(), size.toLong()),
-            )
-            try {
-                session.run(mapOf(dinoInputName to tensor), setOf("cls_embedding")).use { res ->
-                    val outTensor = res.get("cls_embedding").orElse(res.get(0)) as OnnxTensor
-                    val buf = outTensor.floatBuffer
-                    buf.rewind()
-                    FloatArray(buf.remaining()).also { buf.get(it) }
+            slot.useSession { session, inputName ->
+                val tensor = OnnxTensor.createTensor(
+                    env,
+                    FloatBuffer.wrap(data),
+                    longArrayOf(1, 3, size.toLong(), size.toLong()),
+                )
+                try {
+                    session.run(mapOf(inputName to tensor), setOf("cls_embedding")).use { res ->
+                        val outTensor = res.get("cls_embedding").orElse(res.get(0)) as OnnxTensor
+                        val buf = outTensor.floatBuffer
+                        buf.rewind()
+                        FloatArray(buf.remaining()).also { buf.get(it) }
+                    }
+                } finally {
+                    tensor.close()
                 }
-            } finally {
-                tensor.close()
             }
         }.getOrNull()
     }
@@ -2296,7 +2378,7 @@ open class AutoTagger(private val context: Context) {
     }
 
     /** Stage 3 helper: B3 JTP-3 Hydra INT4 384x384 aspect-fit black center canvas -> 7504 probs. */
-    private fun runJtp3(session: OrtSession, bitmap: Bitmap): FloatArray? = runCatching {
+    private fun runJtp3(slot: ManagedOrtSession, bitmap: Bitmap): FloatArray? = runCatching {
         val size = 384
         val w = bitmap.width.coerceAtLeast(1)
         val h = bitmap.height.coerceAtLeast(1)
@@ -2330,21 +2412,23 @@ open class AutoTagger(private val context: Context) {
             data[plane + i] = (((px ushr 8) and 0xFF) / 127.5f) - 1f
             data[plane * 2 + i] = ((px and 0xFF) / 127.5f) - 1f
         }
-        val tensor = OnnxTensor.createTensor(
-            env,
-            FloatBuffer.wrap(data),
-            longArrayOf(1, 3, size.toLong(), size.toLong()),
-        )
-        try {
-            val probs = session.run(mapOf(jtpInputName to tensor)).use { res ->
-                val out = res.get(0) as OnnxTensor
-                val buf = out.floatBuffer
-                buf.rewind()
-                FloatArray(buf.remaining()).also { buf.get(it) }
+        slot.useSession { session, inputName ->
+            val tensor = OnnxTensor.createTensor(
+                env,
+                FloatBuffer.wrap(data),
+                longArrayOf(1, 3, size.toLong(), size.toLong()),
+            )
+            try {
+                val probs = session.run(mapOf(inputName to tensor)).use { res ->
+                    val out = res.get(0) as OnnxTensor
+                    val buf = out.floatBuffer
+                    buf.rewind()
+                    FloatArray(buf.remaining()).also { buf.get(it) }
+                }
+                if (probs.size == jtpEntries.size) probs else null
+            } finally {
+                tensor.close()
             }
-            if (probs.size == jtpEntries.size) probs else null
-        } finally {
-            tensor.close()
         }
     }.getOrNull()
 

@@ -1,9 +1,15 @@
 package com.pictag.app.ui
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings
 import android.widget.Toast
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -79,6 +85,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -647,6 +654,58 @@ internal fun SettingsScreen(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.padding(top = 6.dp),
                             )
+                        }
+                        val lifecycleOwner = LocalLifecycleOwner.current
+                        val pm = remember(context) {
+                            context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                        }
+                        var ignoringBatteryOpt by remember(context) {
+                            mutableStateOf(pm?.isIgnoringBatteryOptimizations(context.packageName) ?: true)
+                        }
+                        DisposableEffect(lifecycleOwner, context) {
+                            val observer = LifecycleEventObserver { _, event ->
+                                if (event == Lifecycle.Event.ON_RESUME) {
+                                    ignoringBatteryOpt = pm?.isIgnoringBatteryOptimizations(context.packageName) ?: true
+                                }
+                            }
+                            lifecycleOwner.lifecycle.addObserver(observer)
+                            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = if (ignoringBatteryOpt) {
+                                    "后台打标权限：已开启无限制"
+                                } else {
+                                    "后台打标权限：当前受省电限制（锁屏可能中断）"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (ignoringBatteryOpt) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.error
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = {
+                                    val batteryIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    val fallback = Intent(
+                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.parse("package:${context.packageName}"),
+                                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    runCatching { context.startActivity(batteryIntent) }
+                                        .onFailure { runCatching { context.startActivity(fallback) } }
+                                },
+                            ) {
+                                Text(if (ignoringBatteryOpt) "省电设置" else "去设置无限制")
+                            }
                         }
                         Text(
                             "识别模式",

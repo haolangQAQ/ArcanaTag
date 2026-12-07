@@ -170,6 +170,21 @@ data class TagRefinementSummary(
     val removedTagsCount: Int,
 )
 
+data class BatchAlbumCreateRequest(
+    val signature: String,
+    val name: String,
+    val orderedIds: List<Long>,
+    val readMode: String = "standard",
+    val clusterKind: String? = null,
+    val collapseInGallery: Boolean = false,
+    val targetExistingAlbumId: Long? = null,
+)
+
+data class BatchAlbumCreateResult(
+    val completedSignatures: Set<String>,
+    val createdAlbumIds: List<Long>,
+)
+
 enum class CropSaveMode {
     SAVE_AS_NEW,
     OVERWRITE,
@@ -1843,6 +1858,94 @@ class MediaRepository(
     }
 
     /**
+     * 事务化串行批量建夹/并入：确保所有勾选组全部落库并统一失效缓存后再返回 UI，
+     * 避免并发抢 SQLite 写锁或提前触发重扫导致的「要连点好几次才成功」。
+     */
+    suspend fun createAlbumsBatch(
+        requests: List<BatchAlbumCreateRequest>,
+    ): BatchAlbumCreateResult = withContext(Dispatchers.IO) {
+        if (requests.isEmpty()) return@withContext BatchAlbumCreateResult(emptySet(), emptyList())
+        val completedSigs = LinkedHashSet<String>()
+        val touchedAlbumIds = ArrayList<Long>(requests.size)
+
+        database.withTransaction {
+            val now = System.currentTimeMillis()
+            val existingAlbums = albumDao.allAlbumsOnce()
+            val existingById = existingAlbums.associateBy { it.id }
+            val usedNames = existingAlbums.mapTo(HashSet()) { it.name.trim().lowercase() }
+
+            requests.forEachIndexed { reqIndex, req ->
+                val rawName = req.name.trim()
+                if (rawName.isEmpty() || req.orderedIds.isEmpty()) return@forEachIndexed
+                val safeReadMode = if (req.readMode in setOf("standard", "webtoon", "manga_rtl")) {
+                    req.readMode
+                } else {
+                    "standard"
+                }
+                val baseTs = now + reqIndex * 1_000L
+                val targetExisting = req.targetExistingAlbumId?.let { existingById[it] }
+                val albumId = if (targetExisting != null) {
+                    if (safeReadMode != "standard" && targetExisting.readMode != safeReadMode) {
+                        albumDao.setAlbumReadMode(targetExisting.id, safeReadMode)
+                    }
+                    val nextCollapse = targetExisting.collapseInGallery || req.collapseInGallery
+                    if (req.clusterKind != null || req.collapseInGallery) {
+                        albumDao.updateClusterMeta(
+                            targetExisting.id,
+                            targetExisting.clusterKind ?: req.clusterKind,
+                            nextCollapse,
+                        )
+                    }
+                    if (targetExisting.coverMediaId == null && nextCollapse) {
+                        req.orderedIds.firstOrNull()?.let { albumDao.setAlbumCover(targetExisting.id, it) }
+                    }
+                    targetExisting.id
+                } else {
+                    var uniqueName = rawName
+                    var suffix = 2
+                    while (uniqueName.lowercase() in usedNames) {
+                        uniqueName = "${rawName.take(40)} ($suffix)"
+                        suffix++
+                    }
+                    usedNames += uniqueName.lowercase()
+                    albumDao.insert(
+                        AlbumEntity(
+                            name = uniqueName,
+                            createdAt = baseTs,
+                            coverMediaId = req.orderedIds.firstOrNull(),
+                            sortMode = "natural",
+                            readMode = safeReadMode,
+                            clusterKind = req.clusterKind,
+                            collapseInGallery = req.collapseInGallery,
+                        ),
+                    )
+                }
+
+                req.orderedIds.forEachIndexed { idx, mediaId ->
+                    albumDao.link(AlbumMediaCrossRef(albumId, mediaId, addedAt = baseTs + idx))
+                }
+                mediaDao.touchCollectionsUpdatedAt(req.orderedIds, baseTs)
+                completedSigs += req.signature
+                touchedAlbumIds += albumId
+            }
+        }
+
+        val distinctAlbumIds = touchedAlbumIds.distinct()
+        invalidateSeriesCache()
+        distinctAlbumIds.forEach { albumId ->
+            runCatching { refineAlbumClusterTags(albumId) }
+        }
+        AppLogger.i(
+            "SeriesBatch",
+            "batch created groups=${completedSigs.size} albums=${distinctAlbumIds.size}",
+        )
+        BatchAlbumCreateResult(
+            completedSignatures = completedSigs,
+            createdAlbumIds = distinctAlbumIds,
+        )
+    }
+
+    /**
      * 每个文件夹独立排版（v11）。
      *
      * 只写这一条记录，其它文件夹完全不受影响——这是"全局共用一个 albumLayout"的替代方案。
@@ -2134,12 +2237,13 @@ class MediaRepository(
             cachedSeriesResult?.takeIf { it.signatureKey == key }?.let { return@withContext it.candidates }
         }
         val features = mediaDao.allActiveAiFeatures().associateBy { it.mediaId }
-        val detected = SeriesClusterDetector.detect(
+        val rawDetected = SeriesClusterDetector.detect(
             allMedia = allMedia,
             albums = albums,
             ignoredSignatures = ignoredSignatures,
             aiFeatures = features,
         )
+        val detected = verifyAndRefineClusters(rawDetected, features)
         cachedSeriesResult = SeriesCacheEntry(key, detected)
         // #3：把识别结果落库（v11），下次进入「套图归档」可以直接回放，不必全库重算。
         val now = System.currentTimeMillis()
@@ -2163,25 +2267,126 @@ class MediaRepository(
     suspend fun findSeriesClusterForMedia(
         mediaId: Long,
         ignoredSignatures: Set<String> = emptySet(),
-    ): SeriesClusterCandidate? {
-        val candidate = scanSeriesClusters(ignoredSignatures = ignoredSignatures)
+    ): SeriesClusterCandidate? =
+        scanSeriesClusters(ignoredSignatures = ignoredSignatures)
             .firstOrNull { c -> c.items.any { it.id == mediaId } }
-            ?: return null
-        return refineMangaContinuity(candidate)
+
+    /**
+     * 像素级精排与误报剔除：
+     *  - `VISUAL_ALT`（非显式差分文件名）：用前景加权 8×8 分块实测（拒绝白底不同角色误判）；
+     *  - 单图 `VERTICAL_MANGA`：用 gutterRatio + 漫画标签 + 文字占比 + 极端长宽比复核（拒绝普通竖屏长图/海报）；
+     *  - 多图漫画/连续套图：调用安全接缝检测与分镜变化率裁决，无像素支撑的非文件名弱组直接丢弃。
+     */
+    private suspend fun verifyAndRefineClusters(
+        rawCandidates: List<SeriesClusterCandidate>,
+        features: Map<Long, MediaAiFeatureEntity>,
+    ): List<SeriesClusterCandidate> {
+        if (rawCandidates.isEmpty()) return emptyList()
+        val pixelCache = HashMap<Long, Triple<IntArray, Int, Int>>()
+
+        suspend fun loadPixels192(entity: MediaEntity): Triple<IntArray, Int, Int>? {
+            pixelCache[entity.id]?.let { return it }
+            val bmp = runCatching { loadFullImage(entity, maxSize = 192) }.getOrNull() ?: return null
+            // loadFullImage 返回的是 LruCache 共享位图，绝不能 recycle。
+            val px = IntArray(bmp.width * bmp.height)
+            bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+            return Triple(px, bmp.width, bmp.height).also { pixelCache[entity.id] = it }
+        }
+
+        val out = ArrayList<SeriesClusterCandidate>(rawCandidates.size)
+        for ((idx, candidate) in rawCandidates.withIndex()) {
+            // 避免超大相册全量阻塞，超过 60 组时仅保留强文件名/已校验结果
+            if (idx >= 60 && !candidate.isFilenameMatched) continue
+            when {
+                candidate.kind == SeriesClusterKind.VISUAL_ALT && !candidate.isFilenameMatched -> {
+                    if (candidate.items.size < 2) continue
+                    val anchor = candidate.items.first()
+                    val anchorData = loadPixels192(anchor)
+                    if (anchorData == null) {
+                        out += candidate
+                        continue
+                    }
+                    val (anchorPx, aw, ah) = anchorData
+                    val verifiedPeers = ArrayList<MediaEntity>(candidate.items.size)
+                    var decodedCount = 0
+                    for (peer in candidate.items.drop(1)) {
+                        val peerData = loadPixels192(peer) ?: continue
+                        decodedCount++
+                        val (peerPx, pw, ph) = peerData
+                        val rA = anchor.width.toFloat() / anchor.height.coerceAtLeast(1)
+                        val rB = peer.width.toFloat() / peer.height.coerceAtLeast(1)
+                        val aspectOk = anchor.width <= 0 || peer.width <= 0 ||
+                            abs(rA - rB) / maxOf(rA, rB) <= 0.05f
+                        if (!aspectOk) continue
+                        val diffCheck = MangaContinuityAnalyzer.fineDiffOf(anchorPx, aw, ah, peerPx, pw, ph)
+                        val isRealDiff = diffCheck.isVerifiedFineDiff || (
+                            diffCheck.isExactDuplicate &&
+                                (anchor.contentHash.isNullOrBlank() || anchor.contentHash != peer.contentHash)
+                            )
+                        if (isRealDiff) verifiedPeers += peer
+                    }
+                    if (decodedCount == 0) {
+                        out += candidate
+                    } else if (verifiedPeers.isNotEmpty()) {
+                        val kept = listOf(anchor) + verifiedPeers
+                        val sig = "${SeriesClusterKind.VISUAL_ALT.name}:${kept.map { it.id }.sorted().joinToString(",")}"
+                        out += candidate.copy(
+                            signature = sig,
+                            items = kept,
+                            reason = "8×8 前景差分实测通过 · 共 ${kept.size} 张",
+                        )
+                    }
+                }
+
+                candidate.kind == SeriesClusterKind.VERTICAL_MANGA && candidate.items.size == 1 -> {
+                    val item = candidate.items.first()
+                    val data = loadPixels192(item)
+                    if (data == null) {
+                        out += candidate
+                        continue
+                    }
+                    val (px, w, h) = data
+                    val gutter = MangaContinuityAnalyzer.gutterRatio(
+                        MangaContinuityAnalyzer.toGrayscale(px),
+                        w,
+                        h,
+                    )
+                    val hits = MangaContinuityAnalyzer.mangaTagHits(item.tagList())
+                    val textRatio = features[item.id]?.textRatio ?: 0f
+                    val aspect = item.height.toFloat() / item.width.coerceAtLeast(1)
+                    val scoreParts = MangaContinuityAnalyzer.mangaScore(gutter, hits, textRatio, aspect)
+                    val confirmed = scoreParts.score >= MangaContinuityAnalyzer.MANGA_SCORE_THRESHOLD ||
+                        (gutter >= 0.03f && aspect >= 2.2f) ||
+                        (hits >= 1 && aspect >= 2.2f) ||
+                        (textRatio >= 0.04f && aspect >= 2.2f) ||
+                        aspect >= 3.2f
+                    if (confirmed) {
+                        out += candidate.copy(
+                            reason = if (gutter >= 0.03f) {
+                                "单图长条漫 · 分镜沟槽实测 ${(gutter * 100).toInt()}%"
+                            } else {
+                                "单图长条漫 · 综合漫画得分 ${(scoreParts.score * 100).toInt()}%"
+                            },
+                        )
+                    }
+                }
+
+                else -> {
+                    refineMangaContinuity(candidate, features, ::loadPixels192)?.let { out += it }
+                }
+            }
+        }
+        return out
     }
 
     /**
-     * 第 5 批 · 漫画四维连贯复核。
-     *
-     * `SeriesClusterDetector` 只能看到 pHash / 向量 / 标签，**看不到像素**，
-     * 所以「被切开的条漫」经常因为中间画面完全不同而被判成"没关系"或误判成差分。
-     * 这里对候选组按顺序抽样相邻页（最多 8 对），用真实像素补两条硬证据：
-     *  - 信号 A：前图底部 16px 与后图顶部 16px 是否无缝衔接 → 直接判连贯条漫；
-     *  - 8×8 分块：整组都是「锁死背景 + 局部变化」→ 判差分，且**严禁**再当漫画。
+     * 第 5 批 · 漫画四维连贯复核（集成像素接缝、前景 8×8 差分、分镜沟槽与漫画概率）。
      */
     private suspend fun refineMangaContinuity(
         candidate: SeriesClusterCandidate,
-    ): SeriesClusterCandidate {
+        features: Map<Long, MediaAiFeatureEntity> = emptyMap(),
+        pixelLoader: (suspend (MediaEntity) -> Triple<IntArray, Int, Int>?)? = null,
+    ): SeriesClusterCandidate? {
         val items = candidate.items
         if (items.size < 2) return candidate
         val pairCount = kotlin.math.min(items.size - 1, 8)
@@ -2189,6 +2394,9 @@ class MediaRepository(
         var fineDiffs = 0
         var bigChanges = 0
         var sampled = 0
+        var mangaScoreSum = 0f
+        var gutterSum = 0f
+        var anyMangaTags = items.any { MangaContinuityAnalyzer.mangaTagHits(it.tagList()) >= 1 }
         val seamPairs = ArrayList<String>(pairCount)
 
         for (i in 0 until pairCount) {
@@ -2196,22 +2404,39 @@ class MediaRepository(
             val b = items[i + 1]
             if (a.mediaType != "image" || b.mediaType != "image") continue
             if (!MangaContinuityAnalyzer.sameWidth(a.width, b.width)) continue
-            val bmpA = runCatching { loadFullImage(a, maxSize = 256) }.getOrNull() ?: continue
-            val bmpB = runCatching { loadFullImage(b, maxSize = 256) }.getOrNull() ?: continue
-            val pxA = IntArray(bmpA.width * bmpA.height)
-            val pxB = IntArray(bmpB.width * bmpB.height)
-            bmpA.getPixels(pxA, 0, bmpA.width, 0, 0, bmpA.width, bmpA.height)
-            bmpB.getPixels(pxB, 0, bmpB.width, 0, 0, bmpB.width, bmpB.height)
-            // 注意：loadFullImage 返回的是 LruCache 共享位图，绝不能 recycle，
-            // 否则其它页面再取同一张图会命中已回收对象直接崩。
+            val dataA = pixelLoader?.invoke(a) ?: runCatching {
+                val bmp = loadFullImage(a, maxSize = 192) ?: return@runCatching null
+                val px = IntArray(bmp.width * bmp.height)
+                bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+                Triple(px, bmp.width, bmp.height)
+            }.getOrNull() ?: continue
+            val dataB = pixelLoader?.invoke(b) ?: runCatching {
+                val bmp = loadFullImage(b, maxSize = 192) ?: return@runCatching null
+                val px = IntArray(bmp.width * bmp.height)
+                bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+                Triple(px, bmp.width, bmp.height)
+            }.getOrNull() ?: continue
 
-            val bottom = MangaContinuityAnalyzer.edgeProfile(pxA, bmpA.width, bmpA.height, fromTop = false)
-            val top = MangaContinuityAnalyzer.edgeProfile(pxB, bmpB.width, bmpB.height, fromTop = true)
-            val seam = MangaContinuityAnalyzer.isSeamContinuous(bottom, top)
-            val diff = MangaContinuityAnalyzer.blockDiffOf(
-                pxA, bmpA.width, bmpA.height,
-                pxB, bmpB.width, bmpB.height,
-            )
+            val (pxA, wA, hA) = dataA
+            val (pxB, wB, hB) = dataB
+            val bottom = MangaContinuityAnalyzer.edgeProfile(pxA, wA, hA, fromTop = false)
+            val top = MangaContinuityAnalyzer.edgeProfile(pxB, wB, hB, fromTop = true)
+            val fineCheck = MangaContinuityAnalyzer.fineDiffOf(pxA, wA, hA, pxB, wB, hB)
+            val diff = fineCheck.blockDiff
+            val seam = MangaContinuityAnalyzer.isVerifiedWebtoonSeam(bottom, top, diff)
+
+            val gutterA = MangaContinuityAnalyzer.gutterRatio(MangaContinuityAnalyzer.toGrayscale(pxA), wA, hA)
+            val aspectA = a.height.toFloat() / a.width.coerceAtLeast(1)
+            val hitsA = MangaContinuityAnalyzer.mangaTagHits(a.tagList())
+            val scoreA = MangaContinuityAnalyzer.mangaScore(
+                gutterRatio = gutterA,
+                tagHits = hitsA,
+                textRatio = features[a.id]?.textRatio ?: 0f,
+                aspectRatio = aspectA,
+            ).score
+            gutterSum += gutterA
+            mangaScoreSum += scoreA
+
             sampled++
             if (seam) {
                 seamHits++
@@ -2219,45 +2444,56 @@ class MediaRepository(
                     seamPairs += "${a.displayName.take(18)} ↕ ${b.displayName.take(18)}"
                 }
             }
-            when (
-                MangaContinuityAnalyzer.classifyPair(
-                    blockDiff = diff,
-                    phashDistance = null,
-                    dinoCosine = null,
-                    seamContinuous = seam,
-                )
-            ) {
-                MangaContinuityAnalyzer.PairClass.FINE_DIFF -> fineDiffs++
-                MangaContinuityAnalyzer.PairClass.MANGA_PAGE -> bigChanges++
-                else -> Unit
+            if (fineCheck.isVerifiedFineDiff && !seam) {
+                fineDiffs++
+            } else if (diff.unchangedRatio < MangaContinuityAnalyzer.MANGA_LOCKED_MAX && !seam) {
+                bigChanges++
             }
         }
 
-        if (sampled == 0) return candidate
+        if (sampled == 0) {
+            return if (candidate.isFilenameMatched || candidate.kind == SeriesClusterKind.VERTICAL_MANGA) {
+                candidate
+            } else {
+                null
+            }
+        }
+        val avgMangaScore = mangaScoreSum / sampled
+        val avgGutter = gutterSum / sampled
         AppLogger.i(
             "MangaContinuity",
-            "cluster=${candidate.signature} sampled=$sampled seam=$seamHits fineDiff=$fineDiffs bigChange=$bigChanges",
+            "cluster=${candidate.signature} sampled=$sampled seam=$seamHits fineDiff=$fineDiffs bigChange=$bigChanges manga=${"%.2f".format(avgMangaScore)}",
         )
 
-        // 铁律 1：只要多数相邻页上下边缘无缝 → 归根到底是同一条被切开的条漫，
-        // 即使中间画面完全不同也必须判连贯漫画，绝不能判差分。
+        // 铁律 1：多数相邻页实测上下边缘连续（排除纯白/纯黑留白误劫持）→ 连贯条漫/漫画
         if (seamHits * 2 >= sampled) {
             val tallStrip = items.all { it.width > 0 && it.height >= it.width * 1.35f }
             val kind = if (tallStrip) SeriesClusterKind.VERTICAL_MANGA else SeriesClusterKind.FILENAME_SERIES
             return candidate.copy(
                 kind = kind,
-                reason = "上下边缘无缝衔接 ${seamHits}/${sampled} 处 · 判定为连贯条漫" +
+                reason = "上下边缘实测连续衔接 ${seamHits}/${sampled} 处 · 判定为连贯条漫" +
                     if (seamPairs.isNotEmpty()) "（${seamPairs.first()}）" else "",
             )
         }
 
-        // 铁律 2：整组都满足「≥55% 锁死 + 5~40% 局部变化」→ 精细差分，
-        // 严禁归入漫画；同时把 kind 明确写成 VISUAL_ALT，避免 UI 上被当成页码序列。
+        // 铁律 2：前景加权 8×8 判定为局部差分且无大面积构图跳变 → 精细差分
         if (fineDiffs * 2 > sampled && bigChanges == 0) {
             return candidate.copy(
                 kind = SeriesClusterKind.VISUAL_ALT,
-                reason = "同构图局部变化 ${fineDiffs}/${sampled} 处 · 8×8 分块判定为精细差分",
+                reason = "8×8 前景差分实测 ${fineDiffs}/${sampled} 处 · 判定为精细差分",
             )
+        }
+
+        // 铁律 3：非文件名强匹配组，必须具备真实分镜沟槽、漫画特征分或显著分镜跳变，否则淘汰
+        if (!candidate.isFilenameMatched) {
+            val passed = when (candidate.kind) {
+                SeriesClusterKind.VERTICAL_MANGA ->
+                    avgMangaScore >= 0.45f || avgGutter >= 0.03f || anyMangaTags
+                SeriesClusterKind.SEQUENTIAL_SET ->
+                    avgMangaScore >= 0.42f || (bigChanges >= 1 && anyMangaTags)
+                else -> true
+            }
+            if (!passed) return null
         }
 
         return candidate
@@ -2667,7 +2903,10 @@ class MediaRepository(
 
         val hasBackfill = autoTagger.supportsAiBackfill()
         val extraSiglipBackfill = if (hasBackfill && targetIds == null && includeBackfill) {
-            mediaDao.mediaMissingFeatureStage(STAGE_SIGLIP, STAGE_SIGLIP_ATTEMPTED)
+            (mediaDao.mediaMissingFeatureStage(STAGE_SIGLIP, STAGE_SIGLIP_ATTEMPTED) +
+                mediaDao.mediaMissingFeatureStage(STAGE_DINO, STAGE_DINO_ATTEMPTED)
+                    .filter { it.mediaType == "image" })
+                .distinctBy { it.id }
         } else {
             emptyList()
         }
@@ -2721,6 +2960,9 @@ class MediaRepository(
                 report("正在解密…", 0f)
                 var itemOutcome = TaggingItemOutcome.TAGGED
                 try {
+                    if (!autoTagger.supportsAiBackfill()) {
+                        autoTagger.ensureLoaded {}
+                    }
                     val result = tagEntityWithWatchdog(entity) { stage, itemFraction ->
                         report(stage, itemFraction)
                     }
@@ -2934,6 +3176,7 @@ class MediaRepository(
                     }
                 }
                 autoTagger.releaseSiglipVisionSession()
+                autoTagger.releaseDinoSession()
 
                 if (!taggingCancelled && options.enableFurryJtp) {
                     val needJtp = (lightProcessedEntities + extraJtpBackfill)
@@ -3033,9 +3276,15 @@ class MediaRepository(
         for ((idx, entity) in items.withIndex()) {
             if (!awaitTaggingUnpaused()) break
             val current = mediaDao.getAiFeature(entity.id)
-            val cached = current != null &&
+            val hasSiglip = current != null &&
                 (current.stageMask and STAGE_SIGLIP) != 0 &&
                 current.siglipVec != null
+            val hasDino = entity.mediaType != "image" || (
+                current != null &&
+                    (current.stageMask and STAGE_DINO) != 0 &&
+                    current.dinov2Vec != null
+                )
+            val cached = hasSiglip && hasDino
             val preFrac = (fractionStart + (idx.toFloat() / totalItems) * span)
                 .coerceIn(fractionStart, fractionEnd)
             onProgress(
@@ -3066,29 +3315,39 @@ class MediaRepository(
             var temp: File? = null
             var dinoVec: ByteArray? = null
             val vec = try {
-                val cachedBytes = cachedVideoReps[entity.id]
-                if (cachedBytes != null) {
-                    autoTagger.extractSiglipForEncodedFrame(cachedBytes)
-                } else if (entity.mediaType == "video") {
-                    if (entity.isExternalLink) {
-                        autoTagger.extractSiglipForVideoUri(Uri.parse(entity.sourceUri), entity.durationMs)
-                    } else {
-                        val source = File(mediaDir, entity.encryptedName)
-                        if (source.exists() && !crypto.isLegacy(source)) {
-                            crypto.openMediaDataSource(source).use { ds ->
-                                autoTagger.extractSiglipForVideoDataSource(ds, entity.durationMs)
-                            }
+                if (!hasSiglip) {
+                    val cachedBytes = cachedVideoReps[entity.id]
+                    if (cachedBytes != null) {
+                        autoTagger.extractSiglipForEncodedFrame(cachedBytes)
+                    } else if (entity.mediaType == "video") {
+                        if (entity.isExternalLink) {
+                            autoTagger.extractSiglipForVideoUri(Uri.parse(entity.sourceUri), entity.durationMs)
                         } else {
-                            temp = decryptToTemp(entity)
-                            autoTagger.extractSiglipForVideo(temp, entity.durationMs)
+                            val source = File(mediaDir, entity.encryptedName)
+                            if (source.exists() && !crypto.isLegacy(source)) {
+                                crypto.openMediaDataSource(source).use { ds ->
+                                    autoTagger.extractSiglipForVideoDataSource(ds, entity.durationMs)
+                                }
+                            } else {
+                                temp = decryptToTemp(entity)
+                                autoTagger.extractSiglipForVideo(temp, entity.durationMs)
+                            }
+                        }
+                    } else {
+                        temp = copyOrDecryptToTemp(entity)
+                        // B2：同一张图一次解出两路向量 —— 512 维语义（检索）+ 384 维视觉（差分/套图）
+                        autoTagger.extractSiglipForImage(temp).also {
+                            if (!hasDino) {
+                                dinoVec = runCatching { autoTagger.extractDinoForImage(temp) }.getOrNull()
+                            }
                         }
                     }
                 } else {
-                    temp = copyOrDecryptToTemp(entity)
-                    // B2：同一张图一次解出两路向量 —— 512 维语义（检索）+ 384 维视觉（差分/套图）
-                    autoTagger.extractSiglipForImage(temp).also {
+                    if (!hasDino && entity.mediaType == "image") {
+                        temp = copyOrDecryptToTemp(entity)
                         dinoVec = runCatching { autoTagger.extractDinoForImage(temp) }.getOrNull()
                     }
+                    null
                 }
             } catch (_: Exception) {
                 null
@@ -3096,11 +3355,21 @@ class MediaRepository(
                 temp?.delete()
             }
             val base = current ?: MediaAiFeatureEntity(mediaId = entity.id)
+            val siglipOut = vec ?: base.siglipVec
+            val dinoOut = dinoVec ?: base.dinov2Vec
+            val dinoBits = if (entity.mediaType == "image") {
+                STAGE_DINO_ATTEMPTED or (if (dinoOut != null) STAGE_DINO else 0)
+            } else {
+                0
+            }
             mediaDao.upsertAiFeature(
                 base.copy(
-                    siglipVec = vec ?: base.siglipVec,
-                    dinov2Vec = dinoVec ?: base.dinov2Vec,
-                    stageMask = base.stageMask or STAGE_SIGLIP_ATTEMPTED or (if (vec != null) STAGE_SIGLIP else 0),
+                    siglipVec = siglipOut,
+                    dinov2Vec = dinoOut,
+                    stageMask = base.stageMask or
+                        STAGE_SIGLIP_ATTEMPTED or
+                        (if (siglipOut != null) STAGE_SIGLIP else 0) or
+                        dinoBits,
                     updatedAt = System.currentTimeMillis(),
                 ),
             )
@@ -3360,27 +3629,34 @@ class MediaRepository(
     ) = withContext(Dispatchers.IO) {
         autoTagger.configure(options)
         val missingSiglip = mediaDao.mediaMissingFeatureStage(STAGE_SIGLIP, STAGE_SIGLIP_ATTEMPTED)
+        val missingDino = mediaDao.mediaMissingFeatureStage(STAGE_DINO, STAGE_DINO_ATTEMPTED)
+            .filter { it.mediaType == "image" }
+        val needStage2 = (missingSiglip + missingDino).distinctBy { it.id }
         val missingJtp = if (options.enableFurryJtp) {
             mediaDao.mediaMissingFeatureStage(STAGE_JTP, STAGE_JTP_ATTEMPTED).filter { it.mediaType == "image" }
         } else {
             emptyList()
         }
-        if (missingSiglip.isEmpty() && missingJtp.isEmpty()) return@withContext
+        if (needStage2.isEmpty() && missingJtp.isEmpty()) return@withContext
         try {
-            if (missingSiglip.isNotEmpty() && autoTagger.ensureSiglipVisionOnly {}) {
+            val needImages = needStage2.any { it.mediaType == "image" }
+            val dinoReady = if (needImages) autoTagger.ensureDinoVisionOnly {} else false
+            val siglipReady = autoTagger.ensureSiglipVisionOnly {}
+            if (needStage2.isNotEmpty() && (siglipReady || dinoReady)) {
                 runStage2SiglipBatch(
-                    items = missingSiglip,
+                    items = needStage2,
                     onProgress = onProgress,
                     fractionStart = 0f,
                     fractionEnd = if (missingJtp.isNotEmpty()) 0.5f else 1f,
                 )
                 autoTagger.releaseSiglipVisionSession()
+                autoTagger.releaseDinoSession()
             }
             if (missingJtp.isNotEmpty() && autoTagger.ensureJtp3Only {}) {
                 runStage3JtpBatch(
                     items = missingJtp,
                     onProgress = onProgress,
-                    fractionStart = if (missingSiglip.isNotEmpty()) 0.5f else 0f,
+                    fractionStart = if (needStage2.isNotEmpty()) 0.5f else 0f,
                     fractionEnd = 1f,
                     maxTags = options.clampedMaxTags,
                 )
@@ -3524,6 +3800,14 @@ class MediaRepository(
             throw RuntimeException(cause)
         } finally {
             executor.shutdownNow()
+            val wasInterrupted = Thread.interrupted()
+            runCatching {
+                executor.awaitTermination(
+                    if (abandoned.get()) 200L else 1_000L,
+                    TimeUnit.MILLISECONDS,
+                )
+            }
+            if (wasInterrupted) Thread.currentThread().interrupt()
         }
     }
 
@@ -4407,6 +4691,8 @@ class MediaRepository(
         private const val STAGE_JTP = 4
         private const val STAGE_SIGLIP_ATTEMPTED = 8
         private const val STAGE_JTP_ATTEMPTED = 16
+        private const val STAGE_DINO = 32
+        private const val STAGE_DINO_ATTEMPTED = 64
         private const val MIGRATION_SUFFIX = ".v3tmp"
         private const val TAG_INACTIVITY_TIMEOUT_MS = 120_000L
         private const val TAG_MAX_ITEM_TIMEOUT_MS = 15 * 60_000L

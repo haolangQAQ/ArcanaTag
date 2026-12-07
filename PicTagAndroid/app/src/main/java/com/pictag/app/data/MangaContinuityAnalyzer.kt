@@ -4,6 +4,7 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /**
  * 第 5 批 · 漫画上下文连贯分析 + 8×8 分块精细差分。
@@ -249,6 +250,52 @@ object MangaContinuityAnalyzer {
         return (isUniformWhite(a) && isUniformWhite(b)) || (isUniformBlack(a) && isUniformBlack(b))
     }
 
+    /**
+     * 纹理连续边缘判定：排除纯白、纯黑和整行纯色留白（例如白底立绘差分的上下白边），
+     * 要求边缘本身具备一定的横向色彩起伏且上下吻合。
+     */
+    fun isTexturedSeamContinuous(a: FloatArray, b: FloatArray): Boolean {
+        if (a.isEmpty() || a.size != b.size) return false
+        if (isUniformWhite(a) || isUniformWhite(b) || isUniformBlack(a) || isUniformBlack(b)) {
+            return false
+        }
+        if (edgeColorStdDev(a) < 0.035f || edgeColorStdDev(b) < 0.035f) return false
+        return seamSimilarity(a, b) >= SEAM_CONTINUOUS_THRESHOLD
+    }
+
+    /**
+     * 安全条漫接缝裁决：有纹理色彩衔接直接成立；若上下都是纯白/纯黑留白，
+     * 则仅当画面主体变化较大（unchangedRatio < MANGA_LOCKED_MAX）时才判为条漫切片，
+     * 绝不允许上下白边把背景锁死的精细差分劫持成条漫。
+     */
+    fun isVerifiedWebtoonSeam(
+        bottom: FloatArray,
+        top: FloatArray,
+        blockDiff: BlockDiff,
+    ): Boolean {
+        if (isTexturedSeamContinuous(bottom, top)) return true
+        return isSeamContinuous(bottom, top) && blockDiff.unchangedRatio < MANGA_LOCKED_MAX
+    }
+
+    private fun edgeColorStdDev(v: FloatArray): Float {
+        if (v.size < 6) return 0f
+        val cols = v.size / 3
+        val luma = FloatArray(cols)
+        var sum = 0f
+        for (c in 0 until cols) {
+            val l = 0.299f * v[c * 3] + 0.587f * v[c * 3 + 1] + 0.114f * v[c * 3 + 2]
+            luma[c] = l
+            sum += l
+        }
+        val mean = sum / cols
+        var sq = 0f
+        for (l in luma) {
+            val d = l - mean
+            sq += d * d
+        }
+        return sqrt(sq / cols)
+    }
+
     private fun meanOf(v: FloatArray): Float = if (v.isEmpty()) 0f else v.sum() / v.size
 
     private fun isUniformWhite(v: FloatArray): Boolean = meanOf(v) >= 0.97f
@@ -463,6 +510,121 @@ object MangaContinuityAnalyzer {
         )
     }
 
+    /** 精细差分：剔除双方皆为空白纯色的背景块后，对有效绘制块做锁死与局部变化校验。 */
+    data class FineDiffCheck(
+        val blockDiff: BlockDiff,
+        val activeBlockCount: Int,
+        val activeLockedRatio: Float,
+        val activeChangedRatio: Float,
+        val isVerifiedFineDiff: Boolean,
+        val isExactDuplicate: Boolean,
+    )
+
+    fun toGrayscale(pixels: IntArray): IntArray = IntArray(pixels.size) { i ->
+        val px = pixels[i]
+        val r = (px ushr 16) and 0xFF
+        val g = (px ushr 8) and 0xFF
+        val b = px and 0xFF
+        (299 * r + 587 * g + 114 * b) / 1000
+    }
+
+    /**
+     * 前景加权 8×8 精细差分检验：
+     * 解决「白底/纯色背景占画面一半以上时，不同角色的两张图因背景块全相等而误判成差分」的问题。
+     */
+    fun verifyFineDiff(a128: IntArray, b128: IntArray): FineDiffCheck {
+        val diff = compareBlocks(a128, b128)
+        val side = BLOCK_SIDE
+        val grid = BLOCK_GRID
+        val cell = side / grid
+        if (a128.size < side * side || b128.size < side * side) {
+            return FineDiffCheck(diff, 0, 0f, 0f, isVerifiedFineDiff = false, isExactDuplicate = false)
+        }
+        val n = cell * cell
+        var activeBlocks = 0
+        var activeUnchanged = 0
+        var activeChanged = 0
+        var activeModerate = 0
+        var maxActiveDelta = 0f
+
+        for (gy in 0 until grid) {
+            for (gx in 0 until grid) {
+                var ra = 0f; var ga = 0f; var ba = 0f
+                var rb = 0f; var gb = 0f; var bb = 0f
+                var laSum = 0f; var lbSum = 0f
+                for (y in 0 until cell) {
+                    val row = (gy * cell + y) * side
+                    for (x in 0 until cell) {
+                        val pa = a128[row + gx * cell + x]
+                        val pb = b128[row + gx * cell + x]
+                        val ar = ch(pa, 16); val ag = ch(pa, 8); val ab = ch(pa, 0)
+                        val br = ch(pb, 16); val bg = ch(pb, 8); val bbv = ch(pb, 0)
+                        ra += ar; ga += ag; ba += ab
+                        rb += br; gb += bg; bb += bbv
+                        laSum += 0.299f * ar + 0.587f * ag + 0.114f * ab
+                        lbSum += 0.299f * br + 0.587f * bg + 0.114f * bbv
+                    }
+                }
+                val meanLa = laSum / n
+                val meanLb = lbSum / n
+                var spreadA = 0f
+                var spreadB = 0f
+                for (y in 0 until cell) {
+                    val row = (gy * cell + y) * side
+                    for (x in 0 until cell) {
+                        val pa = a128[row + gx * cell + x]
+                        val pb = b128[row + gx * cell + x]
+                        val la = 0.299f * ch(pa, 16) + 0.587f * ch(pa, 8) + 0.114f * ch(pa, 0)
+                        val lb = 0.299f * ch(pb, 16) + 0.587f * ch(pb, 8) + 0.114f * ch(pb, 0)
+                        spreadA += abs(la - meanLa)
+                        spreadB += abs(lb - meanLb)
+                    }
+                }
+                spreadA /= n
+                spreadB /= n
+                val delta = (abs(ra - rb) + abs(ga - gb) + abs(ba - bb)) / (3f * n)
+                val bothFlatBackground = delta < 10f && spreadA < 10f && spreadB < 10f
+                if (!bothFlatBackground) {
+                    activeBlocks++
+                    if (delta > maxActiveDelta) maxActiveDelta = delta
+                    when {
+                        delta < BLOCK_UNCHANGED_DELTA -> activeUnchanged++
+                        delta > BLOCK_CHANGED_DELTA -> activeChanged++
+                        else -> activeModerate++
+                    }
+                }
+            }
+        }
+
+        val activeLockedRatio = if (activeBlocks > 0) activeUnchanged.toFloat() / activeBlocks else diff.unchangedRatio
+        val activeChangedRatio = if (activeBlocks > 0) activeChanged.toFloat() / activeBlocks else diff.changedRatio
+        val activeTouchedRatio = if (activeBlocks > 0) {
+            (activeChanged + activeModerate).toFloat() / activeBlocks
+        } else {
+            diff.changedRatio + diff.moderateRatio
+        }
+        val isExactDuplicate = diff.unchangedRatio >= EXACT_UNCHANGED_RATIO &&
+            diff.changedRatio == 0f &&
+            (activeBlocks == 0 || activeLockedRatio >= 0.94f)
+        val isVerifiedFineDiff = !isExactDuplicate &&
+            activeBlocks >= 4 &&
+            diff.unchangedRatio >= 0.45f &&
+            activeLockedRatio >= 0.50f &&
+            (
+                activeChangedRatio in 0.04f..0.48f ||
+                    (activeLockedRatio >= 0.72f && activeTouchedRatio in 0.04f..0.45f && maxActiveDelta >= 10f)
+                )
+
+        return FineDiffCheck(
+            blockDiff = diff,
+            activeBlockCount = activeBlocks,
+            activeLockedRatio = activeLockedRatio,
+            activeChangedRatio = activeChangedRatio,
+            isVerifiedFineDiff = isVerifiedFineDiff,
+            isExactDuplicate = isExactDuplicate,
+        )
+    }
+
     /** 一步到位：从两张原图像素直接得到 8×8 报告。 */
     fun blockDiffOf(
         pixelsA: IntArray,
@@ -472,6 +634,18 @@ object MangaContinuityAnalyzer {
         widthB: Int,
         heightB: Int,
     ): BlockDiff = compareBlocks(
+        resizeToBlockSide(pixelsA, widthA, heightA),
+        resizeToBlockSide(pixelsB, widthB, heightB),
+    )
+
+    fun fineDiffOf(
+        pixelsA: IntArray,
+        widthA: Int,
+        heightA: Int,
+        pixelsB: IntArray,
+        widthB: Int,
+        heightB: Int,
+    ): FineDiffCheck = verifyFineDiff(
         resizeToBlockSide(pixelsA, widthA, heightA),
         resizeToBlockSide(pixelsB, widthB, heightB),
     )

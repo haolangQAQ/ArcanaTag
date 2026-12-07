@@ -16,6 +16,8 @@ import androidx.paging.cachedIn
 import androidx.paging.map
 import com.pictag.app.data.AlbumWithItems
 import com.pictag.app.data.AiFeatureSummary
+import com.pictag.app.data.BatchAlbumCreateRequest
+import com.pictag.app.data.BatchAlbumCreateResult
 import com.pictag.app.data.DuplicateScanGroup
 import com.pictag.app.data.ImportCoordinator
 import com.pictag.app.data.ImportMediaCategory
@@ -269,7 +271,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
         viewModelScope.launch(Dispatchers.IO) {
             TaggingRuntime.state.collect { snapshot ->
-                if (snapshot != null && snapshot.running) _taggingState.value = snapshot
+                if (snapshot != null) _taggingState.value = snapshot
             }
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -752,6 +754,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun stopTaggingNow() {
         val current = _taggingState.value
         if (!current.running) return
+        AppLogger.i("Tagging", "用户请求停止打标 (${current.processed}/${current.total})")
         taggingQueueGeneration++
         repository.taggingCancelled = true
         repository.taggingPaused = false
@@ -794,6 +797,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         retryFailed: Boolean,
         fromImport: Boolean,
     ) {
+        AppLogger.i(
+            "Tagging",
+            "开始后台打标 targetIds=${targetIds?.size ?: -1} backfill=$includeBackfill retry=$retryFailed fromImport=$fromImport",
+        )
         repository.taggingPaused = false
         repository.taggingCancelled = false
         lastNotifyProcessed = 0
@@ -889,6 +896,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
             val downgradeNote = if (summary.memoryDowngraded) "（内存紧张，已自动切换快速模型）" else ""
+            AppLogger.i(
+                "Tagging",
+                "打标结束 cancelled=${summary.cancelled} tagged=${summary.tagged} failed=${summary.failed}",
+            )
             publishTaggingState(TransferUiState(
                 running = false,
                 paused = false,
@@ -1453,6 +1464,15 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             }
             onCreated(albumId)
         }
+    }
+
+    suspend fun createAlbumsBatch(
+        requests: List<BatchAlbumCreateRequest>,
+    ): BatchAlbumCreateResult {
+        if (_decoyMode.value || requests.isEmpty()) {
+            return BatchAlbumCreateResult(emptySet(), emptyList())
+        }
+        return repository.createAlbumsBatch(requests)
     }
 
     fun setAlbumLayoutMode(albumId: Long, mode: String) {

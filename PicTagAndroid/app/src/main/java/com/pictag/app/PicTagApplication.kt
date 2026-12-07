@@ -25,10 +25,18 @@ class PicTagApplication : Application() {
             object : ComponentCallbacks2 {
                 @Suppress("DEPRECATION")
                 override fun onTrimMemory(level: Int) {
-                    if (level >= TRIM_MEMORY_BACKGROUND) {
-                        container.releaseTaggingMemory(all = true)
-                    } else if (level >= TRIM_MEMORY_RUNNING_LOW) {
-                        container.releaseTaggingMemory(all = false)
+                    val taggingActive = com.pictag.app.data.TaggingRuntime.isRunning()
+                    if (taggingActive) {
+                        // 后台打标运行时绝不能释放正在推理的主模型会话；仅释放闲置深度/翻译/辅助会话。
+                        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+                            container.releaseAuxTaggingMemory()
+                        }
+                    } else {
+                        if (level >= TRIM_MEMORY_BACKGROUND) {
+                            container.releaseTaggingMemory(all = true)
+                        } else if (level >= TRIM_MEMORY_RUNNING_LOW) {
+                            container.releaseTaggingMemory(all = false)
+                        }
                     }
                     // #9 深度模型 Session 也占内存（26 MB 模型 + 激活），
                     // 内存紧张时立刻释放，避免 8G/12G 机型被拖垮。
@@ -41,7 +49,11 @@ class PicTagApplication : Application() {
                 override fun onConfigurationChanged(newConfig: Configuration) = Unit
 
                 override fun onLowMemory() {
-                    container.releaseTaggingMemory(all = true)
+                    if (com.pictag.app.data.TaggingRuntime.isRunning()) {
+                        container.releaseAuxTaggingMemory()
+                    } else {
+                        container.releaseTaggingMemory(all = true)
+                    }
                     DepthEstimator.releaseSession()
                     MarianTranslator.release()
                 }
@@ -81,6 +93,10 @@ class AppContainer(context: Context) {
 
     fun releaseTaggingMemory(all: Boolean) {
         if (all) autoTagger.releaseAllSessions() else autoTagger.releaseHighSession()
+    }
+
+    fun releaseAuxTaggingMemory() {
+        autoTagger.releaseAuxSessionsOnly()
     }
 
     val repository: MediaRepository by lazy {

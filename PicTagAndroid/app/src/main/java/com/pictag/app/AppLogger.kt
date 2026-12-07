@@ -36,6 +36,9 @@ object AppLogger {
     private var logDir: File? = null
 
     @Volatile
+    private var mirrorLogDir: File? = null
+
+    @Volatile
     private var installed = false
 
     /** Application.onCreate 调用一次；重复调用安全。 */
@@ -44,6 +47,14 @@ object AppLogger {
         val dir = File(app.filesDir, "logs")
         runCatching { if (!dir.exists()) dir.mkdirs() }
         logDir = dir
+        val extDir = runCatching { app.getExternalFilesDir("logs") }
+            .getOrNull()
+            ?.takeIf { it.absolutePath != dir.absolutePath }
+        if (extDir != null) {
+            runCatching { if (!extDir.exists()) extDir.mkdirs() }
+            mirrorLogDir = extDir
+            writer.execute { runCatching { backfillMirrorLogs(dir, extDir) } }
+        }
         if (!installed) {
             installed = true
             val previous = Thread.getDefaultUncaughtExceptionHandler()
@@ -53,8 +64,11 @@ object AppLogger {
                 previous?.uncaughtException(thread, error)
             }
         }
-        i("AppLogger", "started pid=${android.os.Process.myPid()} log=${dir.absolutePath}")
+        i("AppLogger", "started pid=${android.os.Process.myPid()} log=${dir.absolutePath} adb=${extDir?.absolutePath ?: "none"}")
     }
+
+    /** ADB 可直接读取的外部私有目录日志路径（无需 root / debuggable）。 */
+    fun adbLogPath(): String? = mirrorLogDir?.let { File(it, "pictag.log").absolutePath }
 
     fun d(tag: String, message: String) = log("D", tag, message, null)
     fun i(tag: String, message: String) = log("I", tag, message, null)
@@ -102,7 +116,35 @@ object AppLogger {
         }
         // 错误单独进环形缓冲：即使日志文件被轮转/清空，最近 50 条 E 仍可在诊断页直接看到。
         if (level == "E") pushErrorEntry(line)
-        writer.execute { runCatching { appendLine(dir, line) } }
+        if (level == "E" || level == "W") {
+            val summary = safeMessage.take(500)
+            runCatching {
+                if (level == "E") {
+                    android.util.Log.e("PicTag-$tag", summary, error)
+                } else {
+                    android.util.Log.w("PicTag-$tag", summary, error)
+                }
+            }
+        }
+        val mirror = mirrorLogDir
+        writer.execute {
+            runCatching { appendLine(dir, line) }
+            if (mirror != null) {
+                runCatching { appendLine(mirror, line) }
+            }
+        }
+    }
+
+    private fun backfillMirrorLogs(srcDir: File, dstDir: File) {
+        if (!dstDir.exists()) dstDir.mkdirs()
+        val names = listOf("pictag.log") + (1..ROTATION_COUNT).map { "pictag.$it.log" }
+        for (name in names) {
+            val src = File(srcDir, name)
+            val dst = File(dstDir, name)
+            if (src.exists() && src.length() > 0L && (!dst.exists() || dst.length() < src.length())) {
+                src.copyTo(dst, overwrite = true)
+            }
+        }
     }
 
     @Synchronized
@@ -160,6 +202,7 @@ object AppLogger {
     internal fun writeLineForTest(line: String) {
         val dir = logDir ?: return
         appendLine(dir, line)
+        mirrorLogDir?.let { mirror -> runCatching { appendLine(mirror, line) } }
     }
 
     /** 最近 N 行；先读当前文件，不足再读轮转文件。此方法是同步磁盘读，调用方应在 IO 线程。 */
@@ -180,10 +223,15 @@ object AppLogger {
     /** 清空当前日志及所有轮转文件；异步执行。 */
     fun clear() {
         synchronized(this) { errorRing.clear() }
+        val mirror = mirrorLogDir
         writer.execute {
             val dir = logDir ?: return@execute
             File(dir, "pictag.log").delete()
             for (i in 1..ROTATION_COUNT) File(dir, "pictag.$i.log").delete()
+            if (mirror != null) {
+                File(mirror, "pictag.log").delete()
+                for (i in 1..ROTATION_COUNT) File(mirror, "pictag.$i.log").delete()
+            }
         }
     }
 

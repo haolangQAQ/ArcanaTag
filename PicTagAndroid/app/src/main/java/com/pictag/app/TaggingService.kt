@@ -25,6 +25,7 @@ import kotlin.math.roundToInt
 class TaggingService : Service() {
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         ensureChannel(this)
         acquireWakeLock(this)
     }
@@ -79,6 +80,7 @@ class TaggingService : Service() {
     }
 
     override fun onDestroy() {
+        activeInstance = null
         releaseWakeLock()
         runCatching {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -87,6 +89,16 @@ class TaggingService : Service() {
         }
         clearSessionState()
         super.onDestroy()
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        AppLogger.w("TaggingService", "dataSync FGS 达到系统时长上限 (startId=$startId type=$fgsType)，安全暂停打标")
+        if (lastSnapshot?.paused != true) {
+            runCatching { onActionCallback?.invoke(ACTION_TOGGLE_PAUSE) }
+        }
+        releaseWakeLock()
+        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        runCatching { stopSelf(startId) }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -162,6 +174,9 @@ class TaggingService : Service() {
         private var lastSnapshot: NotificationSnapshot? = null
 
         @Volatile
+        private var activeInstance: TaggingService? = null
+
+        @Volatile
         private var channelReady: Boolean = false
 
         internal data class NotificationSnapshot(
@@ -215,6 +230,9 @@ class TaggingService : Service() {
         ) {
             runCatching {
                 ensureChannel(context)
+                activeInstance?.let { svc ->
+                    if (paused) svc.releaseWakeLock() else svc.acquireWakeLock(svc)
+                }
                 if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
                     return@runCatching
                 }

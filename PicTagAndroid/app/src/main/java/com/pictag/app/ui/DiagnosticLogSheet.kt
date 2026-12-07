@@ -3,6 +3,7 @@ package com.pictag.app.ui
 import android.content.Intent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -93,8 +94,13 @@ internal fun DiagnosticLogSheet(onDismiss: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text("诊断日志", style = MaterialTheme.typography.headlineSmall)
+            val adbPath = remember { AppLogger.adbLogPath() }
             Text(
-                "路径：${context.filesDir}/logs/pictag.log · 单文件 3 MB · 保留 2 份轮转",
+                if (adbPath != null) {
+                    "ADB 可直读：$adbPath · 单文件 3 MB · 保留 2 份轮转"
+                } else {
+                    "路径：${context.filesDir}/logs/pictag.log · 单文件 3 MB · 保留 2 份轮转"
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -197,20 +203,26 @@ internal fun DiagnosticLogSheet(onDismiss: () -> Unit) {
                         modifier = Modifier.padding(14.dp),
                     )
                 } else {
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { },
-                    ) {
-                        items(lines) { line ->
-                            Text(
-                                line,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 10.sp,
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
-                            )
+                    SelectionContainer {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            items(lines) { line ->
+                                Text(
+                                    line,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    maxLines = 6,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            clipboard.setText(AnnotatedString(line))
+                                            notice = "已复制该条日志"
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 3.dp),
+                                )
+                            }
                         }
                     }
                 }

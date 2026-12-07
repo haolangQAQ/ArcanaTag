@@ -59,7 +59,9 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -88,6 +90,8 @@ internal fun SeriesOrganizerSheet(
     onDismiss: () -> Unit,
     focusMediaId: Long? = null,
 ) {
+    val scope = rememberCoroutineScope()
+    var batchCreating by remember { mutableStateOf(false) }
     var refreshNonce by remember { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(true) }
     val listState = rememberLazyListState()
@@ -457,6 +461,7 @@ internal fun SeriesOrganizerSheet(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     val existing = candidate.targetExistingAlbum
+                                    val minIds = if (candidate.kind == SeriesClusterKind.VERTICAL_MANGA) 1 else 2
                                     val cKind = when (candidate.kind) {
                                         SeriesClusterKind.VISUAL_ALT -> "diff"
                                         SeriesClusterKind.VERTICAL_MANGA -> "vertical_manga"
@@ -480,6 +485,7 @@ internal fun SeriesOrganizerSheet(
                                                     true,
                                                 )
                                                 viewModel.refineAlbumClusterTags(existing.id)
+                                                batchChecked.remove(candidate.signature)
                                                 candidates = candidates.filterNot { it.signature == candidate.signature }
                                                 onCreatedOrMerged(
                                                     "已将 ${orderedSelectedIds.size} 项并入收藏夹「${existing.name}」并完成标签互校",
@@ -488,7 +494,7 @@ internal fun SeriesOrganizerSheet(
                                             },
                                         )
                                         OutlinedButton(
-                                            enabled = orderedSelectedIds.size >= 2 && folderName.isNotBlank(),
+                                            enabled = orderedSelectedIds.size >= minIds && folderName.isNotBlank(),
                                             shape = CircleShape,
                                             onClick = {
                                                 val targetName = folderName.trim()
@@ -502,6 +508,7 @@ internal fun SeriesOrganizerSheet(
                                                     if (createdId != null) {
                                                         viewModel.refineAlbumClusterTags(createdId)
                                                     }
+                                                    batchChecked.remove(candidate.signature)
                                                     candidates = candidates.filterNot { it.signature == candidate.signature }
                                                     onCreatedOrMerged(
                                                         "已新建收藏夹「$targetName」(${orderedSelectedIds.size} 项)",
@@ -515,7 +522,7 @@ internal fun SeriesOrganizerSheet(
                                     } else {
                                         PrismaticActionButton(
                                             text = "新建收藏夹收纳 (${orderedSelectedIds.size}张)",
-                                            enabled = orderedSelectedIds.size >= 2 && folderName.isNotBlank(),
+                                            enabled = orderedSelectedIds.size >= minIds && folderName.isNotBlank(),
                                             modifier = Modifier.weight(1f),
                                             onClick = {
                                                 val targetName = folderName.trim()
@@ -529,6 +536,7 @@ internal fun SeriesOrganizerSheet(
                                                     if (createdId != null) {
                                                         viewModel.refineAlbumClusterTags(createdId)
                                                     }
+                                                    batchChecked.remove(candidate.signature)
                                                     candidates = candidates.filterNot { it.signature == candidate.signature }
                                                     onCreatedOrMerged(
                                                         "已新建收藏夹「$targetName」(${orderedSelectedIds.size} 项)",
@@ -577,42 +585,61 @@ internal fun SeriesOrganizerSheet(
                             fontWeight = FontWeight.Bold,
                         )
                         PrismaticActionButton(
-                            text = "一键批量建夹 (${checkedBatchList.size})",
+                            text = if (batchCreating) {
+                                "正在批量建夹…"
+                            } else {
+                                "一键批量建夹 (${checkedBatchList.size})"
+                            },
+                            enabled = !batchCreating,
                             onClick = {
-                                val doneSigs = HashSet<String>()
-                                checkedBatchList.forEach { c ->
+                                if (batchCreating) return@PrismaticActionButton
+                                val requests = checkedBatchList.mapNotNull { c ->
+                                    val minIds = if (c.kind == SeriesClusterKind.VERTICAL_MANGA) 1 else 2
                                     val activeIds = selectedMemberIds[c.signature]
                                         ?: c.items.map { it.id }.toSet()
                                     val ids = c.items.map { it.id }.filter { it in activeIds }
                                     val targetName = (editedNames[c.signature] ?: c.suggestedName).trim()
-                                    if (ids.size >= 2 && targetName.isNotEmpty()) {
-                                        val bKind = when (c.kind) {
-                                            SeriesClusterKind.VISUAL_ALT -> "diff"
-                                            SeriesClusterKind.VERTICAL_MANGA -> "vertical_manga"
-                                            else -> "comic"
+                                    if (ids.size < minIds || targetName.isEmpty()) return@mapNotNull null
+                                    val bKind = when (c.kind) {
+                                        SeriesClusterKind.VISUAL_ALT -> "diff"
+                                        SeriesClusterKind.VERTICAL_MANGA -> "vertical_manga"
+                                        else -> "comic"
+                                    }
+                                    val bReadMode = if (c.kind == SeriesClusterKind.VERTICAL_MANGA) {
+                                        "webtoon"
+                                    } else {
+                                        "standard"
+                                    }
+                                    com.pictag.app.data.BatchAlbumCreateRequest(
+                                        signature = c.signature,
+                                        name = targetName,
+                                        orderedIds = ids,
+                                        readMode = bReadMode,
+                                        clusterKind = bKind,
+                                        collapseInGallery = true,
+                                        targetExistingAlbumId = c.targetExistingAlbum?.id,
+                                    )
+                                }
+                                if (requests.isEmpty()) return@PrismaticActionButton
+                                scope.launch {
+                                    batchCreating = true
+                                    try {
+                                        val result = viewModel.createAlbumsBatch(requests)
+                                        result.completedSignatures.forEach { sig ->
+                                            batchChecked.remove(sig)
+                                            editedNames.remove(sig)
+                                            selectedMemberIds.remove(sig)
                                         }
-                                        val bReadMode = if (c.kind == SeriesClusterKind.VERTICAL_MANGA) {
-                                            "webtoon"
-                                        } else {
-                                            "standard"
-                                        }
-                                        viewModel.createAlbumWithItems(
-                                            name = targetName,
-                                            orderedIds = ids,
-                                            readMode = bReadMode,
-                                            clusterKind = bKind,
-                                            collapseInGallery = true,
-                                        ) { createdId ->
-                                            if (createdId != null) {
-                                                viewModel.refineAlbumClusterTags(createdId)
-                                            }
-                                        }
-                                        doneSigs += c.signature
+                                        candidates = candidates.filterNot { it.signature in result.completedSignatures }
+                                        refreshNonce++
+                                        onCreatedOrMerged(
+                                            "已一次性完成 ${result.completedSignatures.size} 组收纳建夹",
+                                            null,
+                                        )
+                                    } finally {
+                                        batchCreating = false
                                     }
                                 }
-                                candidates = candidates.filterNot { it.signature in doneSigs }
-                                refreshNonce++
-                                onCreatedOrMerged("已批量整理 ${doneSigs.size} 组套图/差分到收藏夹", null)
                             },
                         )
                     }
