@@ -46,6 +46,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import org.json.JSONObject
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
@@ -220,6 +221,17 @@ class MediaRepository(
         (Runtime.getRuntime().maxMemory() / 8).toInt().coerceAtLeast(12 * 1024 * 1024),
     ) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
+
+    /** 内存告急或切后台时按压力档位收缩图片 LruCache，降低后台 PSS。 */
+    fun trimImageCaches(evictAll: Boolean) {
+        if (evictAll) {
+            fullImageCache.evictAll()
+            thumbCache.evictAll()
+        } else {
+            fullImageCache.evictAll()
+            thumbCache.trimToSize((thumbCache.maxSize() / 2).coerceAtLeast(1))
+        }
     }
 
     // Fast scrolling otherwise starts dozens of decrypt/decode jobs at once,
@@ -1065,7 +1077,10 @@ class MediaRepository(
                 } else {
                     val source = File(mediaDir, entity.encryptedName)
                     if (!source.exists()) return@withPermit null
-                    val temp = File(appContext.cacheDir, "full_${entity.id}.img")
+                    val temp = File(
+                        appContext.cacheDir,
+                        "full_${entity.id}_${maxSize}_${UUID.randomUUID()}.img",
+                    )
                     try {
                         decryptFile(source, temp)
                         decodeSampledBitmap(temp, maxSize)
@@ -1548,12 +1563,22 @@ class MediaRepository(
                 return@forEachIndexed
             }
             val decoded = BitmapFactory.decodeByteArray(plain, 0, plain.size) ?: return@forEachIndexed
-            val scaled = if (maxOf(decoded.width, decoded.height) > THUMB_MAX) {
-                scaleDown(decoded, THUMB_MAX)
-            } else {
-                decoded
+            var scaled: Bitmap? = null
+            val newWebp = try {
+                scaled = if (maxOf(decoded.width, decoded.height) > THUMB_MAX) {
+                    scaleDown(decoded, THUMB_MAX)
+                } else {
+                    decoded
+                }
+                compressThumbWebp(scaled, quality = 80)
+            } finally {
+                if (scaled != null && scaled !== decoded && !scaled.isRecycled) {
+                    scaled.recycle()
+                }
+                if (!decoded.isRecycled) {
+                    decoded.recycle()
+                }
             }
-            val newWebp = compressThumbWebp(scaled, quality = 80)
             val encrypted = crypto.encryptBytes(newWebp)
             val tmpFile = File(thumbDir, "$thumbName.slimtmp")
             tmpFile.writeBytes(encrypted)
@@ -1590,17 +1615,37 @@ class MediaRepository(
             val temp = File(appContext.cacheDir, "slim_png_${entity.id}.png")
             try {
                 decryptFile(source, temp)
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(temp.absolutePath, bounds)
+                val pixelCount = bounds.outWidth.toLong() * bounds.outHeight.toLong()
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0 || pixelCount > MAX_ARCHIVE_PNG_PIXELS) {
+                    AppLogger.w(
+                        "StorageSlim",
+                        "跳过超大或异常 PNG 瘦身: ${entity.displayName} (${bounds.outWidth}x${bounds.outHeight})",
+                    )
+                    return@forEachIndexed
+                }
                 val fullOpts = BitmapFactory.Options().apply {
                     inPreferredConfig = Bitmap.Config.ARGB_8888
                     inScaled = false
                 }
-                val rawBmp = BitmapFactory.decodeFile(temp.absolutePath, fullOpts) ?: return@forEachIndexed
-                val rotated = applyExifRotation(temp, rawBmp)
                 val outStream = java.io.ByteArrayOutputStream()
+                var rawBmp: Bitmap? = null
+                var rotated: Bitmap? = null
                 val ok = try {
+                    rawBmp = BitmapFactory.decodeFile(temp.absolutePath, fullOpts) ?: return@forEachIndexed
+                    rotated = applyExifRotation(temp, rawBmp)
                     rotated.compress(webpLossyFormat(), 92, outStream)
+                } catch (oom: OutOfMemoryError) {
+                    AppLogger.w("StorageSlim", "PNG 瘦身内存不足已跳过: ${entity.displayName}", oom)
+                    return@forEachIndexed
                 } finally {
-                    rotated.recycle()
+                    if (rotated != null && rotated !== rawBmp && !rotated.isRecycled) {
+                        rotated.recycle()
+                    }
+                    if (rawBmp != null && !rawBmp.isRecycled) {
+                        rawBmp.recycle()
+                    }
                 }
                 if (!ok) return@forEachIndexed
                 val webpBytes = outStream.toByteArray()
@@ -3211,6 +3256,7 @@ class MediaRepository(
             }
         } finally {
             pendingVideoReps.clear()
+            retireTaggingWorkerExecutor()
             autoTagger.releaseHighSession()
             autoTagger.releaseAllSessions()
         }
@@ -3667,11 +3713,47 @@ class MediaRepository(
         }
     }
 
+    private val taggingWorkerLock = Any()
+    private var taggingWorkerExecutor: ExecutorService? = null
+
+    private fun acquireTaggingWorkerExecutor(): ExecutorService = synchronized(taggingWorkerLock) {
+        val existing = taggingWorkerExecutor
+        if (existing != null && !existing.isShutdown && !existing.isTerminated) {
+            return existing
+        }
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "pictag-tag-worker").apply { isDaemon = true }
+        }.also { taggingWorkerExecutor = it }
+    }
+
+    private fun retireTaggingWorkerExecutor(
+        target: ExecutorService? = null,
+        awaitMs: Long = 500L,
+    ) {
+        val toShutdown = synchronized(taggingWorkerLock) {
+            val current = taggingWorkerExecutor
+            when {
+                target == null -> {
+                    taggingWorkerExecutor = null
+                    current
+                }
+                current === target -> {
+                    taggingWorkerExecutor = null
+                    target
+                }
+                else -> target
+            }
+        } ?: return
+        toShutdown.shutdownNow()
+        val wasInterrupted = Thread.interrupted()
+        runCatching { toShutdown.awaitTermination(awaitMs, TimeUnit.MILLISECONDS) }
+        if (wasInterrupted) Thread.currentThread().interrupt()
+    }
+
     /**
-     * Runs one item on a dedicated thread so a blocked codec/Keystore call can be
-     * abandoned without freezing the rest of the batch. If no decrypt/frame stage
-     * arrives for two minutes, the item is marked failed and the batch stops with
-     * a visible error instead of sitting at 0/N forever.
+     * Runs one item on a reusable worker thread so a blocked codec/Keystore call can be
+     * abandoned without freezing the rest of the batch. Only when an item times out or is
+     * cancelled while blocked is the worker executor retired and replaced.
      */
     private fun tagEntityWithWatchdog(
         entity: MediaEntity,
@@ -3679,9 +3761,7 @@ class MediaRepository(
     ): TaggingResult {
         val lastProgressAt = AtomicLong(SystemClock.elapsedRealtime())
         val abandoned = AtomicBoolean(false)
-        val executor = Executors.newSingleThreadExecutor { runnable ->
-            Thread(runnable, "pictag-tag-${entity.id}").apply { isDaemon = true }
-        }
+        val executor = acquireTaggingWorkerExecutor()
         val future = executor.submit<TaggingResult> {
             var temp: File? = null
             try {
@@ -3799,15 +3879,9 @@ class MediaRepository(
             if (cause is Exception) throw cause
             throw RuntimeException(cause)
         } finally {
-            executor.shutdownNow()
-            val wasInterrupted = Thread.interrupted()
-            runCatching {
-                executor.awaitTermination(
-                    if (abandoned.get()) 200L else 1_000L,
-                    TimeUnit.MILLISECONDS,
-                )
+            if (abandoned.get()) {
+                retireTaggingWorkerExecutor(executor, awaitMs = 200L)
             }
-            if (wasInterrupted) Thread.currentThread().interrupt()
         }
     }
 
@@ -4686,6 +4760,7 @@ class MediaRepository(
 
     companion object {
         private const val THUMB_MAX = 448
+        private const val MAX_ARCHIVE_PNG_PIXELS = 36_000_000L
         private const val STAGE_LIGHT = 1
         private const val STAGE_SIGLIP = 2
         private const val STAGE_JTP = 4

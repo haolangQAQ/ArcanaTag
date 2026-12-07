@@ -107,6 +107,7 @@ import com.pictag.app.ui.theme.PicTagTokens
 import com.pictag.app.ui.theme.PicTagType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -202,48 +203,67 @@ internal fun VideoPlayer(
     var hudLabel by remember { mutableStateOf<String?>(null) }
     var hudTick by remember { mutableStateOf(0) }
 
-    // Separate retriever for seekbar scrubbing preview bubble so MediaPlayer is never contended
-    var scrubRetriever by remember(source) { mutableStateOf<MediaMetadataRetriever?>(null) }
+    // Separate retriever + backing DataSource for seekbar scrubbing preview bubble
+    // so both MediaMetadataRetriever and StreamingPtG3 MediaDataSource (RandomAccessFile FD) are closed together.
+    var scrubHandle by remember(source) {
+        mutableStateOf<Pair<MediaMetadataRetriever, MediaDataSource?>?>(null)
+    }
+    val scrubRetriever = scrubHandle?.first
     var scrubBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
     LaunchedEffect(source) {
-        val pair = withContext(Dispatchers.IO) {
-            val r = MediaMetadataRetriever()
-            var ds: MediaDataSource? = null
-            val ok = runCatching {
-                when (source) {
-                    is PlaybackVideoSource.StreamingPtG3 -> {
-                        ds = source.crypto.openMediaDataSource(source.file)
-                        r.setDataSource(ds)
-                        true
+        var opened: Pair<MediaMetadataRetriever, MediaDataSource?>? = null
+        var handedOff = false
+        try {
+            opened = withContext(Dispatchers.IO) {
+                val r = MediaMetadataRetriever()
+                var ds: MediaDataSource? = null
+                val ok = runCatching {
+                    when (source) {
+                        is PlaybackVideoSource.StreamingPtG3 -> {
+                            ds = source.crypto.openMediaDataSource(source.file)
+                            r.setDataSource(ds)
+                            true
+                        }
+                        is PlaybackVideoSource.ExternalUri -> {
+                            r.setDataSource(playerContext, source.uri)
+                            true
+                        }
+                        is PlaybackVideoSource.TempFile -> {
+                            r.setDataSource(source.file.absolutePath)
+                            true
+                        }
                     }
-                    is PlaybackVideoSource.ExternalUri -> {
-                        r.setDataSource(playerContext, source.uri)
-                        true
-                    }
-                    is PlaybackVideoSource.TempFile -> {
-                        r.setDataSource(source.file.absolutePath)
-                        true
-                    }
+                }.getOrDefault(false)
+                if (ok && coroutineContext.isActive) {
+                    r to ds
+                } else {
+                    runCatching { r.release() }
+                    runCatching { ds?.close() }
+                    null
                 }
-            }.getOrDefault(false)
-            if (ok) r to ds else {
-                runCatching { r.release() }
-                runCatching { ds?.close() }
-                null
+            }
+            if (opened != null && isActive) {
+                val prev = scrubHandle
+                scrubHandle = opened
+                handedOff = true
+                if (prev != null && prev !== opened) {
+                    runCatching { prev.first.release() }
+                    runCatching { prev.second?.close() }
+                }
+            }
+        } finally {
+            if (!handedOff) {
+                runCatching { opened?.first?.release() }
+                runCatching { opened?.second?.close() }
             }
         }
-        scrubRetriever = pair?.first
-        // Held inside DisposableEffect cleanup below via local tag if needed
-        if (pair != null && scrubRetriever !== pair.first) {
-            runCatching { pair.first.release() }
-            runCatching { pair.second?.close() }
-        }
     }
-    DisposableEffect(scrubRetriever) {
-        val activeRet = scrubRetriever
+    DisposableEffect(scrubHandle) {
+        val activeHandle = scrubHandle
         onDispose {
-            runCatching { activeRet?.release() }
+            runCatching { activeHandle?.first?.release() }
+            runCatching { activeHandle?.second?.close() }
         }
     }
 

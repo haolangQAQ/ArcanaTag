@@ -186,19 +186,40 @@ object MarianTranslator {
     const val IDLE_RELEASE_MS = 60_000L
     private const val REPEAT_NGRAM = 4
 
-    private class Holder {
-        var encoder: OrtSession? = null
-        var decoder: OrtSession? = null
-        var encoderBuffer: ByteBuffer? = null
-        var decoderBuffer: ByteBuffer? = null
-        var tokenizer: SentencePieceBpe? = null
-        var lastUsedAt: Long = 0L
-        var inputNames: Pair<String, String>? = null
-        var decoderInputNames: List<String> = emptyList()
+    private class ManagedBundle(
+        val encoder: OrtSession,
+        val decoder: OrtSession,
+        @Suppress("unused") val encoderBuffer: ByteBuffer?,
+        @Suppress("unused") val decoderBuffer: ByteBuffer?,
+        val tokenizer: SentencePieceBpe,
+    ) {
+        private val guard = ManagedCloseable {
+            runCatching { encoder.close() }
+            runCatching { decoder.close() }
+        }
+
+        val isActive: Boolean
+            get() = guard.isActive
+
+        fun requestClose() {
+            guard.requestClose()
+        }
+
+        inline fun <T> useIfActive(block: () -> T): T? = guard.useIfActive(block)
     }
 
-    private val holder = Holder()
-    private val lock = Any()
+    @Volatile
+    private var activeBundle: ManagedBundle? = null
+
+    @Volatile
+    private var lastUsedAt: Long = 0L
+
+    /** 仅保护 activeBundle / pendingRelease 指针交换，微秒级持有，绝不阻塞主线程 onTrimMemory。 */
+    private val stateLock = Any()
+
+    /** 串行化后台加载与推理，不与 release() 抢同一把锁。 */
+    private val inferLock = Any()
+
     private val idleExecutor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "pictag-translate-idle").apply { isDaemon = true }
     }
@@ -211,10 +232,10 @@ object MarianTranslator {
         appContext = context.applicationContext
     }
 
-    fun isReady(): Boolean = synchronized(lock) { holder.encoder != null }
+    fun isReady(): Boolean = synchronized(stateLock) { activeBundle?.isActive == true }
 
     private fun scheduleIdleRelease() {
-        synchronized(lock) {
+        synchronized(stateLock) {
             pendingRelease?.cancel(false)
             pendingRelease = idleExecutor.schedule(
                 { release() },
@@ -224,18 +245,18 @@ object MarianTranslator {
         }
     }
 
-    /** 释放所有会话（空闲超时 / onTrimMemory / 设置页清理）。 */
+    /** 非阻塞安全释放（空闲超时 / onTrimMemory / 设置页清理）：不阻塞主线程，等待推理自然收尾后关闭原生句柄。 */
     fun release() {
-        synchronized(lock) {
+        val toClose = synchronized(stateLock) {
             pendingRelease?.cancel(false)
             pendingRelease = null
-            runCatching { holder.encoder?.close() }
-            runCatching { holder.decoder?.close() }
-            holder.encoder = null
-            holder.decoder = null
-            holder.encoderBuffer = null
-            holder.decoderBuffer = null
-            holder.lastUsedAt = 0L
+            val detached = activeBundle
+            activeBundle = null
+            lastUsedAt = 0L
+            detached
+        } ?: return
+        idleExecutor.execute {
+            toClose.requestClose()
             AppLogger.i(TAG, "sessions released")
         }
     }
@@ -275,30 +296,50 @@ object MarianTranslator {
         }
     }
 
-    private fun ensureLoaded(context: Context): Boolean {
-        if (holder.encoder != null && holder.decoder != null) {
-            holder.lastUsedAt = System.currentTimeMillis()
-            scheduleIdleRelease()
-            return true
+    private fun obtainBundle(context: Context): ManagedBundle? {
+        synchronized(stateLock) {
+            activeBundle?.takeIf { it.isActive }?.let { existing ->
+                lastUsedAt = System.currentTimeMillis()
+                pendingRelease?.cancel(false)
+                pendingRelease = null
+                return existing
+            }
         }
+        var encSession: OrtSession? = null
+        var decSession: OrtSession? = null
         return runCatching {
             val env = OrtEnvironment.getEnvironment()
             val (encBuf, encBytes) = mapAssetOrRead(context, "models/translate/ja_zh_encoder_q8.onnx")
             val (decBuf, decBytes) = mapAssetOrRead(context, "models/translate/ja_zh_decoder_q8.onnx")
-            holder.encoderBuffer = encBuf
-            holder.decoderBuffer = decBuf
-            holder.encoder = createSession(env, encBuf, encBytes)
-            holder.decoder = createSession(env, decBuf, decBytes)
-            holder.tokenizer = SentencePieceBpe.load(context, "ja")
-            holder.decoderInputNames = holder.decoder!!.inputNames.toList()
-            holder.lastUsedAt = System.currentTimeMillis()
+            encSession = createSession(env, encBuf, encBytes)
+            decSession = createSession(env, decBuf, decBytes)
+            val tok = SentencePieceBpe.load(context, "ja")
+                ?: error("分词模型加载失败")
+            val bundle = ManagedBundle(
+                encoder = encSession!!,
+                decoder = decSession!!,
+                encoderBuffer = encBuf,
+                decoderBuffer = decBuf,
+                tokenizer = tok,
+            )
+            val stale = synchronized(stateLock) {
+                val old = activeBundle
+                activeBundle = bundle
+                lastUsedAt = System.currentTimeMillis()
+                old
+            }
+            if (stale != null && stale !== bundle) {
+                idleExecutor.execute { stale.requestClose() }
+            }
             scheduleIdleRelease()
             AppLogger.i(TAG, "sessions loaded (mmap=${encBuf != null && decBuf != null})")
-            true
-        }.onFailure {
-            AppLogger.e(TAG, "翻译模型加载失败", it)
+            bundle
+        }.onFailure { err ->
+            AppLogger.e(TAG, "翻译模型加载失败", err)
+            runCatching { encSession?.close() }
+            runCatching { decSession?.close() }
             release()
-        }.getOrDefault(false)
+        }.getOrNull()
     }
 
     /**
@@ -307,122 +348,128 @@ object MarianTranslator {
     fun translateJaToZh(text: String): TranslateOutput? {
         val context = appContext ?: return null
         if (text.isBlank()) return null
-        synchronized(lock) {
-            if (!ensureLoaded(context)) return null
-            val tokenizer = holder.tokenizer ?: return null
-            val encoder = holder.encoder ?: return null
-            val decoder = holder.decoder ?: return null
+        synchronized(inferLock) {
             val started = System.currentTimeMillis()
-            return try {
-                runCatching {
-                    val srcIds = tokenizer.encode(text)
-                    val batch = 1
-                    val srcLen = srcIds.size
-                    val env = OrtEnvironment.getEnvironment()
+            for (attempt in 0..1) {
+                val bundle = obtainBundle(context) ?: return null
+                var ran = false
+                val result = bundle.useIfActive {
+                    ran = true
+                    runCatching {
+                        val tokenizer = bundle.tokenizer
+                        val encoder = bundle.encoder
+                        val decoder = bundle.decoder
+                        val srcIds = tokenizer.encode(text)
+                        val batch = 1
+                        val srcLen = srcIds.size
+                        val env = OrtEnvironment.getEnvironment()
 
-                    val idsTensor = OnnxTensor.createTensor(
-                        env,
-                        LongBuffer.wrap(srcIds),
-                        longArrayOf(batch.toLong(), srcLen.toLong()),
-                    )
-                    val maskArray = LongArray(srcLen) { 1L }
-                    val maskTensor = OnnxTensor.createTensor(
-                        env,
-                        LongBuffer.wrap(maskArray),
-                        longArrayOf(batch.toLong(), srcLen.toLong()),
-                    )
-                    maskTensor.use { mask ->
-                        val hidden = idsTensor.use { ids ->
-                            encoder.run(
-                                mapOf(
-                                    "input_ids" to ids,
-                                    "attention_mask" to mask,
-                                )
-                            ).use { out ->
-                                val outTensor = out.get(0) as OnnxTensor
-                                val shape = outTensor.info.shape
-                                outTensor.floatBuffer.let { buf ->
-                                    buf.rewind()
-                                    FloatArray(buf.remaining()).also { buf.get(it) }
-                                } to shape
-                            }
-                        }
-
-                        // Marian 解码输入始终以 decoderStartId 开头：[decoderStartId, tok0, tok1, ...]
-                        val decSeq = ArrayList<Long>(MAX_NEW_TOKENS + 1).apply {
-                            add(tokenizer.decoderStartId.toLong())
-                        }
-                        val generated = ArrayList<Long>(MAX_NEW_TOKENS)
-                        for (step in 0 until MAX_NEW_TOKENS) {
-                            val nxt = runDecoderStep(decoder, hidden, mask, decSeq.toLongArray())
-                            if (nxt == null) break
-                            if (nxt == tokenizer.eosId.toLong()) break
-                            decSeq.add(nxt)
-                            generated.add(nxt)
-                            if (hasRepeatingNgram(generated, REPEAT_NGRAM)) break
-                        }
-                        val textOut = tokenizer.decode(generated.toLongArray())
-                        TranslateOutput(
-                            text = textOut,
-                            tokens = generated.size,
-                            elapsedMs = System.currentTimeMillis() - started,
+                        val idsTensor = OnnxTensor.createTensor(
+                            env,
+                            LongBuffer.wrap(srcIds),
+                            longArrayOf(batch.toLong(), srcLen.toLong()),
                         )
-                    }
-                }.onFailure {
-                    AppLogger.e(TAG, "翻译失败 len=${text.length}", it)
-                }.getOrNull()
-            } finally {
-                holder.lastUsedAt = System.currentTimeMillis()
-                scheduleIdleRelease()
+                        val maskArray = LongArray(srcLen) { 1L }
+                        val maskTensor = OnnxTensor.createTensor(
+                            env,
+                            LongBuffer.wrap(maskArray),
+                            longArrayOf(batch.toLong(), srcLen.toLong()),
+                        )
+                        maskTensor.use { mask ->
+                            val hidden = idsTensor.use { ids ->
+                                encoder.run(
+                                    mapOf(
+                                        "input_ids" to ids,
+                                        "attention_mask" to mask,
+                                    )
+                                ).use { out ->
+                                    val outTensor = out.get(0) as OnnxTensor
+                                    val shape = outTensor.info.shape
+                                    outTensor.floatBuffer.let { buf ->
+                                        buf.rewind()
+                                        FloatArray(buf.remaining()).also { buf.get(it) }
+                                    } to shape
+                                }
+                            }
+
+                            // Marian 解码输入始终以 decoderStartId 开头：[decoderStartId, tok0, tok1, ...]
+                            val decSeq = ArrayList<Long>(MAX_NEW_TOKENS + 1).apply {
+                                add(tokenizer.decoderStartId.toLong())
+                            }
+                            val generated = ArrayList<Long>(MAX_NEW_TOKENS)
+                            val (hiddenData, hiddenShape) = hidden
+                            OnnxTensor.createTensor(
+                                env,
+                                FloatBuffer.wrap(hiddenData),
+                                hiddenShape,
+                            ).use { hiddenTensor ->
+                                for (step in 0 until MAX_NEW_TOKENS) {
+                                    val nxt = runDecoderStep(decoder, hiddenTensor, mask, decSeq.toLongArray())
+                                    if (nxt == null) break
+                                    if (nxt == tokenizer.eosId.toLong()) break
+                                    decSeq.add(nxt)
+                                    generated.add(nxt)
+                                    if (hasRepeatingNgram(generated, REPEAT_NGRAM)) break
+                                }
+                            }
+                            val textOut = tokenizer.decode(generated.toLongArray())
+                            TranslateOutput(
+                                text = textOut,
+                                tokens = generated.size,
+                                elapsedMs = System.currentTimeMillis() - started,
+                            )
+                        }
+                    }.onFailure {
+                        AppLogger.e(TAG, "翻译失败 len=${text.length}", it)
+                    }.getOrNull()
+                }
+                if (ran) {
+                    synchronized(stateLock) { lastUsedAt = System.currentTimeMillis() }
+                    scheduleIdleRelease()
+                    return result
+                }
             }
+            return null
         }
     }
 
     private fun runDecoderStep(
         decoder: OrtSession,
-        hidden: Pair<FloatArray, LongArray>,
+        hiddenTensor: OnnxTensor,
         maskTensor: OnnxTensor,
         decoderInputIds: LongArray,
     ): Long? = runCatching {
         val env = OrtEnvironment.getEnvironment()
-        val (hiddenData, hiddenShape) = hidden
         val decTensor = OnnxTensor.createTensor(
             env,
             LongBuffer.wrap(decoderInputIds),
             longArrayOf(1L, decoderInputIds.size.toLong()),
         )
-        val hiddenTensor = OnnxTensor.createTensor(
-            env,
-            FloatBuffer.wrap(hiddenData),
-            hiddenShape,
-        )
         decTensor.use { dec ->
-            hiddenTensor.use { h ->
-                decoder.run(
-                    mapOf(
-                        "encoder_attention_mask" to maskTensor,
-                        "input_ids" to dec,
-                        "encoder_hidden_states" to h,
-                    )
-                ).use { out ->
-                    val logits = out.get(0) as OnnxTensor
-                    val buf = logits.floatBuffer
-                    buf.rewind()
-                    val vocab = logits.info.shape.lastOrNull()?.toInt()?.takeIf { it > 0 } ?: 65001
-                    val total = buf.remaining()
-                    if (total < vocab) return@use null
-                    val lastRow = (total / vocab - 1).coerceAtLeast(0) * vocab
-                    var best = 0
-                    var bestVal = Float.NEGATIVE_INFINITY
-                    for (i in 0 until vocab) {
-                        val v = buf.get(lastRow + i)
-                        if (v > bestVal) {
-                            bestVal = v
-                            best = i
-                        }
+            decoder.run(
+                mapOf(
+                    "encoder_attention_mask" to maskTensor,
+                    "input_ids" to dec,
+                    "encoder_hidden_states" to hiddenTensor,
+                )
+            ).use { out ->
+                val logits = out.get(0) as OnnxTensor
+                val buf = logits.floatBuffer
+                buf.rewind()
+                val vocab = logits.info.shape.lastOrNull()?.toInt()?.takeIf { it > 0 } ?: 65001
+                val total = buf.remaining()
+                if (total < vocab) return@use null
+                val lastRow = (total / vocab - 1).coerceAtLeast(0) * vocab
+                var best = 0
+                var bestVal = Float.NEGATIVE_INFINITY
+                for (i in 0 until vocab) {
+                    val v = buf.get(lastRow + i)
+                    if (v > bestVal) {
+                        bestVal = v
+                        best = i
                     }
-                    best.toLong()
                 }
+                best.toLong()
             }
         }
     }.onFailure {

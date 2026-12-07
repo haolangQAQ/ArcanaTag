@@ -27,7 +27,7 @@ class PicTagApplication : Application() {
                 override fun onTrimMemory(level: Int) {
                     val taggingActive = com.pictag.app.data.TaggingRuntime.isRunning()
                     if (taggingActive) {
-                        // 后台打标运行时绝不能释放正在推理的主模型会话；仅释放闲置深度/翻译/辅助会话。
+                        // 后台打标运行时绝不能释放正在推理的主模型会话；仅释放闲置深度/翻译/辅助会话与大图缓存。
                         if (level >= TRIM_MEMORY_RUNNING_LOW) {
                             container.releaseAuxTaggingMemory()
                         }
@@ -37,6 +37,11 @@ class PicTagApplication : Application() {
                         } else if (level >= TRIM_MEMORY_RUNNING_LOW) {
                             container.releaseTaggingMemory(all = false)
                         }
+                    }
+                    if (level >= TRIM_MEMORY_BACKGROUND) {
+                        container.trimImageCaches(evictAll = true)
+                    } else if (level >= TRIM_MEMORY_RUNNING_LOW) {
+                        container.trimImageCaches(evictAll = false)
                     }
                     // #9 深度模型 Session 也占内存（26 MB 模型 + 激活），
                     // 内存紧张时立刻释放，避免 8G/12G 机型被拖垮。
@@ -54,6 +59,7 @@ class PicTagApplication : Application() {
                     } else {
                         container.releaseTaggingMemory(all = true)
                     }
+                    container.trimImageCaches(evictAll = true)
                     DepthEstimator.releaseSession()
                     MarianTranslator.release()
                 }
@@ -99,12 +105,20 @@ class AppContainer(context: Context) {
         autoTagger.releaseAuxSessionsOnly()
     }
 
-    val repository: MediaRepository by lazy {
+    private val repositoryLazy = lazy {
         MediaRepository(
             context = appContext,
             database = database,
             crypto = crypto,
             autoTagger = autoTagger,
         )
+    }
+
+    val repository: MediaRepository by repositoryLazy
+
+    fun trimImageCaches(evictAll: Boolean) {
+        if (repositoryLazy.isInitialized()) {
+            repositoryLazy.value.trimImageCaches(evictAll)
+        }
     }
 }

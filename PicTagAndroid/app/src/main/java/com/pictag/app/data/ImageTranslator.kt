@@ -10,7 +10,9 @@ import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.pictag.app.AppLogger
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -211,19 +213,19 @@ object ImageTranslator {
         context: Context,
         mediaId: Long,
         bitmap: Bitmap,
-    ): ImageTranslation? {
+    ): ImageTranslation? = withContext(Dispatchers.Default) {
         val started = SystemClock.elapsedRealtime()
         MarianTranslator.attachContext(context)
         val cached = loadCache(context, mediaId)
-        if (cached != null) return cached
+        if (cached != null) return@withContext cached
 
         val lines = runCatching { recognize(bitmap) }.getOrElse {
             AppLogger.e(TAG, "OCR 流程异常 mediaId=$mediaId", it)
-            return null
+            return@withContext null
         }
         if (lines.isEmpty()) {
             saveCache(context, mediaId, emptyList(), bitmap.width, bitmap.height, started)
-            return ImageTranslation(mediaId, bitmap.width, bitmap.height, emptyList(), 0L)
+            return@withContext ImageTranslation(mediaId, bitmap.width, bitmap.height, emptyList(), 0L)
         }
         val merged = mergeBubbles(lines)
         val blocks = ArrayList<TranslatedBlock>(merged.size)
@@ -252,7 +254,7 @@ object ImageTranslator {
         saveCache(context, mediaId, blocks, bitmap.width, bitmap.height, started)
         val elapsed = SystemClock.elapsedRealtime() - started
         AppLogger.i(TAG, "translated mediaId=$mediaId blocks=${blocks.size} elapsed=${elapsed}ms")
-        return ImageTranslation(mediaId, bitmap.width, bitmap.height, blocks, elapsed)
+        ImageTranslation(mediaId, bitmap.width, bitmap.height, blocks, elapsed)
     }
 
     /** 采样框边缘底色（取外扩一圈的像素中位数近似，用平均即可）。 */

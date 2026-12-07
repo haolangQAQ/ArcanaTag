@@ -11,6 +11,7 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.nio.channels.FileChannel
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -126,20 +127,41 @@ object DepthEstimator {
     fun normalizeDepth(raw: FloatArray, width: Int, height: Int): ByteArray {
         require(raw.size >= width * height) { "raw 长度 ${raw.size} 小于 $width*$height" }
         val count = width * height
-        val sorted = raw.copyOf(count)
+        val finite = FloatArray(count)
+        var finiteCount = 0
+        for (i in 0 until count) {
+            val v = raw[i]
+            if (v.isFinite()) finite[finiteCount++] = v
+        }
+        if (finiteCount == 0) {
+            return ByteArray(count) { 128.toByte() }
+        }
+        val sorted = finite.copyOf(finiteCount)
         sorted.sort()
-        val lo = sorted[((sorted.size - 1) * 0.02f).roundToInt()]
-        val hi = sorted[((sorted.size - 1) * 0.98f).roundToInt()]
-        // 分位裁剪后退化时（lo == hi，例如画面深度几乎恒定），
-        // 退回用全局 min/max 拉伸，避免整张图被压成纯黑。
-        val span = (hi - lo).takeIf { it > 1e-6f }
-            ?: (sorted[count - 1] - sorted[0]).takeIf { it > 1e-6f }
-            ?: 1f
-        val base = if ((hi - lo) > 1e-6f) lo else sorted[0]
+        val lo = sorted[((finiteCount - 1) * 0.02f).roundToInt()]
+        val hi = sorted[((finiteCount - 1) * 0.98f).roundToInt()]
+        val fallback = sorted[finiteCount / 2]
+        // 使用 Double 计算跨度与偏差，避免 -Float.MAX_VALUE..+Float.MAX_VALUE 溢出成 Infinity，
+        // 同时严格过滤非有限值，彻底消除 NaN.coerceIn(...) -> roundToInt() 异常。
+        val pctSpan = hi.toDouble() - lo.toDouble()
+        val globalMin = sorted[0].toDouble()
+        val globalMax = sorted[finiteCount - 1].toDouble()
+        val fullSpan = globalMax - globalMin
+        val usePct = pctSpan.isFinite() && pctSpan > 1e-6
+        val useFull = !usePct && fullSpan.isFinite() && fullSpan > 1e-6
+        val span = when {
+            usePct -> pctSpan
+            useFull -> fullSpan
+            else -> 1.0
+        }
+        val base = if (usePct) lo.toDouble() else globalMin
         val out = ByteArray(count)
         for (i in out.indices) {
-            val v = ((raw[i] - base) / span).coerceIn(0f, 1f)
-            out[i] = (v * 255f).roundToInt().coerceIn(0, 255).toByte()
+            val rawVal = raw[i]
+            val sample = if (rawVal.isFinite()) rawVal else fallback
+            val ratio = ((sample.toDouble() - base) / span).toFloat()
+            val clamped = if (ratio.isFinite()) ratio.coerceIn(0f, 1f) else 0.5f
+            out[i] = (clamped * 255f).roundToInt().coerceIn(0, 255).toByte()
         }
         return out
     }
@@ -208,13 +230,16 @@ object DepthEstimator {
     // ── 运行时区 ─────────────────────────────────────────────────────────
 
     private class SessionHolder {
-        var session: OrtSession? = null
+        var session: ManagedOrtSession? = null
         var lastUsedAt: Long = 0L
         var releaseTask: ScheduledFuture<*>? = null
     }
 
+    private class InferenceBox(val data: FloatArray?)
+
     private val holder = SessionHolder()
-    private val lock = Any()
+    private val stateLock = Any()
+    private val initLock = Any()
 
     @Volatile
     private var appContext: Context? = null
@@ -297,8 +322,10 @@ object DepthEstimator {
             val (dstW, dstH) = resolveInputSize(srcW, srcH)
             val input = preprocess(pixels, srcW, srcH, dstW, dstH)
 
-            val session = obtainSession(context) ?: return null
-            val raw = runInference(session, input, dstW, dstH) ?: return null
+            val raw = runWithManagedSession(context, input, dstW, dstH) ?: return null
+            if (raw.any { !it.isFinite() }) {
+                AppLogger.w(TAG, "depth output contained non-finite values; sanitizing")
+            }
 
             val normalized = normalizeDepth(raw, dstW, dstH)
             val smoothed = smoothDepth(normalized, dstW, dstH, radius = 2)
@@ -328,28 +355,96 @@ object DepthEstimator {
         }
     }
 
-    private fun obtainSession(context: Context): OrtSession? {
-        synchronized(lock) {
-            holder.session?.let {
+    private fun runWithManagedSession(
+        context: Context,
+        input: FloatArray,
+        dstW: Int,
+        dstH: Int,
+    ): FloatArray? {
+        for (attempt in 0..1) {
+            val managed = obtainManagedSession(context) ?: return null
+            val box = managed.useSession { session, inputName ->
+                InferenceBox(runInference(session, inputName, input, dstW, dstH))
+            }
+            if (box != null) {
+                synchronized(stateLock) {
+                    holder.lastUsedAt = SystemClock.elapsedRealtime()
+                    scheduleIdleReleaseLocked()
+                }
+                return box.data
+            }
+        }
+        return null
+    }
+
+    private fun mapAssetBuffer(context: Context): ByteBuffer? = runCatching {
+        context.assets.openFd(MODEL_ASSET_PATH).use { afd ->
+            val len = afd.declaredLength
+            if (len <= 0L) return@use null
+            afd.createInputStream().use { fis ->
+                fis.channel.map(FileChannel.MapMode.READ_ONLY, afd.startOffset, len)
+            }
+        }
+    }.getOrNull()
+
+    private fun obtainManagedSession(context: Context): ManagedOrtSession? {
+        synchronized(stateLock) {
+            holder.session?.takeIf { it.isActive }?.let { active ->
                 holder.lastUsedAt = SystemClock.elapsedRealtime()
                 holder.releaseTask?.cancel(false)
                 holder.releaseTask = null
-                return it
+                return active
+            }
+        }
+        synchronized(initLock) {
+            synchronized(stateLock) {
+                holder.session?.takeIf { it.isActive }?.let { active ->
+                    holder.lastUsedAt = SystemClock.elapsedRealtime()
+                    holder.releaseTask?.cancel(false)
+                    holder.releaseTask = null
+                    return active
+                }
             }
             return try {
                 val env = OrtEnvironment.getEnvironment()
                 val opts = OrtSession.SessionOptions().apply {
                     setIntraOpNumThreads(2)
                     setInterOpNumThreads(1)
+                    setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                    setMemoryPatternOptimization(true)
+                    runCatching { addConfigEntry("session.intra_op.allow_spinning", "0") }
                 }
-                val modelFile = copyAssetToCache(context)
-                val session = env.createSession(modelFile.absolutePath, opts)
-                opts.close()
-                holder.session = session
-                holder.lastUsedAt = SystemClock.elapsedRealtime()
-                scheduleIdleRelease()
-                AppLogger.depth("obtainSession", "session ready")
-                session
+                val mapped = mapAssetBuffer(context)
+                val session = try {
+                    if (mapped != null) {
+                        executor.execute {
+                            runCatching {
+                                File(File(context.cacheDir, "ort_models"), "depth_anything_v2_small_q8.onnx").delete()
+                            }
+                        }
+                        env.createSession(mapped.duplicate(), opts)
+                    } else {
+                        val modelFile = copyAssetToCache(context)
+                        env.createSession(modelFile.absolutePath, opts)
+                    }
+                } finally {
+                    opts.close()
+                }
+                val inputName = session.inputNames.firstOrNull() ?: "pixel_values"
+                val managed = ManagedOrtSession(session, mapped, inputName)
+                val stale = synchronized(stateLock) {
+                    val prev = holder.session
+                    holder.session = managed
+                    holder.lastUsedAt = SystemClock.elapsedRealtime()
+                    scheduleIdleReleaseLocked()
+                    prev
+                }
+                if (stale != null && stale !== managed) {
+                    executor.execute { stale.requestClose() }
+                }
+                AppLogger.depth("obtainSession", "session ready (mmap=${mapped != null})")
+                managed
             } catch (e: Exception) {
                 AppLogger.depth("obtainSession", "failed: ${e.message}", e)
                 null
@@ -368,38 +463,45 @@ object DepthEstimator {
         return out
     }
 
-    private fun scheduleIdleRelease() {
+    private fun scheduleIdleReleaseLocked() {
         holder.releaseTask?.cancel(false)
         holder.releaseTask = executor.schedule({
-            synchronized(lock) {
+            val toClose = synchronized(stateLock) {
                 val idle = SystemClock.elapsedRealtime() - holder.lastUsedAt
                 if (idle >= IDLE_RELEASE_MS) {
-                    releaseSessionLocked()
+                    val cur = holder.session
+                    holder.session = null
+                    holder.releaseTask = null
+                    cur
+                } else {
+                    null
                 }
+            }
+            if (toClose != null) {
+                toClose.requestClose()
+                AppLogger.depth("releaseSession", "released")
             }
         }, IDLE_RELEASE_MS, TimeUnit.MILLISECONDS)
     }
 
-    private fun releaseSessionLocked() {
-        try {
-            holder.session?.close()
-        } catch (e: Exception) {
-            AppLogger.depth("releaseSession", "close failed: ${e.message}")
-        }
-        holder.session = null
-        holder.releaseTask = null
-        AppLogger.depth("releaseSession", "released")
-    }
-
-    /** 主动释放（onTrimMemory / 设置页清理）。 */
+    /** 主动非阻塞安全释放（onTrimMemory / 设置页清理）：绝不在主线程阻塞或强关推理中会话。 */
     fun releaseSession() {
-        synchronized(lock) {
-            releaseSessionLocked()
+        val toClose = synchronized(stateLock) {
+            holder.releaseTask?.cancel(false)
+            holder.releaseTask = null
+            val cur = holder.session
+            holder.session = null
+            cur
+        } ?: return
+        executor.execute {
+            toClose.requestClose()
+            AppLogger.depth("releaseSession", "released")
         }
     }
 
     private fun runInference(
         session: OrtSession,
+        inputName: String,
         input: FloatArray,
         dstW: Int,
         dstH: Int,
@@ -408,7 +510,6 @@ object DepthEstimator {
             val env = OrtEnvironment.getEnvironment()
             val buffer: FloatBuffer = FloatBuffer.wrap(input)
             OnnxTensor.createTensor(env, buffer, longArrayOf(1, 3, dstH.toLong(), dstW.toLong())).use { tensor ->
-                val inputName = session.inputNames.firstOrNull() ?: return null
                 session.run(mapOf(inputName to tensor)).use { result ->
                     val out = result.get(0) as? OnnxTensor ?: return null
                     val buf = out.floatBuffer
