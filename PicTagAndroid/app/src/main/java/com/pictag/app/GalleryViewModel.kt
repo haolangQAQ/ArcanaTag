@@ -63,12 +63,15 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 @Immutable
 data class TransferUiState(
@@ -237,33 +240,14 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     @Volatile
     private var encryptionOptimized = false
 
-    private var taggingQueueGeneration = 0
+    private val favoriteOpCounter = AtomicLong(0L)
+    private val favoriteOpSeq = ConcurrentHashMap<Long, Long>()
 
     private val _databaseError = MutableStateFlow<String?>(null)
     val databaseError: StateFlow<String?> = _databaseError.asStateFlow()
 
-    @Volatile
-    private var lastNotifyProcessed: Int = 0
-
-    @Volatile
-    private var lastNotifyTotal: Int = 0
-
-    @Volatile
-    private var lastNotifyFraction: Float = 0f
-
-    @Volatile
-    private var lastNotifyStage: String = ""
-
-    @Volatile
-    private var lastNotifyPhase: String = ""
-
     init {
-        TaggingService.onActionCallback = { action ->
-            when (action) {
-                TaggingService.ACTION_TOGGLE_PAUSE -> togglePauseTagging()
-                TaggingService.ACTION_STOP_TAGGING -> stopTaggingNow()
-            }
-        }
+        TaggingRuntime.bind(getApplication(), repository)
         // P0 #3：打标跑在进程级 TaggingRuntime.scope 里，界面重建后这里恢复进度，
         // 用户切回前台能立刻看到真实进度，而不是"任务消失/从 0 开始"。
         TaggingRuntime.latest()?.let { snapshot ->
@@ -729,46 +713,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun togglePauseTagging() {
-        val current = _taggingState.value
-        if (!current.running) return
-        val nextPaused = !current.paused
-        repository.taggingPaused = nextPaused
-        _taggingState.value = current.copy(
-            paused = nextPaused,
-            stage = if (nextPaused) "已暂停" else lastNotifyStage,
-        )
-        TaggingService.updateProgress(
-            context = getApplication(),
-            processed = lastNotifyProcessed,
-            total = lastNotifyTotal,
-            fileName = "",
-            fraction = lastNotifyFraction,
-            etaText = null,
-            preparing = lastNotifyTotal <= 0,
-            stage = lastNotifyStage,
-            paused = nextPaused,
-            phase = lastNotifyPhase,
-        )
+        TaggingRuntime.togglePause()
     }
 
     fun stopTaggingNow() {
-        val current = _taggingState.value
-        if (!current.running) return
-        AppLogger.i("Tagging", "用户请求停止打标 (${current.processed}/${current.total})")
-        taggingQueueGeneration++
-        repository.taggingCancelled = true
-        repository.taggingPaused = false
-        publishTaggingState(
-            current.copy(
-                paused = false,
-                stage = "正在安全停止打标…",
-                label = "正在安全停止打标…",
-            )
-        )
-        // 队列里大部分时间卡在 ONNX 推理里，单靠标志位要等这一张跑完。
-        // 这里再取消一次 Job：取消是协作式的，正在同步推理的那一张跑完后立即生效，
-        // 不会留下半个写了一半的数据库事务（提交点都在 try/catch 内）。
-        TaggingRuntime.currentJob()?.cancel()
+        TaggingRuntime.stopNow()
     }
 
     fun tagPending(
@@ -780,11 +729,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     ): Job? {
         if (_decoyMode.value) return null
         lastTaggingOptions = options
-        val generation = taggingQueueGeneration
+        val generation = TaggingRuntime.queueGeneration()
         // P0 #3：launch 在进程级 scope 上 —— 退后台、Activity 重建都不会取消队列。
         return TaggingRuntime.scope.launch {
             TaggingRuntime.mutex.withLock {
-                if (_decoyMode.value || generation != taggingQueueGeneration) return@withLock
+                if (_decoyMode.value || generation != TaggingRuntime.queueGeneration()) return@withLock
                 runTagging(options, targetIds, includeBackfill, retryFailed, fromImport)
             }
         }.also { TaggingRuntime.attach(it) }
@@ -803,11 +752,13 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         )
         repository.taggingPaused = false
         repository.taggingCancelled = false
-        lastNotifyProcessed = 0
-        lastNotifyTotal = 0
-        lastNotifyFraction = 0f
-        lastNotifyStage = "正在准备…"
-        lastNotifyPhase = "prepare"
+        TaggingRuntime.updateNotifySnapshot(
+            processed = 0,
+            total = 0,
+            fraction = 0f,
+            stage = "正在准备…",
+            phase = "prepare",
+        )
         TaggingService.start(getApplication())
         try {
             publishTaggingState(TransferUiState(
@@ -834,11 +785,13 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 val frac = progress.fraction.coerceIn(0f, 1f)
                 val phaseChanged = progress.phase != prevPhase
                 prevPhase = progress.phase
-                lastNotifyProcessed = progress.processed
-                lastNotifyTotal = progress.total
-                lastNotifyFraction = frac
-                lastNotifyStage = stageText
-                lastNotifyPhase = progress.phase
+                TaggingRuntime.updateNotifySnapshot(
+                    processed = progress.processed,
+                    total = progress.total,
+                    fraction = frac,
+                    stage = stageText,
+                    phase = progress.phase,
+                )
                 publishTaggingState(TransferUiState(
                     running = true,
                     paused = repository.taggingPaused,
@@ -1133,19 +1086,27 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun toggleFavorite(mediaId: Long, currentFavorite: Boolean? = null) {
         if (_decoyMode.value) return
+        val mySeq = favoriteOpCounter.incrementAndGet()
+        favoriteOpSeq[mediaId] = mySeq
         // 连点时以“上一次乐观值”为基线，避免第二次仍按旧值取反把状态翻回去。
         val baseline = _optimisticFavorites.value[mediaId] ?: currentFavorite
         if (baseline != null) {
-            _optimisticFavorites.value = _optimisticFavorites.value + (mediaId to !baseline)
+            _optimisticFavorites.update { it + (mediaId to !baseline) }
         }
         viewModelScope.launch(Dispatchers.IO) {
-            if (baseline != null) {
-                repository.setFavorite(mediaId, !baseline)
-            } else {
-                repository.toggleFavorite(mediaId)
+            try {
+                if (baseline != null) {
+                    repository.setFavorite(mediaId, !baseline)
+                } else {
+                    repository.toggleFavorite(mediaId)
+                }
+                kotlinx.coroutines.delay(450)
+            } finally {
+                if (favoriteOpSeq[mediaId] == mySeq) {
+                    _optimisticFavorites.update { it - mediaId }
+                    favoriteOpSeq.remove(mediaId, mySeq)
+                }
             }
-            kotlinx.coroutines.delay(450)
-            _optimisticFavorites.value = _optimisticFavorites.value - mediaId
         }
     }
 

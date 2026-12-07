@@ -911,11 +911,10 @@ internal fun ViewerOverlay(
                                     )
                                 }
                                 // ── #9 「3D 空间」：真实深度图 + AGSL 分层视差 ──
-                                val spatialOn = current?.id?.let { spatialEnabledIds.contains(it) } == true
+                                val spatialOn = spatialEnabledIds.contains(current.id)
                                 IconButton(
                                     onClick = {
                                         val item = current
-                                        if (item == null) return@IconButton
                                         if (item.type == "video") {
                                             Toast.makeText(context, "视频暂不支持 3D 空间", Toast.LENGTH_SHORT).show()
                                             return@IconButton
@@ -939,11 +938,16 @@ internal fun ViewerOverlay(
                                                 spatialBusy = true
                                                 spatialBusyId = mediaId
                                                 viewerScope.launch {
-                                                    spatialController.ensureDepth(mediaId) {
-                                                        viewModel.loadFullImage(item.entity, maxSize = 1024)
+                                                    try {
+                                                        spatialController.ensureDepth(mediaId) {
+                                                            viewModel.loadFullImage(item.entity, maxSize = 1024)
+                                                        }
+                                                    } finally {
+                                                        if (spatialBusyId == mediaId) {
+                                                            spatialBusy = false
+                                                            spatialBusyId = null
+                                                        }
                                                     }
-                                                    spatialBusy = false
-                                                    spatialBusyId = null
                                                 }
                                             } else {
                                                 Toast.makeText(context, "3D 空间已开启", Toast.LENGTH_SHORT).show()

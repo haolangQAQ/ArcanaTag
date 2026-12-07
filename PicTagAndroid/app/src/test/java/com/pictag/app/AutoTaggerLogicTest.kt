@@ -1,13 +1,23 @@
 package com.pictag.app
 
+import android.graphics.Bitmap
+import android.graphics.Color
+import androidx.test.core.app.ApplicationProvider
 import com.pictag.app.data.AutoTagger
 import com.pictag.app.data.GifHeaderParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 /** Pure-logic parts of the tagger that can run without the ONNX models. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [33])
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 class AutoTaggerLogicTest {
     @Test
     fun cropsBoostLocalDetailsButNotWholePictureTags() {
@@ -130,5 +140,115 @@ class AutoTaggerLogicTest {
         val infoPng = GifHeaderParser.inspectBytes(pngHeader)
         assertFalse(infoPng.isGif)
         assertEquals(0, infoPng.frameCount)
+    }
+
+    @Test
+    fun wdConvNextInputCentersAspectRatioWithWhitePadding() {
+        val tagger = AutoTagger(ApplicationProvider.getApplicationContext())
+        val size = 448
+        val plane = size * size
+
+        fun assertPixelRgb(data: FloatArray, x: Int, y: Int, r: Float, g: Float, b: Float) {
+            val idx = y * size + x
+            assertEquals("R at ($x,$y)", r, data[idx], 0.02f)
+            assertEquals("G at ($x,$y)", g, data[plane + idx], 0.02f)
+            assertEquals("B at ($x,$y)", b, data[plane * 2 + idx], 0.02f)
+        }
+
+        // Landscape 200x100 -> 448x224 centered vertically (y in 112..336)
+        val landscape = Bitmap.createBitmap(200, 100, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.RED)
+        }
+        val landOut = try {
+            tagger.wdConvNextInput(landscape)
+        } finally {
+            landscape.recycle()
+        }
+        assertEquals(3 * plane, landOut.size)
+        assertPixelRgb(landOut, 224, 10, 1f, 1f, 1f)
+        assertPixelRgb(landOut, 224, 438, 1f, 1f, 1f)
+        assertPixelRgb(landOut, 224, 224, 1f, 0f, 0f)
+
+        // Portrait 100x200 -> 224x448 centered horizontally (x in 112..336)
+        val portrait = Bitmap.createBitmap(100, 200, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.GREEN)
+        }
+        val portOut = try {
+            tagger.wdConvNextInput(portrait)
+        } finally {
+            portrait.recycle()
+        }
+        assertEquals(3 * plane, portOut.size)
+        assertPixelRgb(portOut, 10, 224, 1f, 1f, 1f)
+        assertPixelRgb(portOut, 438, 224, 1f, 1f, 1f)
+        assertPixelRgb(portOut, 224, 224, 0f, 1f, 0f)
+
+        // Square 128x128 -> fills entire 448x448
+        val square = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.BLUE)
+        }
+        val sqOut = try {
+            tagger.wdConvNextInput(square)
+        } finally {
+            square.recycle()
+        }
+        assertEquals(3 * plane, sqOut.size)
+        assertPixelRgb(sqOut, 0, 0, 0f, 0f, 1f)
+        assertPixelRgb(sqOut, 224, 224, 0f, 0f, 1f)
+    }
+
+    @Test
+    fun topLeftSquareInputAlignsTopLeftWithPadColor() {
+        val tagger = AutoTagger(ApplicationProvider.getApplicationContext())
+        val size = 64
+        val plane = size * size
+
+        fun assertPixelRgb(data: FloatArray, x: Int, y: Int, r: Float, g: Float, b: Float) {
+            val idx = y * size + x
+            assertEquals("R at ($x,$y)", r, data[idx], 0.02f)
+            assertEquals("G at ($x,$y)", g, data[plane + idx], 0.02f)
+            assertEquals("B at ($x,$y)", b, data[plane * 2 + idx], 0.02f)
+        }
+
+        // Landscape 200x100 -> 64x32 at top-left, gray padding below
+        val gray = Color.rgb(114, 114, 114)
+        val grayF = 114f / 255f
+        val landscape = Bitmap.createBitmap(200, 100, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.RED)
+        }
+        val landOut = try {
+            tagger.topLeftSquareInput(landscape, size, gray)
+        } finally {
+            landscape.recycle()
+        }
+        assertEquals(3 * plane, landOut.size)
+        assertPixelRgb(landOut, 16, 16, 1f, 0f, 0f)
+        assertPixelRgb(landOut, 16, 56, grayF, grayF, grayF)
+
+        // Portrait 100x200 -> 32x64 at top-left, black padding on right
+        val portrait = Bitmap.createBitmap(100, 200, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.GREEN)
+        }
+        val portOut = try {
+            tagger.topLeftSquareInput(portrait, size, Color.BLACK)
+        } finally {
+            portrait.recycle()
+        }
+        assertEquals(3 * plane, portOut.size)
+        assertPixelRgb(portOut, 16, 16, 0f, 1f, 0f)
+        assertPixelRgb(portOut, 56, 16, 0f, 0f, 0f)
+
+        // Square 64x64 -> fills entire 64x64
+        val square = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.BLUE)
+        }
+        val sqOut = try {
+            tagger.topLeftSquareInput(square, size, Color.BLACK)
+        } finally {
+            square.recycle()
+        }
+        assertEquals(3 * plane, sqOut.size)
+        assertPixelRgb(sqOut, 0, 0, 0f, 0f, 1f)
+        assertPixelRgb(sqOut, 60, 60, 0f, 0f, 1f)
     }
 }

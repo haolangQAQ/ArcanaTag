@@ -158,4 +158,17 @@ class CryptoManagerTest {
             temp.delete()
         }
     }
+
+    @Test
+    fun ptg3MultiChunkEncryptBytesAndDecryptBytesExactLengths() {
+        // Exercise reused Cipher and chunk buffers across >256 KB boundaries.
+        val sizes = listOf(0, 1, 262_143, 262_144, 262_145, 700_000)
+        for (size in sizes) {
+            val payload = ByteArray(size) { ((it * 131 + 17) and 0xFF).toByte() }
+            val encrypted = crypto.encryptBytes(payload)
+            val decrypted = crypto.decryptBytes(encrypted)
+            assertEquals("length mismatch for size=$size", size, decrypted.size)
+            assertArrayEquals("content mismatch for size=$size", payload, decrypted)
+        }
+    }
 }

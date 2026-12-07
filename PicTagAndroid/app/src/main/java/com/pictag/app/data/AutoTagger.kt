@@ -845,12 +845,24 @@ open class AutoTagger(private val context: Context) {
             ((idx + 0.5) * durationMs / sampleCount).toInt().coerceIn(0, (durationMs - 1).coerceAtLeast(0))
         }
 
+        @Suppress("DEPRECATION")
+        val movie = runCatching { android.graphics.Movie.decodeFile(file.absolutePath) }
+            .getOrNull()
+            ?.takeIf { it.width() > 0 && it.height() > 0 }
+        var fallbackDecoded = false
+
         try {
             for (index in sampleTimesMs.indices) {
                 if (Thread.currentThread().isInterrupted) throw InterruptedException("打标已取消")
                 val baseFrac = 0.05f + 0.78f * index / sampleTimesMs.size
                 onStage("读取动图关键帧 ${index + 1}/${sampleTimesMs.size}…", baseFrac)
-                val frame = decodeGifFrameAt(file, sampleTimesMs[index], 640) ?: continue
+                val frame = if (movie != null) {
+                    drawMovieFrameAt(movie, sampleTimesMs[index], 640)
+                } else {
+                    if (fallbackDecoded) break
+                    fallbackDecoded = true
+                    decodeStaticGifFallback(file, 640) ?: break
+                }
                 val limited = limitBitmap(frame, 640)
                 try {
                     val sig = computeFrameSignature(limited)
@@ -2531,23 +2543,23 @@ open class AutoTagger(private val context: Context) {
     internal fun wdConvNextInput(bitmap: Bitmap): FloatArray {
         val width = bitmap.width
         val height = bitmap.height
-        val side = maxOf(width, height)
+        val side = maxOf(width, height).coerceAtLeast(1)
         bitmap.density = Bitmap.DENSITY_NONE
-        val square = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
-        square.density = Bitmap.DENSITY_NONE
-        val canvas = Canvas(square)
+        val scaled = Bitmap.createBitmap(448, 448, Bitmap.Config.ARGB_8888)
+        scaled.density = Bitmap.DENSITY_NONE
+        val canvas = Canvas(scaled)
         canvas.drawColor(Color.WHITE)
-        val left = (side - width) / 2
-        val top = (side - height) / 2
+        val scale = 448f / side.toFloat()
+        val drawW = width * scale
+        val drawH = height * scale
+        val left = (448f - drawW) / 2f
+        val top = (448f - drawH) / 2f
         canvas.drawBitmap(
             bitmap,
             Rect(0, 0, width, height),
-            Rect(left, top, left + width, top + height),
+            RectF(left, top, left + drawW, top + drawH),
             Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG),
         )
-        val scaled = Bitmap.createScaledBitmap(square, 448, 448, true)
-        if (scaled !== square) square.recycle()
-        scaled.density = Bitmap.DENSITY_NONE
         val pixels = IntArray(448 * 448)
         scaled.getPixels(pixels, 0, 448, 0, 0, 448, 448)
         scaled.recycle()
@@ -2564,24 +2576,22 @@ open class AutoTagger(private val context: Context) {
         return data
     }
 
-    private fun topLeftSquareInput(bitmap: Bitmap, size: Int, padColor: Int): FloatArray {
+    internal fun topLeftSquareInput(bitmap: Bitmap, size: Int, padColor: Int): FloatArray {
         val width = bitmap.width
         val height = bitmap.height
-        val side = maxOf(width, height)
+        val side = maxOf(width, height).coerceAtLeast(1)
         bitmap.density = Bitmap.DENSITY_NONE
-        val square = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
-        square.density = Bitmap.DENSITY_NONE
-        val canvas = Canvas(square)
+        val scaled = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        scaled.density = Bitmap.DENSITY_NONE
+        val canvas = Canvas(scaled)
         canvas.drawColor(padColor)
+        val scale = size.toFloat() / side.toFloat()
         canvas.drawBitmap(
             bitmap,
             Rect(0, 0, width, height),
-            Rect(0, 0, width, height),
+            RectF(0f, 0f, width * scale, height * scale),
             Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG),
         )
-        val scaled = Bitmap.createScaledBitmap(square, size, size, true)
-        if (scaled !== square) square.recycle()
-        scaled.density = Bitmap.DENSITY_NONE
         val pixels = IntArray(size * size)
         scaled.getPixels(pixels, 0, size, 0, 0, size, size)
         scaled.recycle()
@@ -2617,24 +2627,28 @@ open class AutoTagger(private val context: Context) {
     }
 
     @Suppress("DEPRECATION")
-    private fun decodeGifFrameAt(file: File, timeMs: Int, maxSize: Int): Bitmap? {
-        val movie = runCatching { android.graphics.Movie.decodeFile(file.absolutePath) }.getOrNull()
-        if (movie != null && movie.width() > 0 && movie.height() > 0) {
-            val scale = minOf(1f, maxSize.toFloat() / maxOf(movie.width(), movie.height()))
-            val targetW = (movie.width() * scale).roundToInt().coerceAtLeast(1)
-            val targetH = (movie.height() * scale).roundToInt().coerceAtLeast(1)
-            val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-            bmp.density = Bitmap.DENSITY_NONE
-            val canvas = Canvas(bmp)
-            canvas.drawColor(Color.WHITE)
-            canvas.scale(targetW.toFloat() / movie.width(), targetH.toFloat() / movie.height())
-            val dur = movie.duration()
-            if (dur > 0) {
-                movie.setTime(timeMs.coerceIn(0, (dur - 1).coerceAtLeast(0)))
-            }
-            movie.draw(canvas, 0f, 0f)
-            return bmp
+    private fun drawMovieFrameAt(
+        movie: android.graphics.Movie,
+        timeMs: Int,
+        maxSize: Int,
+    ): Bitmap {
+        val scale = minOf(1f, maxSize.toFloat() / maxOf(movie.width(), movie.height()))
+        val targetW = (movie.width() * scale).roundToInt().coerceAtLeast(1)
+        val targetH = (movie.height() * scale).roundToInt().coerceAtLeast(1)
+        val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+        bmp.density = Bitmap.DENSITY_NONE
+        val canvas = Canvas(bmp)
+        canvas.drawColor(Color.WHITE)
+        canvas.scale(targetW.toFloat() / movie.width(), targetH.toFloat() / movie.height())
+        val dur = movie.duration()
+        if (dur > 0) {
+            movie.setTime(timeMs.coerceIn(0, (dur - 1).coerceAtLeast(0)))
         }
+        movie.draw(canvas, 0f, 0f)
+        return bmp
+    }
+
+    private fun decodeStaticGifFallback(file: File, maxSize: Int): Bitmap? {
         val decoded = if (Build.VERSION.SDK_INT >= 28) {
             runCatching {
                 ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, info, _ ->
@@ -2655,6 +2669,17 @@ open class AutoTagger(private val context: Context) {
             null
         } ?: decodeBitmap(file, maxSize)
         return decoded?.let { compositeOnWhite(it) }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun decodeGifFrameAt(file: File, timeMs: Int, maxSize: Int): Bitmap? {
+        val movie = runCatching { android.graphics.Movie.decodeFile(file.absolutePath) }
+            .getOrNull()
+            ?.takeIf { it.width() > 0 && it.height() > 0 }
+        if (movie != null) {
+            return drawMovieFrameAt(movie, timeMs, maxSize)
+        }
+        return decodeStaticGifFallback(file, maxSize)
     }
 
     private fun compositeOnWhite(src: Bitmap): Bitmap {

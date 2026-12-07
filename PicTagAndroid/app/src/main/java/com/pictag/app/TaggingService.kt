@@ -15,6 +15,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.pictag.app.data.TaggingRuntime
 import kotlin.math.roundToInt
 
 /**
@@ -33,7 +34,7 @@ class TaggingService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
         if (action == ACTION_TOGGLE_PAUSE || action == ACTION_STOP_TAGGING) {
-            runCatching { onActionCallback?.invoke(action) }
+            runCatching { TaggingRuntime.handleServiceAction(action) }
             return START_NOT_STICKY
         }
         // Android 12+ 起，若服务在后台被拉起，startForeground 会抛
@@ -94,7 +95,7 @@ class TaggingService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         AppLogger.w("TaggingService", "dataSync FGS 达到系统时长上限 (startId=$startId type=$fgsType)，安全暂停打标")
         if (lastSnapshot?.paused != true) {
-            runCatching { onActionCallback?.invoke(ACTION_TOGGLE_PAUSE) }
+            runCatching { TaggingRuntime.handleServiceAction(ACTION_TOGGLE_PAUSE) }
         }
         releaseWakeLock()
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
@@ -142,9 +143,6 @@ class TaggingService : Service() {
 
         const val ACTION_TOGGLE_PAUSE = "com.pictag.app.action.TOGGLE_PAUSE_TAGGING"
         const val ACTION_STOP_TAGGING = "com.pictag.app.action.STOP_TAGGING"
-
-        @Volatile
-        var onActionCallback: ((String) -> Unit)? = null
 
         @Volatile
         private var cachedLargeIconKey: String? = null

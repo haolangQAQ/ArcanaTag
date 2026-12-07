@@ -104,4 +104,17 @@ class B2P8P0StabilityTest {
             db.close()
         }
     }
+
+    @Test
+    fun `taggingService delegates to process-level runtime without holding viewModel callback`() {
+        val svcSrc = File("src/main/java/com/pictag/app/TaggingService.kt").readText()
+        assertTrue(!svcSrc.contains("onActionCallback"))
+        assertTrue(svcSrc.contains("TaggingRuntime.handleServiceAction"))
+
+        val viewerSrc = File("src/main/java/com/pictag/app/ui/ViewerScreen.kt").readText()
+        val ensureIdx = viewerSrc.indexOf("spatialController.ensureDepth")
+        assertTrue(ensureIdx >= 0)
+        val finallyIdx = viewerSrc.indexOf("spatialBusy = false", startIndex = ensureIdx)
+        assertTrue("spatialBusy reset must sit inside finally after ensureDepth", finallyIdx > ensureIdx)
+    }
 }

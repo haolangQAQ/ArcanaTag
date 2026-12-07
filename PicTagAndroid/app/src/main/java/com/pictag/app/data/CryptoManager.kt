@@ -98,17 +98,19 @@ class CryptoManager(
             out.writeInt(CHUNK_SIZE)
             val key = mediaKey()
             val buffer = ByteArray(CHUNK_SIZE)
+            val iv = ByteArray(IV_SIZE)
+            val ciphertext = ByteArray(CHUNK_SIZE + TAG_SIZE)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
             var index = 0L
             while (true) {
                 val read = readUpTo(input, buffer, 0, buffer.size)
                 if (read <= 0) break
-                val iv = ByteArray(IV_SIZE).also { random.nextBytes(it) }
-                val cipher = Cipher.getInstance(TRANSFORMATION)
+                random.nextBytes(iv)
                 cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
                 cipher.updateAAD(chunkAad(index))
-                val ciphertext = cipher.doFinal(buffer, 0, read)
+                val written = cipher.doFinal(buffer, 0, read, ciphertext, 0)
                 out.write(iv)
-                out.write(ciphertext)
+                out.write(ciphertext, 0, written)
                 index++
                 if (read < buffer.size) break
             }
@@ -149,24 +151,25 @@ class CryptoManager(
                     }
                     val out = BufferedOutputStream(output, BUFFER_SIZE)
                     val key = mediaKey()
+                    val iv = ByteArray(IV_SIZE)
+                    val ciphertext = ByteArray(chunkSize + TAG_SIZE)
+                    val plain = ByteArray(chunkSize + TAG_SIZE)
+                    val cipher = Cipher.getInstance(TRANSFORMATION)
                     var index = 0L
                     while (true) {
-                        val iv = ByteArray(IV_SIZE)
                         val ivRead = readUpTo(source, iv, 0, IV_SIZE)
                         if (ivRead == 0) break
                         require(ivRead == IV_SIZE) { "truncated media header" }
-                        val ciphertext = ByteArray(chunkSize + TAG_SIZE)
                         val read = readUpTo(source, ciphertext, 0, ciphertext.size)
                         require(read >= TAG_SIZE) { "truncated media chunk" }
-                        val cipher = Cipher.getInstance(TRANSFORMATION)
                         cipher.init(
                             Cipher.DECRYPT_MODE,
                             key,
                             GCMParameterSpec(TAG_BITS, iv),
                         )
                         cipher.updateAAD(chunkAad(index))
-                        val plain = cipher.doFinal(ciphertext, 0, read)
-                        out.write(plain)
+                        val plainLen = cipher.doFinal(ciphertext, 0, read, plain, 0)
+                        out.write(plain, 0, plainLen)
                         index++
                     }
                     out.flush()
