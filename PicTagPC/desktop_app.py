@@ -1,0 +1,176 @@
+"""Desktop application entry point for PicTag PC Tagger & Zero-WiFi USB Sync."""
+
+from __future__ import annotations
+
+import argparse
+import atexit
+import ctypes
+import sys
+import threading
+import time
+import traceback
+import urllib.request
+from pathlib import Path
+
+PC_ROOT = Path(__file__).resolve().parent
+PROJECT_ROOT = PC_ROOT.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from PicTagPC.config import DATA_DIR, DEFAULT_HOST, DEFAULT_PORT, STATIC_DIR, ensure_cuda_dlls, ensure_data_dirs
+
+PID_FILE = DATA_DIR / "app.pid"
+APP_LOG_FILE = DATA_DIR / "app.log"
+ERROR_LOG_FILE = DATA_DIR / "desktop_error.log"
+ICON_FILE = STATIC_DIR / "pictag_pc.ico"
+
+
+def _redirect_null_streams() -> None:
+    """When launched under pythonw.exe, sys.stdout/sys.stderr are None and break uvicorn logging."""
+    ensure_data_dirs()
+    if sys.stdout is None or sys.stderr is None:
+        log_fp = open(APP_LOG_FILE, "a", encoding="utf-8", errors="replace", buffering=1)
+        if sys.stdout is None:
+            sys.stdout = log_fp
+        if sys.stderr is None:
+            sys.stderr = log_fp
+
+
+def _set_windows_app_id() -> None:
+    """Assign an explicit AppUserModelID so Windows taskbar pins use PicTag PC's own icon."""
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PicTag.DesktopTagger.1")
+    except Exception:
+        pass
+
+
+def _pid_is_running(pid: int) -> bool:
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return False
+
+
+def _another_instance_running() -> bool:
+    try:
+        pid = int(PID_FILE.read_text(encoding="utf-8").strip())
+    except Exception:
+        return False
+    return pid != 0 and _pid_is_running(pid)
+
+
+def _server_alive(base_url: str) -> bool:
+    try:
+        with urllib.request.urlopen(base_url + "/api/health", timeout=1.0) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _run_uvicorn(host: str, port: int) -> None:
+    import uvicorn
+    from PicTagPC.server import app
+
+    uvicorn.run(
+        app,
+        host=host,
+        port=port,
+        log_level="critical",
+        access_log=False,
+        log_config=None,
+    )
+
+
+def _show_message(title: str, text: str, flags: int = 0x40) -> None:
+    if hasattr(ctypes, "windll"):
+        ctypes.windll.user32.MessageBoxW(0, text, title, flags)
+
+
+def main() -> int:
+    _redirect_null_streams()
+    ensure_data_dirs()
+
+    parser = argparse.ArgumentParser(description="PicTag 电脑打标端")
+    parser.add_argument("--host", default=DEFAULT_HOST)
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--headless", action="store_true", help="Run local server without GUI window")
+    args = parser.parse_args()
+
+    if not args.headless:
+        _set_windows_app_id()
+        if _another_instance_running():
+            _show_message("PicTag 电脑打标端", "PicTag 电脑打标端已经在运行，请在任务栏中查看窗口。", 0x40)
+            return 0
+        import os
+
+        PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+        atexit.register(lambda: PID_FILE.unlink(missing_ok=True))
+
+    ensure_cuda_dlls()
+    base_url = f"http://{args.host}:{args.port}"
+
+    if not _server_alive(base_url):
+        threading.Thread(target=_run_uvicorn, args=(args.host, args.port), daemon=True).start()
+        for _ in range(60):
+            if _server_alive(base_url):
+                break
+            time.sleep(0.2)
+
+    if not _server_alive(base_url):
+        if not args.headless:
+            _show_message("PicTag 电脑打标端", "本地 AI 服务启动失败，请查看 PicTagPC/data/app.log。", 0x10)
+        return 1
+
+    if args.headless:
+        print(f"PicTag PC server running at {base_url}")
+        while True:
+            time.sleep(1.0)
+
+    import webview
+
+    webview.create_window(
+        "PicTag 电脑打标端 · USB 零流量同步",
+        base_url,
+        width=1340,
+        height=880,
+        min_size=(960, 640),
+        background_color="#0b0f17",
+        text_select=True,
+    )
+    icon_arg = str(ICON_FILE) if ICON_FILE.is_file() else None
+    webview.start(icon=icon_arg)
+    PID_FILE.unlink(missing_ok=True)
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None:
+                stream.flush()
+        except Exception:
+            pass
+    import os
+
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except SystemExit:
+        raise
+    except Exception:
+        ensure_data_dirs()
+        err = traceback.format_exc()
+        ERROR_LOG_FILE.write_text(err, encoding="utf-8")
+        _show_message("PicTag 电脑打标端 · 启动异常", f"启动失败，错误已写入：\n{ERROR_LOG_FILE}", 0x10)
+        raise SystemExit(1)

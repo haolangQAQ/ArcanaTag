@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>图库打标 Demo</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="brand"><span class="dot"></span> 图库打标 Demo</div>
+  <div class="toolbar">
+    <input id="search" type="search" placeholder="搜索文件名或标签…" autocomplete="off">
+    <select id="media-type-filter">
+      <option value="all">全部类型</option>
+      <option value="image">仅图片</option>
+      <option value="video">仅视频</option>
+    </select>
+    <select id="fav-filter">
+      <option value="all">全部收藏状态</option>
+      <option value="yes">★ 仅收藏</option>
+    </select>
+    <select id="album-filter">
+      <option value="">全部收藏夹</option>
+    </select>
+    <select id="r18-filter">
+      <option value="all">全部</option>
+      <option value="yes">仅 R18</option>
+      <option value="no">非 R18</option>
+    </select>
+    <button id="scan-btn" class="primary">扫描并打标</button>
+    <button id="refresh-btn">刷新</button>
+  </div>
+</header>
+
+<div class="scan-bar">
+  <span id="scan-status">就绪</span>
+  <span id="scan-counts"></span>
+</div>
+
+<main>
+  <aside>
+    <div class="aside-head">
+      <h2>标签筛选</h2>
+      <button id="clear-tags" class="link">清除</button>
+    </div>
+    <div id="tag-list" class="tag-list"></div>
+  </aside>
+
+  <section class="content">
+    <div class="content-head">
+      <div id="result-meta">0 张图片</div>
+      <div id="active-tags" class="active-tags"></div>
+    </div>
+    <div id="gallery" class="gallery"></div>
+    <div id="empty" class="empty" hidden>还没有图片。点击右上角“扫描并打标”开始。</div>
+    <div class="load-wrap"><button id="load-more" hidden>加载更多</button></div>
+  </section>
+</main>
+
+<div id="modal" class="modal" hidden>
+  <div class="modal-backdrop" data-close></div>
+  <div class="modal-card">
+    <button class="modal-close" id="modal-close" aria-label="关闭">×</button>
+    <div class="modal-image-wrap">
+      <img id="modal-img" alt="">
+      <video id="modal-video" controls playsinline hidden></video>
+    </div>
+    <div class="modal-panel">
+      <div class="modal-title">
+        <h2 id="modal-name">—</h2>
+        <span id="modal-r18" class="r18-badge">非 R18</span>
+      </div>
+      <div id="modal-meta" class="modal-meta"></div>
+
+      <div class="section-label">标签</div>
+      <div id="modal-tags" class="modal-tags"></div>
+
+      <div class="add-row">
+        <select id="add-tag-select"></select>
+        <button id="add-tag-btn" class="primary">添加</button>
+      </div>
+
+      <label class="toggle-row">
+        <input type="checkbox" id="fav-toggle">
+        <span>★ 收藏此项目（可同步至手机）</span>
+      </label>
+
+      <div class="section-label">收藏夹</div>
+      <div id="modal-albums" class="modal-tags"></div>
+      <div class="add-row">
+        <input id="add-album-input" type="text" placeholder="加入或新建收藏夹…">
+        <button id="add-album-btn">加入</button>
+      </div>
+
+      <label class="toggle-row">
+        <input type="checkbox" id="r18-toggle">
+        <span>标记为 R18</span>
+      </label>
+
+      <div class="hint">自动标签可以删除；手动标签删除后会立即消失。删除的自动标签不会被重新扫描加回来。</div>
+    </div>
+  </div>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,20 @@
+[project]
+name = "pctag-demo"
+version = "0.1.0"
+description = "Local image tagging demo for a private image folder"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "pillow>=10.0",
+    "numpy>=1.26",
+    "onnxruntime-directml>=1.24",
+    "opencv-python-headless>=4.10",
+    "python-multipart>=0.0.9",
+    "imageio-ffmpeg>=0.7.0",
+    "pywebview>=6.2.1",
+]
+
+[[tool.uv.index]]
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true

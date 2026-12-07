@@ -1,0 +1,1684 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PicTag 电脑打标端 · USB 零流量同步</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0f17;
+      --panel: #131a26;
+      --panel-2: #192233;
+      --border: #263248;
+      --text: #eef3fb;
+      --muted: #93a3bc;
+      --accent: #4c8dff;
+      --accent-hover: #679eff;
+      --green: #2cc784;
+      --purple: #a77dff;
+      --danger: #ff5d73;
+      --amber: #f5b942;
+      --radius: 12px;
+    }
+    * { box-sizing: border-box; }
+    ::-webkit-scrollbar { width: 7px; height: 7px; }
+    ::-webkit-scrollbar-track { background: var(--bg); }
+    ::-webkit-scrollbar-thumb { background: #2c3b57; border-radius: 999px; }
+    ::-webkit-scrollbar-thumb:hover { background: #3e5277; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13px;
+      line-height: 1.45;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    header.topbar, aside.sidebar, button, .card-title, .pill, .badge {
+      user-select: none;
+    }
+    header.topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 16px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: 0.2px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .pill.ok { color: var(--green); border-color: rgba(44, 199, 132, 0.35); background: rgba(44, 199, 132, 0.08); }
+    .pill.warn { color: var(--amber); border-color: rgba(245, 185, 66, 0.35); background: rgba(245, 185, 66, 0.08); }
+    .pill.err { color: var(--danger); border-color: rgba(255, 93, 115, 0.35); background: rgba(255, 93, 115, 0.08); }
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    select, input[type="text"], input[type="password"] {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 12px;
+      outline: none;
+    }
+    select:focus, input:focus { border-color: var(--accent); }
+    button {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    button:hover:not(:disabled) { background: #222e44; border-color: #3a4c6e; }
+    button:disabled { opacity: 0.48; cursor: not-allowed; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+    button.green { background: #1c8559; border-color: #24a46f; color: #fff; }
+    button.green:hover:not(:disabled) { background: #239b69; }
+    button.danger { background: rgba(255, 93, 115, 0.14); border-color: rgba(255, 93, 115, 0.45); color: #ff8c9b; }
+    main.workspace {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 350px 1fr;
+      min-height: 0;
+    }
+    aside.sidebar {
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      padding: 12px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .card-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: #c5d3ea;
+      letter-spacing: 0.4px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .btn-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .btn-full { width: 100%; }
+    .chk-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px 8px;
+    }
+    label.chk {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: #d7e1f2;
+      cursor: pointer;
+      user-select: none;
+    }
+    .seg {
+      display: flex;
+      gap: 4px;
+      background: var(--bg);
+      padding: 3px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+    .seg button {
+      flex: 1;
+      background: transparent;
+      border: none;
+      padding: 5px 6px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .seg button.active {
+      background: var(--accent);
+      color: #fff;
+      border-radius: 6px;
+    }
+    .row-between {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    input[type="range"] { width: 100%; accent-color: var(--accent); }
+    .hint { font-size: 11px; color: var(--muted); line-height: 1.45; }
+    section.content {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      padding: 12px 16px;
+      gap: 10px;
+      overflow: hidden;
+    }
+    .progress-box {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 10px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .bar-track {
+      width: 100%;
+      height: 8px;
+      border-radius: 999px;
+      background: var(--bg);
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    .bar-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--accent), var(--green));
+      transition: width 0.25s ease;
+    }
+    .log-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      max-height: 84px;
+      overflow-y: auto;
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 11px;
+      color: #9cb0ce;
+      white-space: pre-wrap;
+    }
+    .queue-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-shrink: 0;
+    }
+    .queue-list {
+      flex: 1;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding-right: 4px;
+    }
+    .empty-state {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      color: var(--muted);
+      border: 1px dashed var(--border);
+      border-radius: var(--radius);
+      padding: 36px;
+      text-align: center;
+    }
+    .media-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 10px;
+      display: grid;
+      grid-template-columns: 96px 1fr;
+      gap: 12px;
+      align-items: start;
+    }
+    .thumb-wrap {
+      width: 96px;
+      height: 96px;
+      border-radius: 8px;
+      overflow: hidden;
+      background: #080b10;
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+    }
+    .thumb-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    .media-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      min-width: 0;
+    }
+    .media-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .media-name {
+      font-weight: 700;
+      font-size: 13px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .badges {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .badge.done { color: var(--green); border-color: rgba(44, 199, 132, 0.35); }
+    .badge.err { color: #ff8c9b; border-color: rgba(255, 93, 115, 0.45); background: rgba(255, 93, 115, 0.12); }
+    .badge.album { color: #b7d2ff; border-color: rgba(76, 141, 255, 0.35); background: rgba(76, 141, 255, 0.12); cursor: pointer; }
+    .badge.r18 { color: #ff8c9b; border-color: rgba(255, 93, 115, 0.45); background: rgba(255, 93, 115, 0.12); cursor: pointer; }
+    .badge.safe { color: #8ad6b4; border-color: rgba(44, 199, 132, 0.3); cursor: pointer; }
+    .tag-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      align-items: center;
+    }
+    .tag-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(76, 141, 255, 0.14);
+      border: 1px solid rgba(76, 141, 255, 0.3);
+      font-size: 12px;
+      color: #dbe8ff;
+    }
+    .tag-chip button {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      padding: 0 2px;
+      font-size: 12px;
+      line-height: 1;
+    }
+    .tag-chip button:hover { color: var(--danger); background: transparent; }
+    .add-tag-input {
+      width: 96px;
+      padding: 2px 7px !important;
+      font-size: 11px !important;
+      border-radius: 999px !important;
+    }
+    dialog {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      max-width: 780px;
+      width: min(92vw, 780px);
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.65);
+    }
+    dialog::backdrop { background: rgba(4, 7, 13, 0.72); }
+    .dialog-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+    .phone-list {
+      max-height: 360px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--bg);
+      margin: 8px 0;
+    }
+    .phone-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 10px;
+      border-bottom: 1px solid rgba(38, 50, 72, 0.55);
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .phone-row:hover { background: rgba(76, 141, 255, 0.08); }
+    .phone-dir-main {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: 1;
+      min-width: 0;
+    }
+    .phone-dir-link {
+      background: transparent;
+      border: none;
+      padding: 2px 4px;
+      color: #9ec1ff;
+      font-weight: 600;
+      text-align: left;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .phone-dir-link:hover { color: #fff; background: rgba(76, 141, 255, 0.14); }
+    .crumb-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px;
+      margin: 6px 0;
+      padding: 5px 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .crumb-btn {
+      padding: 2px 7px;
+      font-size: 11px;
+      background: var(--panel-2);
+    }
+    .model-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    .model-table th, .model-table td {
+      text-align: left;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .toast {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      background: #1d2940;
+      border: 1px solid var(--accent);
+      color: var(--text);
+      padding: 9px 14px;
+      border-radius: 10px;
+      font-size: 12px;
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+      z-index: 99;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span>PicTag 电脑打标端</span>
+      <span id="gpuBadge" class="pill">检测硬件中...</span>
+    </div>
+    <div class="topbar-right">
+      <span id="usbStatusPill" class="pill warn">未连接手机</span>
+      <select id="usbDeviceSelect" title="已连接的 USB 手机">
+        <option value="">-- 请插线并开启 USB 调试 --</option>
+      </select>
+      <button id="btnRefreshUsb" type="button">刷新 USB</button>
+      <button id="btnAuditModal" type="button">模型体检</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <aside class="sidebar">
+      <section class="card">
+        <div class="card-title"><span>1. 选择媒体来源（电脑 / 手机零流量）</span></div>
+        <div class="btn-grid">
+          <button id="btnPickFiles" type="button">选电脑图片/视频</button>
+          <button id="btnPickFolder" type="button">选电脑文件夹</button>
+        </div>
+        <div class="btn-grid">
+          <button id="btnPhoneMedia" type="button" class="primary">手机 USB 选媒体</button>
+          <button id="btnVaultImport" type="button">导入 .ptvault 重打</button>
+        </div>
+        <div class="hint">全程经 USB 数据线或本地文件处理，手机端无需任何联网权限与 WiFi 流量。</div>
+      </section>
+
+      <section class="card">
+        <div class="card-title"><span>2. 3 阶段 AI 模型与规则</span></div>
+        <div class="seg" id="speedPresetSeg" style="margin-bottom:2px;">
+          <button type="button" data-preset="turbo" title="Camie + NudeNet + SigLIP2（最快 ~15-20+ 张/秒）">超速批量</button>
+          <button type="button" data-preset="fast" title="CL + Camie + NudeNet + SigLIP2（均衡快打）">双主力快</button>
+          <button type="button" data-preset="furry_fast" title="CL + Camie + JTP-3 兽人 + NudeNet + SigLIP2">兽人快打</button>
+          <button type="button" data-preset="full" class="active" title="全部 10 模型（含人脸/OCR/美学/DINOv2）">全模型</button>
+        </div>
+        <div class="chk-grid">
+          <label class="chk"><input type="checkbox" id="chkCl" checked /> CL Tagger v2</label>
+          <label class="chk"><input type="checkbox" id="chkCamie" checked /> Camie Tagger v2</label>
+          <label class="chk"><input type="checkbox" id="chkJtp3" checked /> JTP-3 Hydra (兽人)</label>
+          <label class="chk"><input type="checkbox" id="chkNude" checked /> NudeNet 640m</label>
+          <label class="chk"><input type="checkbox" id="chkWaifu" checked /> Waifu 美学分</label>
+          <label class="chk"><input type="checkbox" id="chkFace" checked /> 脸部与人物框</label>
+          <label class="chk"><input type="checkbox" id="chkTextOcr" checked /> 文字检测+OCR</label>
+          <label class="chk"><input type="checkbox" id="chkSiglip" checked /> SigLIP2 (手机语义)</label>
+          <label class="chk"><input type="checkbox" id="chkDinov2" checked /> DINOv2 视觉向量</label>
+          <label class="chk"><input type="checkbox" id="chkVlm" checked /> Qwen3-VL 补标</label>
+        </div>
+
+        <div class="row-between" style="margin-top:4px;">
+          <span class="hint">画风偏好</span>
+          <div class="seg" id="profileSeg" style="width:210px;">
+            <button type="button" data-val="AUTO" class="active">自动</button>
+            <button type="button" data-val="FURRY">兽人</button>
+            <button type="button" data-val="ANIME">二次元</button>
+          </div>
+        </div>
+
+        <div class="row-between">
+          <span class="hint">打标档位</span>
+          <div class="seg" id="sensSeg" style="width:210px;">
+            <button type="button" data-val="CONCISE" data-max="18">精简</button>
+            <button type="button" data-val="BALANCED" data-max="24" class="active">均衡</button>
+            <button type="button" data-val="RICH" data-max="34">丰富</button>
+          </div>
+        </div>
+
+        <div>
+          <div class="row-between">
+            <span class="hint">单图最大标签数</span>
+            <span id="maxTagsVal" class="pill" style="padding:2px 8px;">24 个</span>
+          </div>
+          <input type="range" id="rngMaxTags" min="1" max="34" value="24" />
+        </div>
+
+        <div class="chk-grid">
+          <label class="chk"><input type="checkbox" id="chkChars" /> 识别动漫角色名</label>
+          <label class="chk"><input type="checkbox" id="chkCrops" checked /> 长图多切片增强</label>
+          <label class="chk"><input type="checkbox" id="chkRetagAll" /> 强制重打全部</label>
+        </div>
+
+        <div class="btn-grid" style="margin-top:2px;">
+          <button id="btnStartTag" type="button" class="primary">开始 GPU 打标</button>
+          <button id="btnStopTag" type="button" class="danger" disabled>停止任务</button>
+          <button id="btnResumeTag" type="button" class="primary" hidden>继续上次任务</button>
+          <button id="btnRetryFailed" type="button" hidden>仅重试失败项</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-title"><span>3. 同步回手机（零 WiFi 流量）</span></div>
+        <div class="row-between">
+          <span class="hint">归档密码 (≥4位)</span>
+          <div style="display:flex;align-items:center;gap:4px;">
+            <input type="password" id="txtSyncPwd" value="" placeholder="设置至少4位密码" style="width:144px;" autocomplete="new-password" />
+            <button type="button" data-pwd-toggle="txtSyncPwd" title="显示/隐藏密码" style="padding:5px 8px;">👁</button>
+          </div>
+        </div>
+        <label class="chk" style="margin:2px 0;"><input type="checkbox" id="chkAutoFolderAlbums" checked /> 按来源文件夹自动建手机收藏夹</label>
+        <button id="btnUsbSync" type="button" class="green btn-full">USB 调试直传到手机 (.ptvault)</button>
+        <div class="btn-grid">
+          <button id="btnExportFile" type="button">保存 .ptvault 到电脑</button>
+          <button id="btnBluetoothSend" type="button">蓝牙发送到手机</button>
+        </div>
+        <div class="hint">
+          推送完成后，在手机端打开 <b>PicTag → 设置 → 备份与空间清理 → 从备份包恢复</b>，选取 <b>Download/PicTagUSB</b> 下的文件即可零流量合并入库。
+        </div>
+      </section>
+    </aside>
+
+    <section class="content">
+      <div class="progress-box">
+        <div class="row-between">
+          <strong id="stageLabel">空闲待命中</strong>
+          <span id="vramLabel" class="pill">显存: - / - MB</span>
+        </div>
+        <div class="bar-track"><div id="barFill" class="bar-fill"></div></div>
+        <div class="row-between">
+          <span id="curFileLabel" class="hint">请选择电脑或手机上的图片 / GIF / 视频</span>
+          <span id="countLabel" class="hint">0 / 0</span>
+        </div>
+        <div id="logBox" class="log-box">就绪。所有模型与手机 ADB 均在纯离线零流量模式运行。</div>
+      </div>
+
+      <div class="queue-bar">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span id="queueSummary" class="hint">队列：0 项</span>
+          <div class="seg" id="queueFilterSeg">
+            <button type="button" data-filter="all" class="active">全部</button>
+            <button type="button" data-filter="pending">待打标</button>
+            <button type="button" data-filter="done">已打标</button>
+            <button type="button" data-filter="error">失败</button>
+            <button type="button" data-filter="r18">R18</button>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button id="btnClearCache" type="button" title="管理 USB 拉取和备份解包的暂存文件">清理暂存文件</button>
+          <button id="btnClearQueue" type="button" class="danger">清空列表</button>
+        </div>
+      </div>
+
+      <div id="queueList" class="queue-list"></div>
+
+      <div id="queuePager" class="row-between" style="display:none;flex-shrink:0;padding-top:4px;">
+        <button id="btnPrevPage" type="button">← 上一页</button>
+        <span id="pageInfoLabel" class="hint">第 1 / 1 页</span>
+        <button id="btnNextPage" type="button">下一页 →</button>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="dlgPhoneMedia">
+    <div class="dialog-head">
+      <strong>浏览并选择 USB 手机文件夹 / 图片 / GIF / 视频（零流量）</strong>
+      <button type="button" data-close="dlgPhoneMedia">关闭</button>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:6px;">
+      <div class="seg" id="phoneQuickRoots">
+        <button type="button" data-path="/sdcard" class="active">根目录 (/sdcard)</button>
+        <button type="button" data-path="/sdcard/DCIM">相机 (DCIM)</button>
+        <button type="button" data-path="/sdcard/Pictures">图片 (Pictures)</button>
+        <button type="button" data-path="/sdcard/Download">下载 (Download)</button>
+        <button type="button" data-path="/sdcard/Movies">视频 (Movies)</button>
+        <button type="button" data-path="/sdcard/Documents">文档 (Documents)</button>
+      </div>
+      <div class="row-between">
+        <button type="button" id="btnPhoneUp" disabled>← 上一级</button>
+        <input type="text" id="txtPhonePath" value="/sdcard" style="flex:1;" placeholder="输入手机路径，例如 /sdcard/Pictures" />
+        <button type="button" id="btnPhoneGo">跳转</button>
+        <button type="button" id="btnPhoneReload">刷新</button>
+      </div>
+      <div id="phoneBreadcrumbs" class="crumb-bar"></div>
+      <div class="row-between">
+        <input type="text" id="txtPhoneFilter" placeholder="筛选当前目录文件夹或文件名..." style="flex:1;" />
+        <label class="chk"><input type="checkbox" id="chkPhoneHidden" /> 显示隐藏目录</label>
+        <button type="button" id="btnPhoneSelectAll">全选本页</button>
+      </div>
+    </div>
+    <div id="phoneMediaList" class="phone-list"></div>
+    <div id="phoneConfirmBox" class="card" style="display:none;border-color:rgba(245,185,66,0.5);background:rgba(245,185,66,0.08);margin-bottom:8px;">
+      <div class="row-between">
+        <strong style="color:var(--amber);">大目录拉取提示（防止长时间阻塞与 C 盘空间占满）</strong>
+      </div>
+      <div id="phoneConfirmText" class="hint" style="color:var(--text);"></div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;">
+        <button type="button" id="btnCancelConfirm">返回缩小范围</button>
+        <button type="button" id="btnProceedPull" class="primary">确认开始 USB 拉取</button>
+      </div>
+    </div>
+    <div id="phonePullBox" class="card" style="display:none;border-color:rgba(76,141,255,0.45);margin-bottom:8px;">
+      <div class="row-between">
+        <strong id="pullStageText">正在准备 USB 拉取...</strong>
+        <span id="pullCountText" class="hint">0 / 0</span>
+      </div>
+      <div class="bar-track"><div id="pullBarFill" class="bar-fill"></div></div>
+      <div class="row-between">
+        <span id="pullCurrentName" class="hint" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:520px;">-</span>
+        <button type="button" id="btnCancelPull" class="danger">取消拉取</button>
+      </div>
+    </div>
+    <div class="row-between">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <span id="phoneSelHint" class="hint">已选 0 个文件夹、0 个文件</span>
+        <label class="chk"><input type="checkbox" id="chkPhoneRecursive" checked /> 含子文件夹</label>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button type="button" id="btnPullCurrentDir">拉取当前整个文件夹</button>
+        <button type="button" id="btnPullSelected" class="primary">拉取已勾选项加入队列</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="dlgVaultImport">
+    <div class="dialog-head">
+      <strong>导入 .ptvault 加密备份包进行 GPU 重打标</strong>
+      <button type="button" data-close="dlgVaultImport">关闭</button>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:10px;">
+      <div class="row-between">
+        <span class="hint">方式 A · 本机电脑归档：</span>
+        <div style="display:flex;gap:6px;flex:1;justify-content:flex-end;">
+          <input type="text" id="txtLocalVaultPath" placeholder="选择电脑上的 .ptvault 文件" style="width:320px;" />
+          <button type="button" id="btnChooseLocalVault">浏览</button>
+        </div>
+      </div>
+      <div class="row-between">
+        <span class="hint">归档迁移密码：</span>
+        <div style="display:flex;align-items:center;gap:4px;">
+          <input type="password" id="txtImportVaultPwd" value="" placeholder="输入导出时设置的密码" style="width:184px;" autocomplete="off" />
+          <button type="button" data-pwd-toggle="txtImportVaultPwd" title="显示/隐藏密码" style="padding:5px 8px;">👁</button>
+        </div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;">
+        <button type="button" id="btnDoLocalVaultImport" class="primary">解包本地归档并加入队列</button>
+      </div>
+      <hr style="border-color:var(--border);width:100%;" />
+      <div class="row-between">
+        <span class="hint">方式 B · 已连接 USB 手机上的备份包：</span>
+        <button type="button" id="btnScanPhoneVaults">扫描手机 Download / Documents</button>
+      </div>
+      <div id="phoneVaultList" class="phone-list" style="max-height:170px;"></div>
+    </div>
+  </dialog>
+
+  <dialog id="dlgModels">
+    <div class="dialog-head">
+      <strong>本地 AI 模型与环境体检报告</strong>
+      <button type="button" data-close="dlgModels">关闭</button>
+    </div>
+    <div id="modelAuditSummary" class="hint" style="margin-bottom:8px;"></div>
+    <div style="max-height:420px;overflow-y:auto;">
+      <table class="model-table">
+        <thead>
+          <tr><th>阶段</th><th>模型名称</th><th>体积</th><th>状态</th></tr>
+        </thead>
+        <tbody id="modelAuditBody"></tbody>
+      </table>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let currentProfile = "AUTO";
+    let currentSensitivity = "BALANCED";
+    let pollTimer = null;
+    let lastAudit = null;
+
+    function el(tag, opts = {}, children = []) {
+      const node = document.createElement(tag);
+      if (opts.className) node.className = opts.className;
+      if (opts.text !== undefined) node.textContent = opts.text;
+      if (opts.type) node.type = opts.type;
+      if (opts.title) node.title = opts.title;
+      for (const ch of children) {
+        if (typeof ch === "string") node.appendChild(document.createTextNode(ch));
+        else if (ch) node.appendChild(ch);
+      }
+      return node;
+    }
+
+    function showToast(msg) {
+      const t = $("toast");
+      t.textContent = msg;
+      t.style.display = "block";
+      clearTimeout(t._timer);
+      t._timer = setTimeout(() => { t.style.display = "none"; }, 3600);
+    }
+
+    async function api(url, opts = {}) {
+      const resp = await fetch(url, {
+        headers: { "Content-Type": "application/json" },
+        ...opts,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.detail || `请求失败 (${resp.status})`);
+      }
+      return data;
+    }
+
+    function fmtSize(bytes) {
+      if (bytes >= 1073741824) return (bytes / 1073741824).toFixed(2) + " GB";
+      if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + " MB";
+      if (bytes >= 1024) return (bytes / 1024).toFixed(0) + " KB";
+      return bytes + " B";
+    }
+
+    async function refreshCacheInfo() {
+      try {
+        const info = await api("/api/cache/info");
+        const button = $("btnClearCache");
+        button.textContent = `清理暂存文件 (${fmtSize(info.total_bytes)})`;
+        button.title = `USB 拉取 ${info.pulled_count} 项 · ${fmtSize(info.pulled_bytes)}\n` +
+          `备份解包 ${info.unpacked_count} 项 · ${fmtSize(info.unpacked_bytes)}\n` +
+          `队列正在使用 ${info.protected_count} 项`;
+      } catch (e) {}
+    }
+
+    async function refreshStatus() {
+      try {
+        const res = await api("/api/status");
+        lastAudit = res.env;
+        const badge = $("gpuBadge");
+        if (res.env.cuda_available && res.env.ort_cuda_ready) {
+          badge.className = "pill ok";
+          badge.textContent = `${res.env.gpu_name} · CUDA + ORT-GPU 就绪`;
+        } else if (res.env.cuda_available) {
+          badge.className = "pill warn";
+          badge.textContent = `${res.env.gpu_name} · 仅 PyTorch CUDA`;
+        } else {
+          badge.className = "pill err";
+          badge.textContent = "未检测到 CUDA";
+        }
+        $("vramLabel").textContent = `显存: ${res.env.vram_total_mb ? (res.env.vram_total_mb - res.env.vram_free_mb) : 0} / ${res.env.vram_total_mb} MB`;
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    async function refreshUsbDevices() {
+      const sel = $("usbDeviceSelect");
+      const pill = $("usbStatusPill");
+      const prev = sel.value;
+      try {
+        const res = await api("/api/usb/devices");
+        sel.textContent = "";
+        if (!res.devices.length) {
+          sel.appendChild(el("option", { text: "-- 未检测到 USB 手机 --" })).value = "";
+          pill.className = "pill warn";
+          pill.textContent = "未连接 USB 手机";
+          return;
+        }
+        for (const d of res.devices) {
+          const opt = el("option", { text: `${d.model} (${d.serial}) · ${d.ready ? "就绪" : d.state}` });
+          opt.value = d.serial;
+          sel.appendChild(opt);
+        }
+        if (prev && res.devices.some((d) => d.serial === prev)) sel.value = prev;
+        const active = res.devices.find((d) => d.serial === sel.value) || res.devices[0];
+        sel.value = active.serial;
+        pill.className = active.ready ? "pill ok" : "pill warn";
+        pill.textContent = active.status_zh;
+      } catch (e) {
+        pill.className = "pill err";
+        pill.textContent = "ADB 异常";
+      }
+    }
+
+    let queueFilter = "all";
+    let queuePage = 1;
+    const QUEUE_PAGE_SIZE = 60;
+
+    async function refreshQueue() {
+      const res = await api("/api/queue");
+      const allItems = res.items || [];
+      const doneCount = allItems.filter((i) => i.status === "done").length;
+      const failedCount = allItems.filter((i) => i.status === "error").length;
+      $("queueSummary").textContent = `队列：共 ${allItems.length} 项 · 已打标 ${doneCount} 项 · 失败 ${failedCount} 项` + (res.vault_albums_count ? ` · 含 ${res.vault_albums_count} 个收藏夹` : "");
+      $("btnRetryFailed").hidden = !failedCount;
+      refreshCacheInfo();
+
+      const filtered = allItems.filter((i) => {
+        if (queueFilter === "pending") return i.status === "pending";
+        if (queueFilter === "done") return i.status === "done";
+        if (queueFilter === "error") return i.status === "error";
+        if (queueFilter === "r18") return Boolean(i.is_r18);
+        return true;
+      });
+      const totalPages = Math.max(1, Math.ceil(filtered.length / QUEUE_PAGE_SIZE));
+      if (queuePage > totalPages) queuePage = totalPages;
+      if (queuePage < 1) queuePage = 1;
+      const startIdx = (queuePage - 1) * QUEUE_PAGE_SIZE;
+      const items = filtered.slice(startIdx, startIdx + QUEUE_PAGE_SIZE);
+
+      const pager = $("queuePager");
+      if (filtered.length > QUEUE_PAGE_SIZE) {
+        pager.style.display = "flex";
+        $("pageInfoLabel").textContent = `第 ${queuePage} / ${totalPages} 页（筛选共 ${filtered.length} 项）`;
+        $("btnPrevPage").disabled = queuePage <= 1;
+        $("btnNextPage").disabled = queuePage >= totalPages;
+      } else {
+        pager.style.display = "none";
+      }
+
+      const container = $("queueList");
+      container.textContent = "";
+      if (!filtered.length) {
+        if (allItems.length > 0) {
+          container.appendChild(
+            el("div", { className: "empty-state" }, [
+              el("strong", { text: "当前筛选条件下没有媒体" }),
+              el("span", { text: "可切换上方「全部 / 待打标 / 已打标 / R18」页签查看其他条目。" }),
+            ])
+          );
+          return;
+        }
+        const steps = el("div", {
+          style: ""
+        });
+        steps.style.display = "grid";
+        steps.style.gridTemplateColumns = "repeat(3, minmax(160px, 210px))";
+        steps.style.gap = "10px";
+        steps.style.marginTop = "8px";
+        const guideData = [
+          ["① 添加媒体", "左侧选取电脑图片/视频，或通过 USB 数据线直接挑选手机相册媒体 / .ptvault 归档"],
+          ["② RTX GPU 批量打标", "点击「开始 GPU 打标」，自动跑通主力三模型 + 辅助检测 + SigLIP2 向量"],
+          ["③ USB 零流量回传", "打包加密 .ptvault 并通过 USB 直传或蓝牙发送回手机，全程不走 WiFi"]
+        ];
+        for (const [title, desc] of guideData) {
+          const box = el("div", { className: "card" }, [
+            el("strong", { text: title }),
+            el("span", { className: "hint", text: desc }),
+          ]);
+          box.style.textAlign = "left";
+          steps.appendChild(box);
+        }
+        container.appendChild(
+          el("div", { className: "empty-state" }, [
+            el("strong", { text: "准备就绪 · 等待添加图片 / GIF / 视频" }),
+            el("span", { text: "离线 GPU 打标 + 零 WiFi 流量同步工作流" }),
+            steps,
+          ])
+        );
+        return;
+      }
+
+      for (const it of items) {
+        const img = document.createElement("img");
+        img.src = it.thumb_url;
+        img.loading = "lazy";
+        const thumbWrap = el("div", { className: "thumb-wrap" }, [img]);
+
+        const delBtn = el("button", { type: "button", className: "danger", text: "移除" });
+        delBtn.style.padding = "2px 8px";
+        delBtn.onclick = async () => {
+          try {
+            await api(`/api/queue/${it.item_id}`, { method: "DELETE" });
+            await refreshQueue();
+            await pollProgress();
+          } catch (e) { showToast(e.message); }
+        };
+
+        const badges = el("div", { className: "badges" });
+        const srcMap = { pc_file: "电脑", phone_usb: "USB手机", ptvault: ".ptvault" };
+        badges.appendChild(el("span", { className: "badge", text: srcMap[it.source_kind] || it.source_kind }));
+        badges.appendChild(el("span", {
+          className: `badge ${it.status === "done" ? "done" : (it.status === "error" ? "err" : "")}`,
+          text: it.status === "done" ? "已打标" : (it.status === "error" ? "失败" : "待打标"),
+          title: it.error || "",
+        }));
+        const albumBadge = el("span", {
+          className: "badge album",
+          text: it.album_name ? `📁 ${it.album_name}` : "📁 + 设收藏夹",
+          title: "点击修改所属手机收藏夹名（默认与导入文件夹同名）",
+        });
+        albumBadge.onclick = () => {
+          const inp = document.createElement("input");
+          inp.type = "text";
+          inp.value = it.album_name || "";
+          inp.placeholder = "收藏夹名(留空取消)";
+          inp.className = "add-tag-input";
+          inp.style.width = "140px";
+          let committed = false;
+          const commitAlbum = async (save) => {
+            if (committed) return;
+            committed = true;
+            const nextName = inp.value.trim();
+            if (save && nextName !== (it.album_name || "")) {
+              try {
+                await api(`/api/queue/${it.item_id}`, {
+                  method: "PATCH",
+                  body: JSON.stringify({ album_name: nextName }),
+                });
+              } catch (e) { showToast(e.message); }
+            }
+            await refreshQueue();
+          };
+          inp.onkeydown = (ev) => {
+            if (ev.key === "Enter") { ev.preventDefault(); commitAlbum(true); }
+            else if (ev.key === "Escape") { ev.preventDefault(); commitAlbum(false); }
+          };
+          inp.onblur = () => commitAlbum(true);
+          albumBadge.replaceWith(inp);
+          inp.focus();
+          inp.select();
+        };
+        badges.appendChild(albumBadge);
+        if (it.width && it.height) {
+          badges.appendChild(el("span", { className: "badge", text: `${it.width}×${it.height}` }));
+        }
+        if (it.is_animated_gif) {
+          badges.appendChild(el("span", { className: "badge", text: "GIF 动图" }));
+        } else if (it.media_type === "video") {
+          badges.appendChild(el("span", { className: "badge", text: "视频" }));
+        }
+        if (it.aesthetic_score > 0) {
+          badges.appendChild(el("span", { className: "badge", text: `美学 ${it.aesthetic_score.toFixed(1)}` }));
+        }
+        if (it.face_count > 0) {
+          badges.appendChild(el("span", { className: "badge", text: `人脸 ${it.face_count}` }));
+        }
+        if (it.has_siglip) {
+          badges.appendChild(el("span", { className: "badge", text: "SigLIP2✓" }));
+        }
+        const r18Btn = el("span", {
+          className: `badge ${it.is_r18 ? "r18" : "safe"}`,
+          text: it.is_r18 ? "R18 (点按切换)" : "常规",
+        });
+        r18Btn.onclick = async () => {
+          try {
+            await api(`/api/queue/${it.item_id}`, {
+              method: "PATCH",
+              body: JSON.stringify({ is_r18: !it.is_r18 }),
+            });
+            await refreshQueue();
+          } catch (e) { showToast(e.message); }
+        };
+        badges.appendChild(r18Btn);
+
+        const tagRow = el("div", { className: "tag-row" });
+        for (const t of it.tags) {
+          const rm = el("button", { type: "button", text: "×", title: "移除此标签" });
+          rm.onclick = async () => {
+            try {
+              await api(`/api/queue/${it.item_id}`, { method: "PATCH", body: JSON.stringify({ remove_tag: t }) });
+              await refreshQueue();
+            } catch (e) { showToast(e.message); }
+          };
+          const title = it.manual_tags.includes(t) ? "手动标签，重打标时保留" : "自动标签";
+          tagRow.appendChild(el("span", { className: "tag-chip", title }, [document.createTextNode(t), rm]));
+        }
+        const addInp = document.createElement("input");
+        addInp.type = "text";
+        addInp.placeholder = "+ 添加标签";
+        addInp.className = "add-tag-input";
+        addInp.onkeydown = async (ev) => {
+          if (ev.key === "Enter" && addInp.value.trim()) {
+            try {
+              const add_tag = addInp.value.trim();
+              await api(`/api/queue/${it.item_id}`, { method: "PATCH", body: JSON.stringify({ add_tag }) });
+              await refreshQueue();
+            } catch (e) { showToast(e.message); }
+          }
+        };
+        tagRow.appendChild(addInp);
+
+        const metaChildren = [
+          el("div", { className: "media-head" }, [
+            el("span", { className: "media-name", text: it.display_name, title: it.file_path }),
+            delBtn,
+          ]),
+          badges,
+          tagRow,
+        ];
+        if (it.ocr_text) {
+          metaChildren.push(el("div", { className: "hint", text: `OCR: ${it.ocr_text}` }));
+        }
+        if (it.error) {
+          metaChildren.push(el("div", { className: "hint", text: `失败原因：${it.error}` }));
+        }
+        container.appendChild(el("div", { className: "media-card" }, [thumbWrap, el("div", { className: "media-meta" }, metaChildren)]));
+      }
+    }
+
+    let progressPending = false;
+    async function pollProgress() {
+      if (progressPending) return;
+      progressPending = true;
+      try {
+        const p = await api("/api/progress");
+        $("stageLabel").textContent = p.running ? `正在运行 · ${p.stage}` : `状态：${p.stage}`;
+        const pct = p.total > 0 ? Math.min(100, Math.round((p.done / p.total) * 100)) : 0;
+        $("barFill").style.width = `${pct}%`;
+        $("curFileLabel").textContent = p.current_name || "-";
+        $("countLabel").textContent = `${p.done} / ${p.total} · 成功 ${p.succeeded} · 失败 ${p.failed} · 未完成 ${p.remaining}`;
+        $("vramLabel").textContent = `显存: ${p.vram_used_mb} / ${p.vram_total_mb} MB (峰值 ${p.vram_peak_mb} MB)`;
+        if (p.logs && p.logs.length) {
+          const lb = $("logBox");
+          lb.textContent = p.logs.join("\n");
+          lb.scrollTop = lb.scrollHeight;
+        }
+        $("btnStartTag").disabled = p.running;
+        $("btnStopTag").disabled = !p.running;
+        $("btnRetryFailed").disabled = p.running;
+        $("btnResumeTag").hidden = p.running || !p.remaining;
+        if (p.running && !pollTimer) pollTimer = setInterval(pollProgress, 450);
+        if (!p.running && pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+          await refreshQueue();
+          if (p.last_error) showToast(`打标出错：${p.last_error}`);
+          else if (p.job_status === "stopped") showToast(`任务已停止，剩余 ${p.remaining} 项可继续`);
+          else if (p.job_status === "partial") showToast(`打标结束：成功 ${p.succeeded} 项，失败 ${p.failed} 项`);
+          else if (p.job_status === "complete") showToast(`打标完成：成功 ${p.succeeded} 项`);
+        }
+      } catch (e) {
+        $("stageLabel").textContent = "本地服务连接中断";
+      } finally {
+        progressPending = false;
+      }
+    }
+
+    // Wire segment controls
+    document.querySelectorAll("#profileSeg button").forEach((btn) => {
+      btn.onclick = () => {
+        document.querySelectorAll("#profileSeg button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        currentProfile = btn.dataset.val;
+      };
+    });
+    document.querySelectorAll("#sensSeg button").forEach((btn) => {
+      btn.onclick = () => {
+        document.querySelectorAll("#sensSeg button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        currentSensitivity = btn.dataset.val;
+        const maxV = Number(btn.dataset.max || 24);
+        $("rngMaxTags").value = String(maxV);
+        $("maxTagsVal").textContent = `${maxV} 个`;
+      };
+    });
+    $("rngMaxTags").oninput = () => {
+      $("maxTagsVal").textContent = `${$("rngMaxTags").value} 个`;
+    };
+
+    const SPEED_PRESETS = {
+      turbo: {
+        label: "超速批量（Camie + NudeNet + SigLIP2）",
+        checked: ["chkCamie", "chkNude", "chkSiglip"],
+      },
+      fast: {
+        label: "双主力快（CL + Camie + NudeNet + SigLIP2）",
+        checked: ["chkCl", "chkCamie", "chkNude", "chkSiglip"],
+      },
+      furry_fast: {
+        label: "兽人快打（CL + Camie + JTP-3 + NudeNet + SigLIP2）",
+        checked: ["chkCl", "chkCamie", "chkJtp3", "chkNude", "chkSiglip"],
+      },
+      full: {
+        label: "全模型模式（全部 10 模型 + 长图多切片）",
+        checked: ["chkCl", "chkCamie", "chkJtp3", "chkNude", "chkWaifu", "chkFace", "chkTextOcr", "chkSiglip", "chkDinov2", "chkVlm", "chkCrops"],
+      },
+    };
+    const MODEL_CHK_IDS = ["chkCl", "chkCamie", "chkJtp3", "chkNude", "chkWaifu", "chkFace", "chkTextOcr", "chkSiglip", "chkDinov2", "chkVlm", "chkCrops"];
+    document.querySelectorAll("#speedPresetSeg button").forEach((btn) => {
+      btn.onclick = () => {
+        const preset = SPEED_PRESETS[btn.dataset.preset];
+        if (!preset) return;
+        const allow = new Set(preset.checked);
+        MODEL_CHK_IDS.forEach((id) => { $(id).checked = allow.has(id); });
+        document.querySelectorAll("#speedPresetSeg button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        showToast(`已切换：${preset.label}`);
+      };
+    });
+    MODEL_CHK_IDS.forEach((id) => {
+      $(id).addEventListener("change", () => {
+        document.querySelectorAll("#speedPresetSeg button").forEach((b) => b.classList.remove("active"));
+      });
+    });
+
+    // Wire modal light dismiss & close buttons
+    document.querySelectorAll("dialog").forEach((dlg) => {
+      dlg.addEventListener("click", (e) => {
+        if (e.target === dlg) dlg.close();
+      });
+    });
+    document.querySelectorAll("[data-close]").forEach((btn) => {
+      btn.onclick = () => $(btn.dataset.close).close();
+    });
+
+    // Source buttons
+    $("btnPickFiles").onclick = async () => {
+      try {
+        const res = await api("/api/pick/files", { method: "POST" });
+        if (res.added) showToast(`已添加 ${res.added} 个文件`);
+        await refreshQueue();
+      } catch (e) { showToast(e.message); }
+    };
+    $("btnPickFolder").onclick = async () => {
+      try {
+        const res = await api("/api/pick/folder", { method: "POST" });
+        if (res.added) showToast(`已从文件夹添加 ${res.added} 个文件`);
+        await refreshQueue();
+      } catch (e) { showToast(e.message); }
+    };
+
+    // Phone USB Folder & Media Explorer Dialog
+    let currentPhoneDir = "/sdcard";
+    let lastBrowseData = { current_dir: "/sdcard", parent_dir: null, breadcrumbs: [], dirs: [], files: [] };
+
+    function renderPhoneBrowseList() {
+      const list = $("phoneMediaList");
+      list.textContent = "";
+      const q = $("txtPhoneFilter").value.trim().toLowerCase();
+      const dirs = (lastBrowseData.dirs || []).filter((d) => !q || d.name.toLowerCase().includes(q));
+      const files = (lastBrowseData.files || []).filter((f) => !q || f.name.toLowerCase().includes(q));
+
+      if (!dirs.length && !files.length) {
+        list.appendChild(el("div", { className: "hint", text: q ? "无匹配该关键词的文件夹或媒体文件。" : "该目录下暂无子文件夹或图片/GIF/视频。" })).style.padding = "12px";
+        updatePhoneSelHint();
+        return;
+      }
+
+      for (const d of dirs) {
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.dataset.rtype = "dir";
+        chk.dataset.rpath = d.remote_path;
+        chk.onchange = updatePhoneSelHint;
+
+        const nameBtn = el("button", { type: "button", className: "phone-dir-link", text: `📁 ${d.name}` });
+        nameBtn.onclick = () => browsePhoneDir(d.remote_path);
+
+        const openBtn = el("button", { type: "button", text: "打开 →" });
+        openBtn.style.padding = "3px 8px";
+        openBtn.onclick = () => browsePhoneDir(d.remote_path);
+
+        const row = el("div", { className: "phone-row" }, [
+          el("div", { className: "phone-dir-main" }, [chk, nameBtn]),
+          openBtn,
+        ]);
+        list.appendChild(row);
+      }
+
+      const kindMap = { video: "视频", gif: "动图", image: "图" };
+      for (const f of files) {
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.dataset.rtype = "file";
+        chk.dataset.rpath = f.remote_path;
+        chk.onchange = updatePhoneSelHint;
+
+        const row = el("label", { className: "phone-row" }, [
+          el("span", {}, [chk, document.createTextNode(` [${kindMap[f.kind] || "图"}] ${f.name}`)]),
+          el("span", { className: "hint", text: fmtSize(f.size_bytes) }),
+        ]);
+        list.appendChild(row);
+      }
+      updatePhoneSelHint();
+    }
+
+    async function browsePhoneDir(targetDir = currentPhoneDir) {
+      const serial = $("usbDeviceSelect").value;
+      const list = $("phoneMediaList");
+      const crumbs = $("phoneBreadcrumbs");
+      list.textContent = "";
+      crumbs.textContent = "";
+      $("phoneConfirmBox").style.display = "none";
+      pendingPullPayload = null;
+      if (!serial) {
+        list.appendChild(el("div", { className: "hint", text: "请先连接 USB 手机并点击顶部「刷新 USB」。" })).style.padding = "12px";
+        updatePhoneSelHint();
+        return;
+      }
+      list.appendChild(el("div", { className: "hint", text: `正在读取手机目录 ${targetDir} ...` })).style.padding = "12px";
+      try {
+        const showHidden = $("chkPhoneHidden").checked ? "true" : "false";
+        const res = await api(`/api/usb/browse?serial=${encodeURIComponent(serial)}&path=${encodeURIComponent(targetDir)}&show_hidden=${showHidden}`);
+        lastBrowseData = res;
+        currentPhoneDir = res.current_dir;
+        $("txtPhonePath").value = currentPhoneDir;
+        $("btnPhoneUp").disabled = !res.parent_dir;
+
+        document.querySelectorAll("#phoneQuickRoots button").forEach((b) => {
+          b.classList.toggle("active", b.dataset.path === currentPhoneDir);
+        });
+
+        const bc = res.breadcrumbs || [];
+        bc.forEach((seg, idx) => {
+          const btn = el("button", { type: "button", className: "crumb-btn", text: seg.label });
+          btn.onclick = () => browsePhoneDir(seg.path);
+          crumbs.appendChild(btn);
+          if (idx < bc.length - 1) crumbs.appendChild(el("span", { className: "hint", text: "›" }));
+        });
+
+        renderPhoneBrowseList();
+      } catch (e) {
+        list.textContent = "";
+        list.appendChild(el("div", { className: "hint", text: e.message })).style.padding = "12px";
+      }
+    }
+
+    function updatePhoneSelHint() {
+      const allBoxes = [...document.querySelectorAll('#phoneMediaList input[type=checkbox]')];
+      const dirCnt = allBoxes.filter((b) => b.checked && b.dataset.rtype === "dir").length;
+      const fileCnt = allBoxes.filter((b) => b.checked && b.dataset.rtype === "file").length;
+      $("phoneSelHint").textContent = `已选 ${dirCnt} 个文件夹、${fileCnt} 个文件`;
+      const allChecked = allBoxes.length > 0 && allBoxes.every((b) => b.checked);
+      $("btnPhoneSelectAll").textContent = allChecked ? "取消全选" : "全选本页";
+    }
+
+    $("btnPhoneMedia").onclick = async () => {
+      $("dlgPhoneMedia").showModal();
+      browsePhoneDir(currentPhoneDir || "/sdcard");
+      try {
+        const st = await api("/api/usb/pull/status");
+        if (st.running) {
+          setPullUiBusy(true);
+          if (pullPollTimer) clearInterval(pullPollTimer);
+          pullPollTimer = setInterval(pollPullStatus, 350);
+          pollPullStatus();
+        }
+      } catch (e) {}
+    };
+    document.querySelectorAll("#phoneQuickRoots button").forEach((btn) => {
+      btn.onclick = () => browsePhoneDir(btn.dataset.path);
+    });
+    $("btnPhoneUp").onclick = () => {
+      if (lastBrowseData.parent_dir) browsePhoneDir(lastBrowseData.parent_dir);
+    };
+    $("btnPhoneGo").onclick = () => browsePhoneDir($("txtPhonePath").value.trim() || "/sdcard");
+    $("txtPhonePath").onkeydown = (ev) => {
+      if (ev.key === "Enter") browsePhoneDir($("txtPhonePath").value.trim() || "/sdcard");
+    };
+    $("txtPhoneFilter").oninput = renderPhoneBrowseList;
+    $("chkPhoneHidden").onchange = () => browsePhoneDir(currentPhoneDir);
+    $("btnPhoneReload").onclick = () => browsePhoneDir(currentPhoneDir);
+    $("btnPhoneSelectAll").onclick = () => {
+      const boxes = [...document.querySelectorAll('#phoneMediaList input[type=checkbox]')];
+      const allChecked = boxes.length > 0 && boxes.every((b) => b.checked);
+      boxes.forEach((b) => { b.checked = !allChecked; });
+      updatePhoneSelHint();
+    };
+
+    let pullPollTimer = null;
+    let pendingPullPayload = null;
+
+    function setPullUiBusy(busy) {
+      $("btnPullSelected").disabled = busy;
+      $("btnPullCurrentDir").disabled = busy;
+      $("phonePullBox").style.display = busy ? "flex" : "none";
+    }
+
+    async function pollPullStatus() {
+      try {
+        const st = await api("/api/usb/pull/status");
+        const pct = st.total > 0 ? Math.min(100, Math.round((st.done / st.total) * 100)) : 0;
+        $("pullStageText").textContent = st.stage || "正在拉取...";
+        const reuseStr = st.reused ? ` · 复用缓存 ${st.reused} 项` : "";
+        $("pullCountText").textContent = `${st.done} / ${st.total} (${fmtSize(st.bytes_done)} / ${fmtSize(st.bytes_total)}${reuseStr})`;
+        $("pullBarFill").style.width = `${pct}%`;
+        $("pullCurrentName").textContent = st.current_name || "-";
+
+        if (!st.running) {
+          clearInterval(pullPollTimer);
+          pullPollTimer = null;
+          setPullUiBusy(false);
+          if (st.error) {
+            showToast(`USB 拉取失败: ${st.error}`);
+          } else if (st.cancelled) {
+            showToast(`已取消拉取（保留已入队 ${st.added} 项）`);
+            await refreshQueue();
+          } else {
+            $("dlgPhoneMedia").close();
+            showToast(`USB 拉取完成：共 ${st.done} 项（新增入队 ${st.added} 项，复用缓存 ${st.reused} 项）`);
+            await refreshQueue();
+          }
+        }
+      } catch (e) {}
+    }
+
+    async function beginAsyncPull(payload) {
+      pendingPullPayload = null;
+      $("phoneConfirmBox").style.display = "none";
+      setPullUiBusy(true);
+      $("pullStageText").textContent = "正在启动 USB 多线程拉取...";
+      $("pullCountText").textContent = "准备中";
+      $("pullBarFill").style.width = "0%";
+      try {
+        const res = await api("/api/usb/pull", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        if (!res.started) {
+          setPullUiBusy(false);
+          return showToast("没有找到可拉取的媒体文件");
+        }
+        if (pullPollTimer) clearInterval(pullPollTimer);
+        pullPollTimer = setInterval(pollPullStatus, 350);
+        pollPullStatus();
+      } catch (e) {
+        setPullUiBusy(false);
+        showToast(e.message);
+      }
+    }
+
+    async function pullPhoneSelection(remoteDirs, remotePaths) {
+      const serial = $("usbDeviceSelect").value;
+      if (!serial) return showToast("请先连接并选择 USB 手机");
+      if (!remoteDirs.length && !remotePaths.length) return showToast("请先勾选文件或文件夹");
+
+      const payload = {
+        serial,
+        remote_dirs: remoteDirs,
+        remote_paths: remotePaths,
+        recursive: $("chkPhoneRecursive").checked,
+      };
+
+      $("btnPullSelected").disabled = true;
+      $("btnPullCurrentDir").disabled = true;
+      $("phoneConfirmBox").style.display = "none";
+      try {
+        const est = await api("/api/usb/estimate", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        if (!est.file_count) {
+          $("btnPullSelected").disabled = false;
+          $("btnPullCurrentDir").disabled = false;
+          return showToast("所选文件夹内未找到支持的图片 / GIF / 视频");
+        }
+        const remainBytes = Math.max(0, est.total_bytes - est.cached_bytes);
+        if (est.file_count > 100 || remainBytes > 500 * 1024 * 1024) {
+          pendingPullPayload = payload;
+          $("phoneConfirmText").textContent =
+            `共检测到 ${est.file_count} 个媒体文件，总体积 ${fmtSize(est.total_bytes)}` +
+            (est.cached_count ? `（其中 ${est.cached_count} 项 / ${fmtSize(est.cached_bytes)} 可秒级复用本地缓存，实际仅需传输 ${fmtSize(remainBytes)}）` : "") +
+            `。大目录拉取耗时较长且会占用 C 盘缓存空间，建议点进子目录分批拉取；如需一次性拉取请点下方确认。`;
+          $("phoneConfirmBox").style.display = "flex";
+          $("btnPullSelected").disabled = false;
+          $("btnPullCurrentDir").disabled = false;
+          return;
+        }
+        await beginAsyncPull(payload);
+      } catch (e) {
+        $("btnPullSelected").disabled = false;
+        $("btnPullCurrentDir").disabled = false;
+        showToast(e.message);
+      }
+    }
+
+    $("btnCancelConfirm").onclick = () => {
+      pendingPullPayload = null;
+      $("phoneConfirmBox").style.display = "none";
+    };
+    $("btnProceedPull").onclick = () => {
+      if (pendingPullPayload) beginAsyncPull(pendingPullPayload);
+    };
+    $("btnCancelPull").onclick = async () => {
+      $("btnCancelPull").disabled = true;
+      try {
+        await api("/api/usb/pull/cancel", { method: "POST" });
+        showToast("正在安全中止 USB 拉取...");
+      } finally {
+        setTimeout(() => { $("btnCancelPull").disabled = false; }, 1000);
+      }
+    };
+
+    $("btnPullSelected").onclick = () => {
+      const remoteDirs = [...document.querySelectorAll('#phoneMediaList input[type=checkbox][data-rtype="dir"]:checked')].map((b) => b.dataset.rpath);
+      const remotePaths = [...document.querySelectorAll('#phoneMediaList input[type=checkbox][data-rtype="file"]:checked')].map((b) => b.dataset.rpath);
+      pullPhoneSelection(remoteDirs, remotePaths);
+    };
+    $("btnPullCurrentDir").onclick = () => pullPhoneSelection([currentPhoneDir], []);
+
+    document.querySelectorAll("#queueFilterSeg button").forEach((btn) => {
+      btn.onclick = () => {
+        document.querySelectorAll("#queueFilterSeg button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        queueFilter = btn.dataset.filter;
+        queuePage = 1;
+        refreshQueue();
+      };
+    });
+    $("btnPrevPage").onclick = () => { if (queuePage > 1) { queuePage--; refreshQueue(); } };
+    $("btnNextPage").onclick = () => { queuePage++; refreshQueue(); };
+    $("btnClearCache").onclick = async () => {
+      const button = $("btnClearCache");
+      button.disabled = true;
+      try {
+        const res = await api("/api/cache/clear", { method: "POST" });
+        await refreshCacheInfo();
+        let result = res.removed_files > 0
+          ? `已清理 ${res.removed_files} 项，释放 ${fmtSize(res.freed_bytes)}`
+          : "没有清理暂存文件";
+        if (res.skipped_active > 0) result += `，保留队列正在使用的 ${res.skipped_active} 项`;
+        if (res.failed_files > 0) result += `，有 ${res.failed_files} 项清理失败`;
+        showToast(result);
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        button.disabled = false;
+      }
+    };
+
+    document.querySelectorAll("[data-pwd-toggle]").forEach((btn) => {
+      btn.onclick = () => {
+        const inp = $(btn.dataset.pwdToggle);
+        if (!inp) return;
+        const show = inp.type === "password";
+        inp.type = show ? "text" : "password";
+        btn.textContent = show ? "🙈" : "👁";
+      };
+    });
+
+    // Vault Import Dialog
+    $("btnVaultImport").onclick = () => $("dlgVaultImport").showModal();
+    $("btnChooseLocalVault").onclick = async () => {
+      const res = await api("/api/pick/ptvault_path", { method: "POST" });
+      if (res.path) $("txtLocalVaultPath").value = res.path;
+    };
+    $("btnDoLocalVaultImport").onclick = async () => {
+      const archive_path = $("txtLocalVaultPath").value.trim();
+      const password = $("txtImportVaultPwd").value;
+      if (!archive_path) return showToast("请先选择 .ptvault 文件");
+      if (password.length < 4) return showToast("请输入归档迁移密码（至少 4 位字符）");
+      try {
+        const res = await api("/api/pick/ptvault", {
+          method: "POST",
+          body: JSON.stringify({ archive_path, password }),
+        });
+        $("dlgVaultImport").close();
+        showToast(`已从归档解包 ${res.added} 项待重打标`);
+        await refreshQueue();
+      } catch (e) { showToast(e.message); }
+    };
+    $("btnScanPhoneVaults").onclick = async () => {
+      const serial = $("usbDeviceSelect").value;
+      const box = $("phoneVaultList");
+      box.textContent = "";
+      if (!serial) return showToast("请先连接并选择 USB 手机");
+      try {
+        const res = await api(`/api/usb/ptvaults?serial=${encodeURIComponent(serial)}`);
+        if (!res.entries.length) {
+          box.appendChild(el("div", { className: "hint", text: "手机 Download/Documents 中未发现 .ptvault 文件" })).style.padding = "10px";
+          return;
+        }
+        for (const v of res.entries) {
+          const pullBtn = el("button", { type: "button", className: "primary", text: "USB 拉取并解包" });
+          pullBtn.onclick = async () => {
+            const password = $("txtImportVaultPwd").value;
+            if (password.length < 4) return showToast("请输入归档迁移密码（至少 4 位字符）");
+            try {
+              const r2 = await api("/api/usb/pull_ptvault", {
+                method: "POST",
+                body: JSON.stringify({ serial, remote_path: v.remote_path, password }),
+              });
+              $("dlgVaultImport").close();
+              showToast(`已解包手机归档 ${r2.added} 项`);
+              await refreshQueue();
+            } catch (e) { showToast(e.message); }
+          };
+          box.appendChild(
+            el("div", { className: "phone-row" }, [
+              el("span", { text: `${v.name} (${fmtSize(v.size_bytes)})` }),
+              pullBtn,
+            ])
+          );
+        }
+      } catch (e) { showToast(e.message); }
+    };
+
+    // Audit Dialog
+    $("btnAuditModal").onclick = async () => {
+      await refreshStatus();
+      const env = lastAudit;
+      if (!env) return;
+      $("modelAuditSummary").textContent =
+        `GPU: ${env.gpu_name} | ORT ${env.ort_version} (${env.ort_cuda_ready ? "CUDA 可用" : "CPU"}) | ` +
+        `模型总体积: ${env.models_total_gb} GB | VLM 运行时: ${env.vlm_runtime || "未检测到 (Qwen3-VL 权重已备好)"} | ADB: ${env.adb_path || "未找到"}`;
+      const tbody = $("modelAuditBody");
+      tbody.textContent = "";
+      for (const m of env.models) {
+        tbody.appendChild(
+          el("tr", {}, [
+            el("td", { text: m.stage }),
+            el("td", { text: m.name }),
+            el("td", { text: `${m.size_mb} MB` }),
+            el("td", { text: m.ok ? (m.optional && !env.vlm_runtime ? "权重就绪 (缺运行时)" : "就绪") : `缺少: ${m.missing.join(", ")}` }),
+          ])
+        );
+      }
+      $("dlgModels").showModal();
+    };
+
+    async function startTagging({ resume = false, failedOnly = false } = {}) {
+      try {
+        if (!resume && !$("btnResumeTag").hidden &&
+            !window.confirm("上次任务仍有未完成项。开始新任务后，继续入口会切换到新任务。要继续吗？")) return;
+        const body = {
+          use_cl: $("chkCl").checked,
+          use_camie: $("chkCamie").checked,
+          use_jtp3: $("chkJtp3").checked,
+          use_nudenet: $("chkNude").checked,
+          use_waifu: $("chkWaifu").checked,
+          use_face_person: $("chkFace").checked,
+          use_text_ocr: $("chkTextOcr").checked,
+          use_siglip2: $("chkSiglip").checked,
+          use_dinov2: $("chkDinov2").checked,
+          use_vlm_fallback: $("chkVlm").checked,
+          long_image_crops: $("chkCrops").checked,
+          profile: currentProfile,
+          sensitivity: currentSensitivity,
+          max_tags: Number($("rngMaxTags").value),
+          include_character_tags: $("chkChars").checked,
+          retag_all: !failedOnly && $("chkRetagAll").checked,
+          failed_only: failedOnly,
+        };
+        if (resume) await api("/api/tag/resume", { method: "POST" });
+        else await api("/api/tag/start", { method: "POST", body: JSON.stringify(body) });
+        $("btnStartTag").disabled = true;
+        $("btnStopTag").disabled = false;
+        $("btnResumeTag").hidden = true;
+        $("btnRetryFailed").disabled = true;
+        if (pollTimer) clearInterval(pollTimer);
+        pollTimer = setInterval(pollProgress, 450);
+        pollProgress();
+      } catch (e) { showToast(e.message); }
+    }
+    $("btnStartTag").onclick = () => startTagging();
+    $("btnResumeTag").onclick = () => startTagging({ resume: true });
+    $("btnRetryFailed").onclick = () => startTagging({ failedOnly: true });
+    $("btnStopTag").onclick = async () => {
+      try {
+        await api("/api/tag/cancel", { method: "POST" });
+        showToast("正在请求安全中止当前步骤...");
+      } catch (e) { showToast(e.message); }
+    };
+
+    $("btnClearQueue").onclick = async () => {
+      try {
+        await api("/api/queue/clear", { method: "POST" });
+        await refreshQueue();
+        await pollProgress();
+      } catch (e) { showToast(e.message); }
+    };
+
+    // Sync actions
+    $("btnUsbSync").onclick = async () => {
+      const serial = $("usbDeviceSelect").value;
+      const password = $("txtSyncPwd").value;
+      if (!serial) return showToast("请先连接手机并在顶部选择 USB 设备");
+      if (password.length < 4) return showToast("归档密码至少需要 4 位字符");
+      $("btnUsbSync").disabled = true;
+      try {
+        const res = await api("/api/sync/usb", {
+          method: "POST",
+          body: JSON.stringify({
+            serial,
+            password,
+            only_done: false,
+            auto_folder_albums: $("chkAutoFolderAlbums").checked,
+            launch_app: true,
+          }),
+        });
+        const albHint = res.albums_count ? `（含 ${res.albums_count} 个收藏夹）` : "";
+        showToast(`USB 推送成功！已传输 ${res.count} 项${albHint} -> ${res.remote_path}`);
+        await pollProgress();
+      } catch (e) { showToast(e.message); }
+      finally { $("btnUsbSync").disabled = false; }
+    };
+
+    $("btnExportFile").onclick = async () => {
+      const password = $("txtSyncPwd").value;
+      if (password.length < 4) return showToast("归档密码至少需要 4 位字符");
+      try {
+        const res = await api("/api/sync/export", {
+          method: "POST",
+          body: JSON.stringify({
+            password,
+            only_done: false,
+            auto_folder_albums: $("chkAutoFolderAlbums").checked,
+            open_bluetooth: false,
+          }),
+        });
+        const albHint = res.albums_count ? `（含 ${res.albums_count} 个收藏夹）` : "";
+        showToast(`已生成归档（${res.count} 项${albHint}）：${res.path}`);
+        await pollProgress();
+      } catch (e) { showToast(e.message); }
+    };
+
+    $("btnBluetoothSend").onclick = async () => {
+      const password = $("txtSyncPwd").value;
+      if (password.length < 4) return showToast("归档密码至少需要 4 位字符");
+      try {
+        const res = await api("/api/sync/export", {
+          method: "POST",
+          body: JSON.stringify({
+            password,
+            only_done: false,
+            auto_folder_albums: $("chkAutoFolderAlbums").checked,
+            open_bluetooth: true,
+          }),
+        });
+        const albHint = res.albums_count ? `（含 ${res.albums_count} 个收藏夹）` : "";
+        showToast(`已生成归档并打开蓝牙发送向导（${res.count} 项${albHint}）`);
+        await pollProgress();
+      } catch (e) { showToast(e.message); }
+    };
+
+    $("btnRefreshUsb").onclick = refreshUsbDevices;
+    document.addEventListener("contextmenu", (ev) => {
+      const t = ev.target;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+      ev.preventDefault();
+    });
+    refreshStatus();
+    refreshUsbDevices();
+    refreshQueue();
+    pollProgress();
+  </script>
+</body>
+</html>

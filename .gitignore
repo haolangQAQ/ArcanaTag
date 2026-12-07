@@ -1,0 +1,90 @@
+# === 私人数据与图库缓存（严禁上传）===
+/PicTagPC/data/
+/PicTagDemo/data/
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+
+# === 密钥、证书与环境变量（严禁上传）===
+/backup/
+*.jks
+*.keystore
+*.pem
+*.key
+.env
+.env.*
+local.properties
+
+# === 模型权重与大文件（改走 GitHub Releases）===
+/pc_models/
+/PicTagDemo/models/
+/模型蒸馏产物/
+/distilled_deliverables/
+*.onnx
+*.onnx.data
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.gguf
+*.npy
+*.npz
+*.parquet
+
+# === 安装包、二进制与压缩归档 ===
+/apk/
+/新建文件夹/
+*.apk
+*.aab
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.rar
+*.exe
+*.lnk
+
+# === 历史归档、交付包与非 Plan A 目录 ===
+/_归档_*/
+/design/
+/gpt-ui/
+/handoff/
+/source/
+/历史模型接管/
+/蒸馏经验包/
+/README-整理清单.md
+
+# === 根目录媒体测试图 ===
+/*.jpg
+/*.jpeg
+/*.png
+/*.webp
+/*.gif
+/*.mp4
+/*.mkv
+
+# === Python 虚拟环境与缓存 ===
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# === Android / Gradle（为后续合入 PicTagAndroid 预留）===
+.gradle/
+build/
+*/build/
+.cxx/
+.kotlin/
+PicTagAndroid/tools/
+PicTagAndroid/app/src/main/assets/models/
+
+# === IDE / 系统 / 日志 ===
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.log

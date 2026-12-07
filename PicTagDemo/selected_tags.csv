@@ -1,0 +1,56 @@
+﻿编号,分类,中文名,英文名,判定,建议来源,WD14标签,CLIP描述,阈值,备注
+1,人物与关系,单人,solo,A,WD14,solo,"a single person alone",0.35,
+2,人物与关系,多人,multiple girls / multiple boys,A,WD14,multiple girls;multiple boys;multiple others,"multiple people in the image",0.35,
+7,人物与关系,伪娘,otokonoko,A,WD14,otokonoko;crossdressing,"a feminine-looking male character crossdressing",0.35,
+9,人物与关系,主奴,master/slave,B,CLIP+人工,—,"a dominant person and a submissive person in a power-exchange roleplay",0.25,建议人工复核
+13,服装与材质,丝袜,pantyhose,A,WD14,pantyhose,"a person wearing pantyhose",0.35,
+14,服装与材质,黑丝,black pantyhose,A,WD14,black pantyhose,"a person wearing black pantyhose",0.35,
+15,服装与材质,白丝,white pantyhose,A,WD14,white pantyhose,"a person wearing white pantyhose",0.35,
+17,服装与材质,过膝袜,thighhighs,A,WD14,thighhighs,"a person wearing thigh-high socks",0.35,
+19,服装与材质,胶衣,latex,A,WD14,latex,"a person wearing tight latex clothing",0.35,
+20,服装与材质,皮衣,leather,A,WD14,leather,"a person wearing leather clothing",0.35,
+21,服装与材质,紧身衣,bodysuit,A,WD14,bodysuit,"a person wearing a tight bodysuit",0.35,
+22,服装与材质,制服,uniform,A,WD14,uniform,"a person wearing a uniform",0.35,
+24,服装与材质,泳装,swimsuit,A,WD14,swimsuit,"a person wearing a swimsuit",0.35,
+25,服装与材质,内衣,lingerie,A,WD14,lingerie,"a person wearing lingerie",0.35,
+30,身体与部位,足,foot,A,WD14,foot,"a close-up of a person's foot",0.35,
+31,身体与部位,足底,soles,A,WD14,soles,"the soles of a person's feet",0.35,
+37,姿势与行为,跪姿,kneeling,A,WD14,kneeling,"a person kneeling",0.35,
+38,姿势与行为,张腿,spread legs,A,WD14,spread legs,"a person with legs spread apart",0.35,
+39,姿势与行为,自慰,masturbation,A,WD14,masturbation,"a person masturbating",0.35,
+40,姿势与行为,口交,oral,A,WD14,oral,"a person performing oral sex",0.35,
+42,姿势与行为,足交,footjob,A,WD14,footjob,"a person using their feet on another person's genitals",0.35,
+43,姿势与行为,手交,handjob,A,WD14,handjob,"a person using their hand on another person's genitals",0.35,
+44,姿势与行为,性交,sex,A,WD14,sex,"two people having sexual intercourse",0.35,
+45,姿势与行为,肛交,anal,A,WD14,anal,"a person receiving anal sex",0.35,
+46,姿势与行为,颜射,facial,A,WD14,facial,"a person's face covered with semen",0.35,
+47,姿势与行为,内射,creampie,A,WD14,creampie,"a person after internal ejaculation",0.35,
+48,姿势与行为,潮吹,squirting,A,WD14,squirting,"a person squirting fluid",0.35,
+49,姿势与行为,群交,group sex,A,WD14,group sex,"multiple people having group sex",0.35,
+50,BDSM与权力,束缚,bondage,A,WD14,bondage,"a person tied up with ropes or restraints",0.35,
+51,BDSM与权力,绳缚,shibari,A,WD14,shibari,"a person tied with Japanese rope bondage",0.35,
+52,BDSM与权力,手铐,handcuffs,A,WD14,handcuffs,"a person wearing handcuffs",0.35,
+53,BDSM与权力,项圈,collar,A,WD14,collar,"a person wearing a collar",0.35,与牵引绳/束缚组合时置信度更高
+54,BDSM与权力,牵引绳,leash,A,WD14,leash,"a person wearing a collar with a leash",0.35,
+55,BDSM与权力,口塞,gag,A,WD14,gag,"a person wearing a ball gag or mouth gag",0.35,
+56,BDSM与权力,眼罩,blindfold,A,WD14,blindfold,"a person wearing a blindfold",0.35,
+57,BDSM与权力,调教,training,B,CLIP+人工,—,"a BDSM training scene with a dominant and submissive",0.25,建议人工复核
+58,BDSM与权力,宠物扮演,petplay,B,CLIP+人工,—,"a person roleplaying as a pet, wearing pet ears and a collar",0.25,建议人工复核
+59,BDSM与权力,露出,exhibitionism,A,WD14+CLIP,exhibitionism,"a person exposing themselves in a public or outdoor setting",0.35,
+60,BDSM与权力,打屁股,spanking,A,WD14,spanking,"a person spanking another person",0.35,
+61,情境与题材,催眠,hypnosis,B,CLIP+人工,hypnosis,"a person being hypnotized, spiral eyes or pendant",0.25,建议人工复核
+62,情境与题材,时间停止,time stop,B,CLIP+人工,time stop,"a scene where time is stopped and people are frozen",0.25,建议人工复核
+63,情境与题材,触手,tentacles,A,WD14,tentacles,"tentacles wrapping around a person",0.35,
+65,情境与题材,兽人,furry,A,WD14,furry,"an anthropomorphic animal character",0.35,
+66,情境与题材,洗脑,mind control,B,CLIP+人工,—,"a person with a blank expression being mind-controlled",0.25,建议人工复核
+68,情境与题材,俘虏,captive,B,CLIP+人工,—,"a person held captive, bound or imprisoned",0.25,建议人工复核
+70,情境与题材,野外,outdoors,A,WD14,outdoors,"a sexual scene outdoors",0.35,
+47,身体与部位,玩乳头,nipple play,A,WD14,nipple_stimulation;nipple_tweak;nipple_pull;licking_nipple,"a person touching or licking their nipples",0.4,
+48,BDSM与权力,乳夹,nipple clamps,A,WD14,nipple_clamps,"clamps attached to a person's nipples",0.35,
+49,姿势与行为,挠痒,tickling,A,WD14,tickling,"a person tickling another person",0.35,
+50,姿势与行为,挠脚心,foot tickling,A,WD14,tickling;feet;soles;foot_focus,"a person tickling the soles of another person's feet",0.4,
+51,服装与材质,足球服,soccer uniform,A,WD14,soccer_uniform;soccer;jersey,"a person wearing a soccer uniform",0.35,
+52,服装与材质,棒球服,baseball uniform,A,WD14,baseball_uniform;baseball;jersey,"a person wearing a baseball uniform",0.35,
+53,服装与材质,drone头,drone hood / latex hood,A,WD14,drone;hood;mask;latex,"a character wearing a latex drone hood covering the head",0.45,角色头部佩戴的乳胶头套
+54,服装与材质,高弹运动裤,leggings / yoga pants,A,WD14,leggings;yoga_pants;sportswear;pants,"a person wearing leggings or yoga pants",0.35,白丝标签会排除高弹运动裤
+55,BDSM与权力,BDSM,bdsm,A,WD14,bdsm,"a BDSM scene",0.35,可由强 BDSM 子标签派生
