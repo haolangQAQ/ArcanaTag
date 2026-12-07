@@ -234,6 +234,7 @@ open class AutoTagger(private val context: Context) {
     private var modelStatus: String = "未加载"
     private var lastRawStats: String = ""
     private var options: TaggingOptions = TaggingOptions()
+    private var lastThreads: Int = 3
 
     open fun configure(options: TaggingOptions) {
         this.options = options
@@ -244,12 +245,14 @@ open class AutoTagger(private val context: Context) {
 
     @Synchronized
     open fun ensureLoaded(onStatus: (String) -> Unit) {
-        if (wdSession != null && nudeSession != null) return
+        if (wdSession != null) return
 
-        // Enforce 3-stage memory isolation: close heavy Stage 2 / Stage 3 / Search first.
+        // Enforce 3-stage memory isolation: close heavy Stage 2 / Stage 3 / Search / Depth / Translate first.
         releaseSiglipVisionSession()
         releaseJtp3Session()
         releaseSiglipTextSession()
+        runCatching { DepthEstimator.releaseSession() }
+        runCatching { MarianTranslator.release() }
 
         onStatus("正在校验本地模型…")
         cleanupLegacyExtractedModels()
@@ -257,9 +260,6 @@ open class AutoTagger(private val context: Context) {
         ensureWdMetadataLoaded()
 
         val wdMapped = requireMappedAsset(ASSET_WD, WD_SHA256, "主识别模型 ConvNeXt v3")
-        val nudeMapped = requireMappedAsset(ASSET_NUDE, NUDE_SHA256, "身体细节定位模型 A3")
-        val nsfwMapped = mapAssetBuffer(ASSET_A6, A6_SHA256)
-        val c2Mapped = mapAssetBuffer(ASSET_C2, C2_SHA256)
         val c4Mapped = mapAssetBuffer(ASSET_C4, C4_SHA256)
 
         onStatus("正在初始化本地多模型引擎…")
@@ -269,29 +269,14 @@ open class AutoTagger(private val context: Context) {
         } else {
             ThreadTier.threadsForCores(Runtime.getRuntime().availableProcessors())
         }
+        lastThreads = threads
 
         wdBuffer = wdMapped
         wdSession = createSessionFromBuffer(wdMapped, threads, allowAccel = true)
         wdInputName = wdSession!!.inputNames.first()
 
-        nudeBuffer = nudeMapped
-        nudeSession = createPlainSessionFromBuffer(nudeMapped, threads)
-        nudeInputName = nudeSession!!.inputNames.first()
-
-        nsfwMapped?.let { buf ->
-            runCatching {
-                nsfwBuffer = buf
-                nsfwSession = createPlainSessionFromBuffer(buf, threads)
-                nsfwInputName = nsfwSession!!.inputNames.first()
-            }.onFailure { releaseNsfwSession() }
-        }
-        c2Mapped?.let { buf ->
-            runCatching {
-                c2Buffer = buf
-                c2Session = createPlainSessionFromBuffer(buf, threads)
-                c2InputName = c2Session!!.inputNames.first()
-            }.onFailure { releaseC2Session() }
-        }
+        // 其余辅助模型（A3 NudeNet / A6 NSFW / C2 文字检测）改为门控命中后懒加载，
+        // 避免点「开始打标」瞬间在原生堆集中分配大量张量工作区导致低内存设备 OOM/闪退。
         c4Mapped?.let { buf ->
             runCatching {
                 c4Buffer = buf
@@ -300,14 +285,10 @@ open class AutoTagger(private val context: Context) {
             }.onFailure { releaseC4Session() }
         }
 
-        val activeAux = listOfNotNull(
-            nsfwSession?.let { "A6" },
-            c2Session?.let { "C2" },
-            c4Session?.let { "C4" },
-        ).joinToString("+")
-        modelStatus = "零拷贝内存映射 · Student-Pro v2 (${wdTagNames.size}词条) + A3" +
+        val activeAux = listOfNotNull(c4Session?.let { "C4" }).joinToString("+")
+        modelStatus = "零拷贝内存映射 · Student-Pro v2 (${wdTagNames.size}词条)" +
             (if (activeAux.isNotEmpty()) "+$activeAux" else "") +
-            " · 多视野精细增强"
+            " + 按需辅助模型 · 多视野精细增强"
     }
 
     @Synchronized
@@ -329,6 +310,8 @@ open class AutoTagger(private val context: Context) {
         releaseStage1Sessions()
         releaseJtp3Session()
         releaseSiglipTextSession()
+        runCatching { DepthEstimator.releaseSession() }
+        runCatching { MarianTranslator.release() }
         return try {
             onStatus("正在加载画面语义索引模型 Chinese-CLIP…")
             val mapped = mapAssetBuffer(ASSET_SIGLIP_VISION, SIGLIP_VISION_SHA256) ?: return false
@@ -365,12 +348,64 @@ open class AutoTagger(private val context: Context) {
     @Synchronized
     fun releaseStage1Sessions() {
         releaseWd14Session()
-        runCatching { nudeSession?.close() }
-        nudeSession = null
-        nudeBuffer = null
+        releaseNudeSession()
         releaseNsfwSession()
         releaseC2Session()
         releaseC4Session()
+    }
+
+    @Synchronized
+    private fun ensureNudeLoaded(): OrtSession? {
+        nudeSession?.let { return it }
+        return runCatching {
+            val mapped = mapAssetBuffer(ASSET_NUDE, NUDE_SHA256) ?: return null
+            nudeBuffer = mapped
+            createPlainSessionFromBuffer(mapped, lastThreads).also {
+                nudeSession = it
+                nudeInputName = it.inputNames.first()
+            }
+        }.onFailure {
+            AppLogger.e("AutoTagger", "NudeNet 加载失败", it)
+            releaseNudeSession()
+        }.getOrNull()
+    }
+
+    @Synchronized
+    private fun ensureNsfwLoaded(): OrtSession? {
+        nsfwSession?.let { return it }
+        return runCatching {
+            val mapped = mapAssetBuffer(ASSET_A6, A6_SHA256) ?: return null
+            nsfwBuffer = mapped
+            createPlainSessionFromBuffer(mapped, lastThreads).also {
+                nsfwSession = it
+                nsfwInputName = it.inputNames.first()
+            }
+        }.onFailure {
+            AppLogger.e("AutoTagger", "A6 NSFW 加载失败", it)
+            releaseNsfwSession()
+        }.getOrNull()
+    }
+
+    @Synchronized
+    private fun ensureC2Loaded(): OrtSession? {
+        c2Session?.let { return it }
+        return runCatching {
+            val mapped = mapAssetBuffer(ASSET_C2, C2_SHA256) ?: return null
+            c2Buffer = mapped
+            createPlainSessionFromBuffer(mapped, lastThreads).also {
+                c2Session = it
+                c2InputName = it.inputNames.first()
+            }
+        }.onFailure {
+            AppLogger.e("AutoTagger", "C2 文字检测加载失败", it)
+            releaseC2Session()
+        }.getOrNull()
+    }
+
+    private fun releaseNudeSession() {
+        runCatching { nudeSession?.close() }
+        nudeSession = null
+        nudeBuffer = null
     }
 
     @Synchronized
@@ -948,6 +983,8 @@ open class AutoTagger(private val context: Context) {
     @Synchronized
     open fun ensureDinoVisionOnly(onStatus: (String) -> Unit = {}): Boolean {
         if (dinoSession != null) return true
+        runCatching { DepthEstimator.releaseSession() }
+        runCatching { MarianTranslator.release() }
         return try {
             onStatus("正在加载视觉/差分特征模型 DINOv2…")
             val mapped = mapAssetBuffer(ASSET_DINOV2, DINOV2_SHA256) ?: return false
@@ -1389,24 +1426,23 @@ open class AutoTagger(private val context: Context) {
     /**
      * 辅助模型会话（Camie / NudeNet / CLIP / DINOv2 / c2 / c4 / A6）。
      *
-     * 统一走**安全 XNNPACK**：XNNPACK 是 ORT 自带的 ARM CPU 后端，
-     * 在骁龙/天玑/麒麟上都能用，且不会像 NNAPI/QNN 那样因 OEM 驱动碎片化而崩。
-     * `addXnnpack` 失败会自动回退纯 CPU（见 createSessionFromBuffer 的 catch）。
+     * 走标准 ORT CPU EP，并关闭 intra_op 自旋等待以减少多线程争抢和发热。
+     * 不启用 XNNPACK EP（部分 QDQ / 动态形状模型在 ARM64 上经 XNNPACK 会触发原生层异常或额外打包开销）。
      */
     private fun createPlainSessionFromBuffer(buffer: ByteBuffer, threads: Int): OrtSession =
-        createSessionFromBuffer(buffer, threads, allowAccel = false, preferXnnpack = true)
+        createSessionFromBuffer(buffer, threads, allowAccel = false)
 
     private fun createSessionFromBuffer(
         buffer: ByteBuffer,
         threads: Int,
         allowAccel: Boolean,
-        preferXnnpack: Boolean = false,
     ): OrtSession {
         fun make(cpuOnly: Boolean): OrtSession {
             val sessionOptions = OrtSession.SessionOptions().apply {
                 setIntraOpNumThreads(threads)
                 setInterOpNumThreads(1)
                 setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+                runCatching { addConfigEntry("session.intra_op.allow_spinning", "0") }
                 if (options.optimizeGraph) {
                     setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                     setMemoryPatternOptimization(true)
@@ -1417,23 +1453,11 @@ open class AutoTagger(private val context: Context) {
                         TaggingAcceleration.QNN -> runCatching { addQnn(mapOf("backend_type" to "htp")) }
                         TaggingAcceleration.CPU -> Unit
                     }
-                    if (options.acceleration == TaggingAcceleration.CPU && options.optimizeGraph) {
-                        runCatching {
-                            addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
-                        }
-                    }
-                }
-                // 安全 XNNPACK：纯 CPU 场景默认开启，任何失败都被 runCatching 吞掉，
-                // 会话仍会以标准 CPU EP 正常创建（绝不因加速后端不可用而闪退）。
-                if (!cpuOnly && !allowAccel && preferXnnpack && options.optimizeGraph) {
-                    runCatching {
-                        addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
-                    }
                 }
             }
             return try {
                 env.createSession(buffer.duplicate(), sessionOptions).also { sessionOptions.close() }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 sessionOptions.close()
                 throw e
             }
@@ -1444,7 +1468,8 @@ open class AutoTagger(private val context: Context) {
             make(cpuOnly = false).also {
                 AppLogger.model("AutoTagger", label, "load", SystemClock.elapsedRealtime() - started)
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            if (e is java.util.concurrent.CancellationException) throw e
             // 完整异常栈入日志：真机 NNAPI/QNN 回退与 ONNX 算子缺失都靠它定位。
             AppLogger.model("AutoTagger", label, "load_failed", SystemClock.elapsedRealtime() - started, e)
             make(cpuOnly = true).also {
@@ -1928,7 +1953,7 @@ open class AutoTagger(private val context: Context) {
     }
 
     private fun runNudeDetections(bitmap: Bitmap): NudeDetections {
-        val session = nudeSession ?: return NudeDetections()
+        val session = ensureNudeLoaded() ?: return NudeDetections()
         val input = topLeftSquareInput(bitmap, NUDE_SIZE, Color.BLACK)
         val tensor = OnnxTensor.createTensor(
             env,
@@ -1998,7 +2023,7 @@ open class AutoTagger(private val context: Context) {
 
     /** A6: GantMan NSFW MobileNetV2 (drawings/hentai/neutral/porn/sexy), returns hentai + porn. */
     private fun runNsfwMobileNet(bitmap: Bitmap): Float {
-        val session = nsfwSession ?: return 0f
+        val session = ensureNsfwLoaded() ?: return 0f
         return runCatching {
             bitmap.density = Bitmap.DENSITY_NONE
             val scaled = Bitmap.createScaledBitmap(bitmap, 224, 224, true)
@@ -2030,7 +2055,7 @@ open class AutoTagger(private val context: Context) {
 
     /** C2: DBNet ResNet18 text/bubble probability map -> global text ratio + 4x4 bubble cell boxes. */
     private fun runC2TextDetector(bitmap: Bitmap): C2TextResult {
-        val session = c2Session ?: return C2TextResult()
+        val session = ensureC2Loaded() ?: return C2TextResult()
         return runCatching {
             bitmap.density = Bitmap.DENSITY_NONE
             val size = 640

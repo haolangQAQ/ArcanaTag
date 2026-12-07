@@ -67,6 +67,7 @@ internal fun FastSideScrollbar(
     state: LazyStaggeredGridState,
     totalCount: Int,
     headerCount: Int = 0,
+    minItemCount: Int = 12,
     topPadding: Dp = 8.dp,
     bottomPadding: Dp = 8.dp,
     modifier: Modifier = Modifier,
@@ -89,6 +90,7 @@ internal fun FastSideScrollbar(
         totalCount = totalCount,
         firstVisible = firstVisible,
         visibleCount = visibleCount,
+        minItemCount = minItemCount,
         isScrollInProgress = state.isScrollInProgress,
         onJumpToItem = { targetIdx ->
             scope.launch { state.scrollToItem(targetIdx + headerCount) }
@@ -104,6 +106,7 @@ internal fun FastSideScrollbar(
     state: LazyGridState,
     totalCount: Int,
     headerCount: Int = 0,
+    minItemCount: Int = 12,
     topPadding: Dp = 8.dp,
     bottomPadding: Dp = 8.dp,
     modifier: Modifier = Modifier,
@@ -126,6 +129,7 @@ internal fun FastSideScrollbar(
         totalCount = totalCount,
         firstVisible = firstVisible,
         visibleCount = visibleCount,
+        minItemCount = minItemCount,
         isScrollInProgress = state.isScrollInProgress,
         onJumpToItem = { targetIdx ->
             scope.launch { state.scrollToItem(targetIdx + headerCount) }
@@ -141,6 +145,7 @@ internal fun FastSideScrollbar(
     state: LazyListState,
     totalCount: Int,
     headerCount: Int = 0,
+    minItemCount: Int = 12,
     topPadding: Dp = 8.dp,
     bottomPadding: Dp = 8.dp,
     modifier: Modifier = Modifier,
@@ -163,6 +168,7 @@ internal fun FastSideScrollbar(
         totalCount = totalCount,
         firstVisible = firstVisible,
         visibleCount = visibleCount,
+        minItemCount = minItemCount,
         isScrollInProgress = state.isScrollInProgress,
         onJumpToItem = { targetIdx ->
             scope.launch { state.scrollToItem(targetIdx + headerCount) }
@@ -178,13 +184,14 @@ private fun FastScrollbarTrack(
     totalCount: Int,
     firstVisible: Int,
     visibleCount: Int,
+    minItemCount: Int,
     isScrollInProgress: Boolean,
     onJumpToItem: (Int) -> Unit,
     topPadding: Dp,
     bottomPadding: Dp,
     modifier: Modifier = Modifier,
 ) {
-    if (totalCount < 12 || (visibleCount > 0 && totalCount <= visibleCount)) return
+    if (totalCount < minItemCount || (visibleCount > 0 && totalCount <= visibleCount)) return
 
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current

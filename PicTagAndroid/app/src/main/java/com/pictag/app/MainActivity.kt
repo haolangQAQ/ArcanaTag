@@ -241,6 +241,9 @@ class MainActivity : ComponentActivity() {
                                 onPerformanceTierChange = { tier ->
                                     scope.launch { repo.setPerformanceTier(tier) }
                                 },
+                                onAlbumsMainLayoutChange = { layout ->
+                                    scope.launch { repo.setAlbumsMainLayout(layout) }
+                                },
                                 onAlbumsGridColumnsChange = { columns ->
                                     scope.launch { repo.setAlbumsGridColumns(columns) }
                                 },

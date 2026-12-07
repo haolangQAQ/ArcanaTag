@@ -148,6 +148,7 @@ fun PicTagApp(
     onClearDepthCache: () -> Long = { 0L },
     onSerialHighPrecisionChange: (Boolean) -> Unit = {},
     onPerformanceTierChange: (String) -> Unit = {},
+    onAlbumsMainLayoutChange: (String) -> Unit = {},
     onAlbumsGridColumnsChange: (Int) -> Unit = {},
     onAlbumOrderIdsChange: (List<Long>) -> Unit = {},
     onPrependAlbumOrderId: (Long) -> Unit = {},
@@ -958,6 +959,7 @@ fun PicTagApp(
                                 onConsumeExternalOpenAlbumId = { externalOpenAlbumId = null },
                                 onSelectionModeChange = { albumSelectionActive = it },
                                 gridColumns = settings.gridColumns,
+                                onGridColumnsChange = onGridColumnsChange,
                                 albumLayout = settings.albumLayout,
                                 onAlbumLayoutChange = onAlbumLayoutChange,
                                 onAlbumLayoutModeChange = { albumId, mode ->
@@ -970,6 +972,8 @@ fun PicTagApp(
                                     viewModel.setAlbumStackInGallery(albumId, enabled)
                                     onAlbumStackDisabledChange(albumId, !enabled)
                                 },
+                                albumsMainLayout = settings.albumsMainLayout,
+                                onAlbumsMainLayoutChange = onAlbumsMainLayoutChange,
                                 albumsGridColumns = settings.albumsGridColumns,
                                 onAlbumsGridColumnsChange = onAlbumsGridColumnsChange,
                                 albumOrderIds = settings.albumOrderIds,

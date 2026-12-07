@@ -81,6 +81,7 @@ import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -189,6 +190,7 @@ internal fun CollectionsScreen(
     onConsumeExternalOpenAlbumId: () -> Unit = {},
     onSelectionModeChange: (Boolean) -> Unit = {},
     gridColumns: Int,
+    onGridColumnsChange: (Int) -> Unit = {},
     albumLayout: String = "grid",
     onAlbumLayoutChange: (String) -> Unit = {},
     /** 每个文件夹独立排版（v11）：只改传入的这个夹子。 */
@@ -197,7 +199,10 @@ internal fun CollectionsScreen(
     onAlbumColumnsChange: (Long, Int) -> Unit = { _, _ -> },
     /** 主页堆叠开关（v11）：文件夹菜单里的显式开关。 */
     onAlbumStackToggle: (Long, Boolean) -> Unit = { _, _ -> },
-    /** P1 #8：相册主列表列数 1/2/3，DataStore 持久化。 */
+    /** 相册主列表排版模式：grid / list，DataStore 持久化。 */
+    albumsMainLayout: String = "grid",
+    onAlbumsMainLayoutChange: (String) -> Unit = {},
+    /** P1 #8：相册主列表列数 1/2/3/4，DataStore 持久化。 */
     albumsGridColumns: Int = 2,
     onAlbumsGridColumnsChange: (Int) -> Unit = {},
     /** P1 #17：自定义文件夹顺序，DataStore 持久化，不动 Room。 */
@@ -304,40 +309,15 @@ internal fun CollectionsScreen(
     val detailListState = rememberLazyListState()
     val smoothParallax = rememberSmoothScrollParallax()
     val accents = LocalPicTagAccents.current
+    var showAlbumsMainDisplaySheet by remember { mutableStateOf(false) }
+    var showDetailDisplaySheet by remember { mutableStateOf(false) }
+    val effectiveAlbumsMainLayout = if (albumsMainLayout == "list" || albumsGridColumns == 1) "list" else "grid"
+    val effectiveAlbumsMainCols = if (effectiveAlbumsMainLayout == "list") 1 else albumsGridColumns.coerceIn(2, 4)
     // ── 每个文件夹独立排版（v11）────────────────────────────────────────
     // 打开普通收藏夹时用夹子自己的 layoutMode / gridColumns；智能合集没有独立设置，回落到全局。
     val effectiveAlbumLayout: String = openRegular?.layoutMode ?: albumLayout
     val effectiveGridColumns: Int =
         openRegular?.gridColumns?.takeIf { it > 0 } ?: gridColumns
-
-    fun cycleLayoutOf(current: String): String = when (current) {
-        "grid" -> "staggered"
-        "staggered" -> "list"
-        else -> "grid"
-    }
-
-    fun layoutLabelOf(mode: String): String = when (mode) {
-        "staggered" -> "画廊瀑布流"
-        "list" -> "详情列表"
-        else -> "等比方格"
-    }
-
-    val nextAlbumLayout: () -> Unit = {
-        val next = cycleLayoutOf(effectiveAlbumLayout)
-        val op = openRegular
-        if (op != null) {
-            // 只改这一个夹子，绝不动其它文件夹的排版
-            onAlbumLayoutModeChange(op.id, next)
-        } else {
-            onAlbumLayoutChange(next)
-        }
-        Toast.makeText(context, "收藏夹排版：${layoutLabelOf(next)}", Toast.LENGTH_SHORT).show()
-    }
-    val albumLayoutIcon = when (effectiveAlbumLayout) {
-        "staggered" -> Icons.Default.Dashboard
-        "list" -> Icons.AutoMirrored.Filled.ViewList
-        else -> Icons.Default.GridView
-    }
 
     fun clearAlbumSelection() {
         albumSelectedIds.clear()
@@ -364,6 +344,7 @@ internal fun CollectionsScreen(
         openRef = null
     }
     LaunchedEffect(openRef) {
+        showDetailDisplaySheet = false
         if (openRef !is OpenCollectionRef.Regular) {
             clearAlbumSelection()
             pickerTargetAlbum = null
@@ -506,55 +487,11 @@ internal fun CollectionsScreen(
                                     pendingRenameAlbum = album
                                 },
                                 extraActions = {
-                                    // 一键切换排版：带文字标签，避免"只有一个看不懂的图标"。
-                                    val layoutLabel = when (effectiveAlbumLayout) {
-                                        "staggered" -> "画廊"
-                                        "list" -> "列表"
-                                        else -> "方格"
-                                    }
-                                    Surface(
-                                        onClick = nextAlbumLayout,
-                                        shape = CircleShape,
-                                        color = MaterialTheme.colorScheme.secondaryContainer,
-                                        border = BorderStroke(0.8.dp, accentBorderBrush(0.7f)),
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        ) {
-                                            Icon(
-                                                albumLayoutIcon,
-                                                contentDescription = "切换排版（方格/画廊/列表）",
-                                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                                modifier = Modifier.size(15.dp),
-                                            )
-                                            Text(
-                                                layoutLabel,
-                                                style = PicTagType.condensedPill,
-                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                                maxLines = 1,
-                                                softWrap = false,
-                                            )
-                                        }
-                                    }
-                                    // P1 #8：详情页独立列数 2/3/4，写入 AlbumEntity.gridColumns（不升库版本）
-                                    Surface(
-                                        onClick = {
-                                            val current = effectiveGridColumns.coerceIn(2, 4)
-                                            val next = if (current >= 4) 2 else current + 1
-                                            onAlbumColumnsChange(album.id, next)
-                                            Toast.makeText(context, "本文件夹：$next 列", Toast.LENGTH_SHORT).show()
-                                        },
-                                        shape = CircleShape,
-                                        color = MaterialTheme.colorScheme.secondaryContainer,
-                                        border = BorderStroke(0.8.dp, accentBorderBrush(0.7f)),
-                                    ) {
-                                        Text(
-                                            "${effectiveGridColumns.coerceIn(2, 4)} 列",
-                                            style = PicTagType.condensedPill,
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                    // 与主页一致的「排版与每行栏数」面板按钮（方格/画廊/列表 + 2/3/4 栏）。
+                                    IconButton(onClick = { showDetailDisplaySheet = true }) {
+                                        Icon(
+                                            Icons.Default.Tune,
+                                            contentDescription = "排版与每行栏数",
                                         )
                                     }
                                     IconButton(onClick = { pickerTargetAlbum = album }) {
@@ -1085,8 +1022,11 @@ internal fun CollectionsScreen(
                             pendingRenameSmart = smart
                         },
                         extraActions = {
-                            IconButton(onClick = nextAlbumLayout) {
-                                Icon(albumLayoutIcon, contentDescription = "切换排版（方格/画廊/列表）")
+                            IconButton(onClick = { showDetailDisplaySheet = true }) {
+                                Icon(
+                                    Icons.Default.Tune,
+                                    contentDescription = "排版与每行栏数",
+                                )
                             }
                         },
                     )
@@ -1265,6 +1205,14 @@ internal fun CollectionsScreen(
             }
 
             null -> {
+                val mainGridTotal by remember {
+                    derivedStateOf { albumGridState.layoutInfo.totalItemsCount }
+                }
+                val mainLayoutBadge = if (effectiveAlbumsMainLayout == "list") {
+                    "列表视图"
+                } else {
+                    "方格 · $effectiveAlbumsMainCols 栏"
+                }
                 Box(modifier = Modifier.fillMaxSize()) {
                     Column(modifier = Modifier.fillMaxSize()) {
                         AntigravityMasthead(
@@ -1276,24 +1224,29 @@ internal fun CollectionsScreen(
                             parallaxPxProvider = { smoothParallax.cumulativePixels },
                         )
 
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                        ) {
                         LazyVerticalGrid(
-                            columns = GridCells.Fixed(albumsGridColumns),
+                            columns = GridCells.Fixed(effectiveAlbumsMainCols),
                             state = albumGridState,
                             contentPadding = PaddingValues(
-                                start = 16.dp,
+                                start = if (effectiveAlbumsMainCols >= 3) 12.dp else 16.dp,
                                 top = 6.dp,
-                                end = 16.dp,
+                                end = if (effectiveAlbumsMainCols >= 3) 12.dp else 16.dp,
                                 bottom = bottomNavSpace + 76.dp,
                             ),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(if (effectiveAlbumsMainCols >= 3) 8.dp else 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(if (effectiveAlbumsMainCols >= 3) 12.dp else 16.dp),
                             modifier = Modifier
-                                .align(Alignment.CenterHorizontally)
+                                .align(Alignment.TopCenter)
                                 .widthIn(max = PicTagTokens.contentMaxWidth)
                                 .fillMaxSize()
                                 .nestedScroll(smoothParallax.connection),
                         ) {
-                            // P1 #8：相册名搜索 + 列数切换胶囊 + 排序模式
+                            // P1 #8：相册名搜索 + 排版/栏数面板入口 + 排序模式
                             item(key = "album_tools", span = { GridItemSpan(maxLineSpan) }) {
                                 Column(
                                     modifier = Modifier.fillMaxWidth(),
@@ -1323,36 +1276,27 @@ internal fun CollectionsScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         Surface(
-                                            onClick = {
-                                                val next = when (albumsGridColumns) {
-                                                    1 -> 2
-                                                    2 -> 3
-                                                    else -> 1
-                                                }
-                                                onAlbumsGridColumnsChange(next)
-                                                Toast.makeText(
-                                                    context,
-                                                    when (next) {
-                                                        1 -> "相册列表：1 列"
-                                                        2 -> "相册列表：2 列"
-                                                        else -> "相册列表：3 列紧凑"
-                                                    },
-                                                    Toast.LENGTH_SHORT,
-                                                ).show()
-                                            },
+                                            onClick = { showAlbumsMainDisplaySheet = true },
                                             shape = CircleShape,
                                             color = MaterialTheme.colorScheme.surfaceContainer,
                                             border = BorderStroke(1.dp, accentBorderBrush(0.65f)),
                                         ) {
-                                            Text(
-                                                when (albumsGridColumns) {
-                                                    1 -> "1 列列表"
-                                                    2 -> "2 列网格"
-                                                    else -> "3 列紧凑"
-                                                },
-                                                style = PicTagType.condensedPill,
+                                            Row(
                                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                            )
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                            ) {
+                                                Icon(
+                                                    Icons.Default.Tune,
+                                                    contentDescription = "相册排版与栏数",
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(15.dp),
+                                                )
+                                                Text(
+                                                    mainLayoutBadge,
+                                                    style = PicTagType.condensedPill,
+                                                )
+                                            }
                                         }
                                         Surface(
                                             onClick = {
@@ -1586,15 +1530,47 @@ internal fun CollectionsScreen(
                             // Section 2: Manual Stacked-Deck Collections
                             item(key = "albums_title", span = { GridItemSpan(maxLineSpan) }) {
                                 Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier.padding(top = 6.dp),
                                 ) {
-                                    AccentBar()
-                                    Text(
-                                        "我的收藏夹",
-                                        style = MaterialTheme.typography.titleMedium,
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        AccentBar()
+                                        Text(
+                                            "我的收藏夹",
+                                            style = MaterialTheme.typography.titleMedium,
+                                        )
+                                    }
+                                    Surface(
+                                        onClick = { showAlbumsMainDisplaySheet = true },
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.surfaceContainer,
+                                        border = BorderStroke(1.dp, accentBorderBrush(0.65f)),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Tune,
+                                                contentDescription = "调整收藏夹排版与栏数",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                            Text(
+                                                if (effectiveAlbumsMainLayout == "list") "列表" else "排版 · $effectiveAlbumsMainCols 栏",
+                                                style = PicTagType.condensedPill,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        }
+                                    }
                                 }
                             }
 
@@ -1655,85 +1631,107 @@ internal fun CollectionsScreen(
                                             }
                                         },
                                 ) {
-                                    AlbumCard(
-                                        album = album,
-                                        covers = coverList,
-                                        viewModel = viewModel,
-                                        onClick = {
-                                            if (!reorderMode) openRef = OpenCollectionRef.Regular(album.id)
-                                        },
-                                        onRename = {
-                                            renameText = album.name
-                                            pendingRenameAlbum = album
-                                        },
-                                        onDelete = { pendingDeleteAlbum = album },
-                                        dragHandle = if (reorderMode) {
-                                            {
-                                                IconButton(
-                                                    onClick = {},
-                                                    modifier = Modifier
-                                                        .size(34.dp)
-                                                        .pointerInput(album.id) {
-                                                            detectDragGestures(
-                                                                onDragStart = {
-                                                                    draggingAlbumId = album.id
-                                                                    dragOffset = Offset.Zero
-                                                                    draftedOrder = visibleAlbums.map { it.id }
-                                                                },
-                                                                onDrag = { change, amount ->
-                                                                    change.consume()
-                                                                    dragOffset += amount
-                                                                    val cell = albumGridState.layoutInfo.visibleItemsInfo
-                                                                        .firstOrNull { it.key.toString().startsWith("album_") }
-                                                                    val cw = cell?.size?.width?.toFloat() ?: with(density) { 160.dp.toPx() }
-                                                                    val ch = cell?.size?.height?.toFloat() ?: with(density) { 190.dp.toPx() }
-                                                                    val columns = albumsGridColumns.coerceAtLeast(1)
-                                                                    val shift = (dragOffset.y / ch).roundToInt() * columns +
-                                                                        (dragOffset.x / cw).roundToInt()
-                                                                    val current = draftedOrder.indexOf(album.id).coerceAtLeast(0)
-                                                                    val target = (current + shift).coerceIn(0, draftedOrder.lastIndex)
-                                                                    if (target != current) {
-                                                                        draftedOrder = draftedOrder.toMutableList().apply {
-                                                                            remove(album.id)
-                                                                            add(target, album.id)
-                                                                        }
-                                                                        dragOffset = Offset.Zero
+                                    val cardDragHandle: (@Composable () -> Unit)? = if (reorderMode) {
+                                        {
+                                            IconButton(
+                                                onClick = {},
+                                                modifier = Modifier
+                                                    .size(34.dp)
+                                                    .pointerInput(album.id) {
+                                                        detectDragGestures(
+                                                            onDragStart = {
+                                                                draggingAlbumId = album.id
+                                                                dragOffset = Offset.Zero
+                                                                draftedOrder = visibleAlbums.map { it.id }
+                                                            },
+                                                            onDrag = { change, amount ->
+                                                                change.consume()
+                                                                dragOffset += amount
+                                                                val cell = albumGridState.layoutInfo.visibleItemsInfo
+                                                                    .firstOrNull { it.key.toString().startsWith("album_") }
+                                                                val cw = cell?.size?.width?.toFloat() ?: with(density) { 160.dp.toPx() }
+                                                                val ch = cell?.size?.height?.toFloat() ?: with(density) { 190.dp.toPx() }
+                                                                val columns = effectiveAlbumsMainCols.coerceAtLeast(1)
+                                                                val shift = (dragOffset.y / ch).roundToInt() * columns +
+                                                                    (dragOffset.x / cw).roundToInt()
+                                                                val current = draftedOrder.indexOf(album.id).coerceAtLeast(0)
+                                                                val target = (current + shift).coerceIn(0, draftedOrder.lastIndex)
+                                                                if (target != current) {
+                                                                    draftedOrder = draftedOrder.toMutableList().apply {
+                                                                        remove(album.id)
+                                                                        add(target, album.id)
                                                                     }
-                                                                },
-                                                                onDragEnd = {
-                                                                    draggingAlbumId = null
                                                                     dragOffset = Offset.Zero
-                                                                },
-                                                                onDragCancel = {
-                                                                    draggingAlbumId = null
-                                                                    dragOffset = Offset.Zero
-                                                                },
-                                                            )
-                                                        },
-                                                ) {
-                                                    Icon(
-                                                        Icons.Default.DragHandle,
-                                                        contentDescription = "拖动排序",
-                                                        modifier = Modifier.size(18.dp),
-                                                    )
-                                                }
+                                                                }
+                                                            },
+                                                            onDragEnd = {
+                                                                draggingAlbumId = null
+                                                                dragOffset = Offset.Zero
+                                                            },
+                                                            onDragCancel = {
+                                                                draggingAlbumId = null
+                                                                dragOffset = Offset.Zero
+                                                            },
+                                                        )
+                                                    },
+                                            ) {
+                                                Icon(
+                                                    Icons.Default.DragHandle,
+                                                    contentDescription = "拖动排序",
+                                                    modifier = Modifier.size(18.dp),
+                                                )
                                             }
-                                        } else {
-                                            null
-                                        },
-                                    )
+                                        }
+                                    } else {
+                                        null
+                                    }
+                                    if (effectiveAlbumsMainLayout == "list") {
+                                        AlbumListRow(
+                                            album = album,
+                                            covers = coverList,
+                                            viewModel = viewModel,
+                                            onClick = {
+                                                if (!reorderMode) openRef = OpenCollectionRef.Regular(album.id)
+                                            },
+                                            onRename = {
+                                                renameText = album.name
+                                                pendingRenameAlbum = album
+                                            },
+                                            onDelete = { pendingDeleteAlbum = album },
+                                            dragHandle = cardDragHandle,
+                                        )
+                                    } else {
+                                        AlbumCard(
+                                            album = album,
+                                            covers = coverList,
+                                            viewModel = viewModel,
+                                            compact = effectiveAlbumsMainCols >= 3,
+                                            onClick = {
+                                                if (!reorderMode) openRef = OpenCollectionRef.Regular(album.id)
+                                            },
+                                            onRename = {
+                                                renameText = album.name
+                                                pendingRenameAlbum = album
+                                            },
+                                            onDelete = { pendingDeleteAlbum = album },
+                                            dragHandle = cardDragHandle,
+                                        )
+                                    }
                                 }
                             }
                         }
+                        // P1 #13：放在列表容器 Box 内，确保从 Masthead 下方右侧对齐，不再落到左上角。
+                        FastSideScrollbar(
+                            state = albumGridState,
+                            totalCount = mainGridTotal,
+                            headerCount = 0,
+                            minItemCount = 6,
+                            topPadding = 8.dp,
+                            bottomPadding = bottomNavSpace + 76.dp,
+                            modifier = Modifier.align(Alignment.CenterEnd),
+                        )
+                        }
                     }
-                    // P1 #13：相册主列表也接右侧快速拖动滑块。
-                    val mainGridTotal by remember {
-                        derivedStateOf { albumGridState.layoutInfo.totalItemsCount }
-                    }
-                    FastSideScrollbar(
-                        state = albumGridState,
-                        totalCount = mainGridTotal,
-                    )
                     AntigravityLiftoffFab(
                         icon = Icons.Default.Add,
                         text = "新建收藏夹",
@@ -1768,6 +1766,48 @@ internal fun CollectionsScreen(
                 )
             }
         }
+    }
+
+    if (showAlbumsMainDisplaySheet) {
+        AlbumsMainDisplaySheet(
+            layout = effectiveAlbumsMainLayout,
+            gridColumns = albumsGridColumns.coerceIn(2, 4),
+            onLayoutChange = { next ->
+                onAlbumsMainLayoutChange(next)
+                if (next == "grid" && albumsGridColumns < 2) {
+                    onAlbumsGridColumnsChange(2)
+                }
+            },
+            onGridColumnsChange = { cols ->
+                onAlbumsMainLayoutChange("grid")
+                onAlbumsGridColumnsChange(cols)
+            },
+            onDismiss = { showAlbumsMainDisplaySheet = false },
+        )
+    }
+
+    if (showDetailDisplaySheet && openRegular != null) {
+        DisplayOptionsSheet(
+            layout = effectiveAlbumLayout,
+            onLayoutChange = { mode -> onAlbumLayoutModeChange(openRegular.id, mode) },
+            gridColumns = effectiveGridColumns.coerceIn(2, 4),
+            onGridColumnsChange = { cols -> onAlbumColumnsChange(openRegular.id, cols) },
+            sortBy = null,
+            sortAsc = false,
+            onSortChange = null,
+            onDismiss = { showDetailDisplaySheet = false },
+        )
+    } else if (showDetailDisplaySheet && openSmart != null) {
+        DisplayOptionsSheet(
+            layout = albumLayout,
+            onLayoutChange = onAlbumLayoutChange,
+            gridColumns = gridColumns.coerceIn(2, 4),
+            onGridColumnsChange = onGridColumnsChange,
+            sortBy = null,
+            sortAsc = false,
+            onSortChange = null,
+            onDismiss = { showDetailDisplaySheet = false },
+        )
     }
 
     if (showQuickSmartDialog) {
@@ -2612,6 +2652,150 @@ private fun AlbumCoverMosaic(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AlbumsMainDisplaySheet(
+    layout: String,
+    gridColumns: Int,
+    onLayoutChange: (String) -> Unit,
+    onGridColumnsChange: (Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .nestedScroll(rememberConsumeSheetNestedScroll())
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 24.dp),
+        ) {
+            Text("相册排版与栏数", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            SheetLabel("我的收藏夹排版")
+            AntigravitySegmentedTrack(
+                options = listOf(
+                    "grid" to "方格卡片",
+                    "list" to "紧凑列表",
+                ),
+                selected = layout,
+                onSelect = onLayoutChange,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            AnimatedVisibility(visible = layout == "grid") {
+                Column {
+                    SheetLabel("每行栏数")
+                    AntigravitySegmentedTrack(
+                        options = listOf(
+                            2 to "2 栏大卡",
+                            3 to "3 栏精排",
+                            4 to "4 栏紧凑",
+                        ),
+                        selected = gridColumns,
+                        onSelect = onGridColumnsChange,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AlbumListRow(
+    album: Album,
+    covers: List<MediaItem>,
+    viewModel: GalleryViewModel,
+    onClick: () -> Unit,
+    onRename: () -> Unit,
+    onDelete: () -> Unit,
+    dragHandle: (@Composable () -> Unit)? = null,
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.72f)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(64.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                contentAlignment = Alignment.Center,
+            ) {
+                AlbumCoverMosaic(covers = covers, viewModel = viewModel)
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    album.name,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val meta = buildString {
+                    append("${album.itemIds.size} 项")
+                    if (!album.clusterKind.isNullOrBlank()) {
+                        append(" · ")
+                        append(stackBadgeLabelOf(album.clusterKind, album.itemIds.size))
+                    }
+                }
+                Text(
+                    meta,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Box {
+                IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.Default.MoreVert, contentDescription = "更多操作", modifier = Modifier.size(18.dp))
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text("重命名") },
+                        leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
+                        onClick = {
+                            menuOpen = false
+                            onRename()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("删除收藏夹", color = MaterialTheme.colorScheme.error) },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Default.Delete,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                            )
+                        },
+                        onClick = {
+                            menuOpen = false
+                            onDelete()
+                        },
+                    )
+                }
+            }
+            if (dragHandle != null) {
+                Box(modifier = Modifier.size(34.dp)) { dragHandle() }
+            }
+        }
+    }
+}
+
 @Composable
 internal fun AlbumCard(
     album: Album,
@@ -2620,6 +2804,7 @@ internal fun AlbumCard(
     onClick: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
+    compact: Boolean = false,
     dragHandle: (@Composable () -> Unit)? = null,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
@@ -2671,7 +2856,7 @@ internal fun AlbumCard(
             onClick = onClick,
             interactionSource = interactionSource,
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(18.dp),
+            shape = RoundedCornerShape(if (compact) 14.dp else 18.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
             border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.78f)),
         ) {
@@ -2685,15 +2870,15 @@ internal fun AlbumCard(
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(PicTagTokens.s)
+                        .padding(if (compact) 6.dp else PicTagTokens.s)
                         .clip(CircleShape)
                         .background(Color.Black.copy(alpha = 0.65f))
                         .border(0.75.dp, Color.White.copy(alpha = 0.22f), CircleShape)
-                        .padding(horizontal = 9.dp, vertical = 3.dp),
+                        .padding(horizontal = if (compact) 7.dp else 9.dp, vertical = 3.dp),
                 ) {
                     Text(
                         "${album.itemIds.size}",
-                        style = PicTagType.monoNumber,
+                        style = if (compact) PicTagType.monoNumber.copy(fontSize = 11.sp) else PicTagType.monoNumber,
                         color = Color.White,
                     )
                 }
@@ -2702,13 +2887,13 @@ internal fun AlbumCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 6.dp, top = 6.dp),
+                .padding(start = if (compact) 2.dp else 6.dp, top = if (compact) 4.dp else 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     album.name,
-                    style = MaterialTheme.typography.titleSmall,
+                    style = if (compact) MaterialTheme.typography.bodySmall else MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,

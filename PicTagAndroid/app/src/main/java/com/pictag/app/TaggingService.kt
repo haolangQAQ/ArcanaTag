@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.os.Build
 import android.os.IBinder
@@ -55,7 +56,16 @@ class TaggingService : Service() {
                 ).also { lastSnapshot = it }
                 buildNotificationFromSnapshot(this, snapshot)
             }
-            startForeground(NOTIFICATION_ID, notification)
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                notification,
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                } else {
+                    0
+                },
+            )
         }.onFailure { e ->
             AppLogger.e("TaggingService", "startForeground 失败，降级为普通后台任务", e)
         }.isSuccess
@@ -150,6 +160,9 @@ class TaggingService : Service() {
 
         @Volatile
         private var lastSnapshot: NotificationSnapshot? = null
+
+        @Volatile
+        private var channelReady: Boolean = false
 
         internal data class NotificationSnapshot(
             val title: String,
@@ -249,6 +262,7 @@ class TaggingService : Service() {
         private fun ensureChannel(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val manager = context.getSystemService(NotificationManager::class.java)
+                if (channelReady && manager.getNotificationChannel(CHANNEL_ID) != null) return
                 runCatching { manager.deleteNotificationChannel("pictag_tagging") }
                 runCatching { manager.deleteNotificationChannel("pictag_tagging_v2") }
                 runCatching { manager.deleteNotificationChannel("pictag_tagging_v3") }
@@ -266,6 +280,7 @@ class TaggingService : Service() {
                         },
                     )
                 }
+                channelReady = true
             }
         }
 
@@ -405,7 +420,7 @@ class TaggingService : Service() {
                     stopPendingIntent,
                 )
                 .setContentIntent(contentIntent)
-            resolveLargeIcon(appCtx)?.let { large ->
+            runCatching { resolveLargeIcon(appCtx) }.getOrNull()?.let { large ->
                 builder.setLargeIcon(large)
             }
             return builder.build()

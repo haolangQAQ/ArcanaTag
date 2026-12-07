@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -89,6 +90,7 @@ internal fun SeriesOrganizerSheet(
 ) {
     var refreshNonce by remember { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(true) }
+    val listState = rememberLazyListState()
     var candidates by remember { mutableStateOf<List<SeriesClusterCandidate>>(emptyList()) }
     var filterKind by remember { mutableStateOf<SeriesClusterKind?>(null) }
 
@@ -190,6 +192,56 @@ internal fun SeriesOrganizerSheet(
             }
             Spacer(Modifier.height(8.dp))
 
+            if (!loading && visibleCandidates.isNotEmpty()) {
+                val visibleSigs = visibleCandidates.map { it.signature }
+                val currentSelectedSigs = batchChecked.filterValues { it }.keys
+                val allVisibleChecked = SelectionOps.isAllKeysSelected(currentSelectedSigs, visibleSigs)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "当前 ${visibleCandidates.size} 组 · 已选 ${checkedBatchList.size} 组",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Surface(
+                        onClick = {
+                            val next = SelectionOps.invertKeys(currentSelectedSigs, visibleSigs)
+                            visibleSigs.forEach { sig -> batchChecked[sig] = sig in next }
+                        },
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                    ) {
+                        Text(
+                            text = "反选",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
+                    Surface(
+                        onClick = {
+                            val next = SelectionOps.toggleSelectAllKeys(currentSelectedSigs, visibleSigs)
+                            visibleSigs.forEach { sig -> batchChecked[sig] = sig in next }
+                        },
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                    ) {
+                        Text(
+                            text = if (allVisibleChecked) "取消全选" else "全选",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
+                }
+            }
+
             if (loading) {
                 Box(
                     modifier = Modifier
@@ -238,8 +290,14 @@ internal fun SeriesOrganizerSheet(
                     }
                 }
             } else {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                ) {
                 LazyColumn(
-                    modifier = Modifier.weight(1f),
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     contentPadding = PaddingValues(bottom = 12.dp),
                 ) {
@@ -485,6 +543,15 @@ internal fun SeriesOrganizerSheet(
                             }
                         }
                     }
+                }
+                FastSideScrollbar(
+                    state = listState,
+                    totalCount = visibleCandidates.size,
+                    headerCount = 0,
+                    minItemCount = 3,
+                    bottomPadding = 12.dp,
+                    modifier = Modifier.align(Alignment.CenterEnd),
+                )
                 }
             }
 

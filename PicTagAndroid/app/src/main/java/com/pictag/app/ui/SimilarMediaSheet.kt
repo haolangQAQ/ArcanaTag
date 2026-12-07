@@ -316,6 +316,7 @@ internal fun SimilarMediaSheet(
                     FastSideScrollbar(
                         state = similarGridState,
                         totalCount = activeHits.size,
+                        minItemCount = 6,
                         bottomPadding = 12.dp,
                         modifier = Modifier.align(Alignment.CenterEnd),
                     )
@@ -351,6 +352,9 @@ internal fun SimilarMediaSheet(
                         }
                     }
                 } else {
+                    val visibleIds = activeHits.map { it.entity.id }
+                    val currentSet = checkedIds.filterValues { it }.keys
+                    val allSelected = SelectionOps.isAllSelected(currentSet, visibleIds)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -358,10 +362,21 @@ internal fun SimilarMediaSheet(
                     ) {
                         OutlinedButton(
                             onClick = {
-                                activeHits.forEach { checkedIds[it.entity.id] = true }
+                                val next = SelectionOps.toggleSelectAll(currentSet, visibleIds)
+                                visibleIds.forEach { id -> checkedIds[id] = id in next }
                             },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         ) {
-                            Text("全选当前")
+                            Text(if (allSelected) "取消全选" else "全选", maxLines = 1, softWrap = false)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val next = SelectionOps.invert(currentSet, visibleIds)
+                                visibleIds.forEach { id -> checkedIds[id] = id in next }
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text("反选", maxLines = 1, softWrap = false)
                         }
                         Button(
                             enabled = activeSelectedIds.isNotEmpty(),
@@ -370,7 +385,7 @@ internal fun SimilarMediaSheet(
                         ) {
                             Icon(Icons.Filled.CollectionsBookmark, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.size(6.dp))
-                            Text("合入收藏夹 (+${activeSelectedIds.size})")
+                            Text("合入收藏夹 (+${activeSelectedIds.size})", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                     if (albums.isNotEmpty() && activeSelectedIds.isNotEmpty()) {

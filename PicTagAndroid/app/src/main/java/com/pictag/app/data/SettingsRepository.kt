@@ -66,7 +66,9 @@ data class AppSettings(
      * 落库为字符串而不是 Int，是为了以后加减档位不会把老用户的值读成别的档。
      */
     val performanceTier: String = PerformanceTier.AUTO.key,
-    /** 相册主列表列数：1 列表 / 2 网格 / 3 紧凑网格。 */
+    /** 相册主列表排版模式：grid / list。 */
+    val albumsMainLayout: String = "grid",
+    /** 相册主列表列数：1 列表 / 2~4 网格。 */
     val albumsGridColumns: Int = 2,
     /** 用户自定义文件夹顺序；空表示按 createdAt DESC。 */
     val albumOrderIds: List<Long> = emptyList(),
@@ -112,6 +114,7 @@ class SettingsRepository(private val context: Context) {
         val GYRO_3D_ENABLED = booleanPreferencesKey("gyro_3d_enabled")
         val SERIAL_HIGH_PRECISION = booleanPreferencesKey("serial_high_precision")
         val PERFORMANCE_TIER = stringPreferencesKey("performance_tier")
+        val ALBUMS_MAIN_LAYOUT = stringPreferencesKey("albums_main_layout")
         val ALBUMS_GRID_COLUMNS = intPreferencesKey("albums_grid_columns")
         val ALBUM_ORDER_IDS = stringPreferencesKey("album_order_ids")
         val AUTO_STACK_ALBUMS = booleanPreferencesKey("auto_stack_albums_in_gallery")
@@ -124,7 +127,8 @@ class SettingsRepository(private val context: Context) {
             TaggingSensitivity.valueOf(prefs[Keys.TAGGING_SENSITIVITY] ?: TaggingSensitivity.BALANCED.name)
         }.getOrDefault(TaggingSensitivity.BALANCED)
         val rawAlbumLayout = prefs[Keys.ALBUM_LAYOUT] ?: "grid"
-        AppSettings(
+            val rawAlbumsMainLayout = prefs[Keys.ALBUMS_MAIN_LAYOUT] ?: "grid"
+            AppSettings(
             darkTheme = prefs[Keys.DARK] ?: true,
             layout = prefs[Keys.LAYOUT] ?: "grid",
             gridColumns = (prefs[Keys.GRID_COLUMNS] ?: 3).coerceIn(2, 4),
@@ -160,7 +164,8 @@ class SettingsRepository(private val context: Context) {
             gyro3dEnabled = prefs[Keys.GYRO_3D_ENABLED] ?: true,
             serialHighPrecision = prefs[Keys.SERIAL_HIGH_PRECISION] ?: false,
             performanceTier = PerformanceTier.fromKey(prefs[Keys.PERFORMANCE_TIER]).key,
-            albumsGridColumns = (prefs[Keys.ALBUMS_GRID_COLUMNS] ?: 2).coerceIn(1, 3),
+            albumsMainLayout = if (rawAlbumsMainLayout in setOf("grid", "list")) rawAlbumsMainLayout else "grid",
+            albumsGridColumns = (prefs[Keys.ALBUMS_GRID_COLUMNS] ?: 2).coerceIn(1, 4),
             albumOrderIds = decodeIds(prefs[Keys.ALBUM_ORDER_IDS]),
             autoStackAlbumsInGallery = prefs[Keys.AUTO_STACK_ALBUMS] ?: true,
             albumStackDisabledIds = decodeIds(prefs[Keys.ALBUM_STACK_DISABLED_IDS]).toSet(),
@@ -239,9 +244,16 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
+    suspend fun setAlbumsMainLayout(value: String) {
+        val safe = if (value in setOf("grid", "list")) value else "grid"
+        context.settingsDataStore.edit {
+            it[Keys.ALBUMS_MAIN_LAYOUT] = safe
+        }
+    }
+
     suspend fun setAlbumsGridColumns(value: Int) {
         context.settingsDataStore.edit {
-            it[Keys.ALBUMS_GRID_COLUMNS] = value.coerceIn(1, 3)
+            it[Keys.ALBUMS_GRID_COLUMNS] = value.coerceIn(1, 4)
         }
     }
 

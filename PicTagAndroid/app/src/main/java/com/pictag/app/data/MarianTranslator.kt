@@ -256,28 +256,23 @@ object MarianTranslator {
     }
 
     private fun createSession(env: OrtEnvironment, mapped: ByteBuffer?, bytes: ByteArray?): OrtSession {
-        fun make(useXnnpack: Boolean): OrtSession {
-            val opts = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(2)
-                setInterOpNumThreads(1)
-                setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                setMemoryPatternOptimization(true)
-                if (useXnnpack) {
-                    runCatching { addXnnpack(mapOf("intra_op_num_threads" to "2")) }
-                }
-            }
-            return try {
-                if (mapped != null) {
-                    env.createSession(mapped.duplicate(), opts)
-                } else {
-                    env.createSession(bytes!!, opts)
-                }
-            } finally {
-                opts.close()
-            }
+        val opts = OrtSession.SessionOptions().apply {
+            setIntraOpNumThreads(2)
+            setInterOpNumThreads(1)
+            setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            setMemoryPatternOptimization(true)
+            runCatching { addConfigEntry("session.intra_op.allow_spinning", "0") }
         }
-        return runCatching { make(useXnnpack = true) }.getOrElse { make(useXnnpack = false) }
+        return try {
+            if (mapped != null) {
+                env.createSession(mapped.duplicate(), opts)
+            } else {
+                env.createSession(bytes!!, opts)
+            }
+        } finally {
+            opts.close()
+        }
     }
 
     private fun ensureLoaded(context: Context): Boolean {
