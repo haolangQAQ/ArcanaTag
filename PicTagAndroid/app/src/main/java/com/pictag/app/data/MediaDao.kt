@@ -1,0 +1,408 @@
+package com.pictag.app.data
+
+import androidx.compose.runtime.Immutable
+import androidx.paging.PagingSource
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.RawQuery
+import androidx.room.Transaction
+import androidx.room.Update
+import androidx.sqlite.db.SupportSQLiteQuery
+import kotlinx.coroutines.flow.Flow
+
+data class TagCountRow(
+    val tag: String,
+    val count: Int,
+)
+
+@Immutable
+data class VaultStats(
+    val totalCount: Int = 0,
+    val imageCount: Int = 0,
+    val videoCount: Int = 0,
+    val taggedCount: Int = 0,
+    val pendingCount: Int = 0,
+    val favoriteCount: Int = 0,
+    val totalBytes: Long = 0L,
+    val failedCount: Int = 0,
+)
+
+data class ViewHistoryRow(
+    @androidx.room.Embedded val media: MediaEntity,
+    val viewedAt: Long,
+)
+
+@Dao
+interface MediaDao {
+    @Query("SELECT * FROM media WHERE trashedAt = 0 ORDER BY takenAt DESC")
+    fun observeAll(): Flow<List<MediaEntity>>
+
+    @Query("SELECT * FROM media WHERE favorite = 1 AND trashedAt = 0 ORDER BY takenAt DESC")
+    fun observeFavorites(): Flow<List<MediaEntity>>
+
+    @Query("SELECT * FROM media WHERE trashedAt > 0 ORDER BY trashedAt DESC")
+    fun observeTrash(): Flow<List<MediaEntity>>
+
+    @RawQuery(observedEntities = [MediaEntity::class, MediaTagEntity::class, MediaAiFeatureEntity::class, AlbumEntity::class, AlbumMediaCrossRef::class])
+    fun pagedFiltered(query: SupportSQLiteQuery): PagingSource<Int, MediaEntity>
+
+    @RawQuery(observedEntities = [MediaEntity::class, MediaTagEntity::class, MediaAiFeatureEntity::class, AlbumEntity::class, AlbumMediaCrossRef::class])
+    fun observeFilteredCount(query: SupportSQLiteQuery): Flow<Int>
+
+    @RawQuery(observedEntities = [MediaEntity::class, MediaTagEntity::class, MediaAiFeatureEntity::class, AlbumEntity::class, AlbumMediaCrossRef::class])
+    fun observeFilteredPreview(query: SupportSQLiteQuery): Flow<List<MediaEntity>>
+
+    @RawQuery(observedEntities = [MediaEntity::class, MediaTagEntity::class, MediaAiFeatureEntity::class, AlbumEntity::class, AlbumMediaCrossRef::class])
+    suspend fun filteredIds(query: SupportSQLiteQuery): List<Long>
+
+    @Query(
+        "SELECT mt.tag AS tag, COUNT(*) AS count FROM media_tag mt " +
+            "INNER JOIN media m ON m.id = mt.mediaId " +
+            "WHERE m.trashedAt = 0 " +
+            "GROUP BY mt.tag ORDER BY count DESC",
+    )
+    fun observeTagCounts(): Flow<List<TagCountRow>>
+
+    @Query("SELECT COUNT(*) FROM media WHERE favorite = 1 AND trashedAt = 0")
+    fun observeFavoriteCount(): Flow<Int>
+
+    @Query(
+        "SELECT " +
+            "COUNT(*) AS totalCount, " +
+            "COALESCE(SUM(CASE WHEN mediaType = 'image' THEN 1 ELSE 0 END), 0) AS imageCount, " +
+            "COALESCE(SUM(CASE WHEN mediaType = 'video' THEN 1 ELSE 0 END), 0) AS videoCount, " +
+            "COALESCE(SUM(CASE WHEN tagStatus = 'done' THEN 1 ELSE 0 END), 0) AS taggedCount, " +
+            "COALESCE(SUM(CASE WHEN tagStatus IN ('pending', 'retag_pending') THEN 1 ELSE 0 END), 0) AS pendingCount, " +
+            "COALESCE(SUM(CASE WHEN tagStatus IN ('error', 'retag_error') THEN 1 ELSE 0 END), 0) AS failedCount, " +
+            "COALESCE(SUM(CASE WHEN favorite = 1 THEN 1 ELSE 0 END), 0) AS favoriteCount, " +
+            "COALESCE(SUM(sizeBytes), 0) AS totalBytes " +
+            "FROM media WHERE trashedAt = 0",
+    )
+    fun observeVaultStats(): Flow<VaultStats>
+
+    @Query("SELECT * FROM media WHERE id = :id")
+    suspend fun get(id: Long): MediaEntity?
+
+    @Query("SELECT * FROM media WHERE id = :id")
+    fun observe(id: Long): Flow<MediaEntity?>
+
+    @Query(
+        "SELECT * FROM media WHERE trashedAt = 0 AND (" +
+            "(:retryFailed AND tagStatus IN ('error', 'retag_error')) OR " +
+            "(NOT :retryFailed AND tagStatus IN ('pending', 'retag_pending'))) " +
+            "ORDER BY importedAt ASC",
+    )
+    suspend fun pendingTagging(retryFailed: Boolean): List<MediaEntity>
+
+    /**
+     * #21 导入触发打标专用：只在给定 id 集合里取“仍未打标”的条目。
+     *
+     * 与 [pendingTagging] 的区别是分母被 SQL 钉死，调用方不可能因为多带一个条件
+     * 就把整库旧图卷进来（旧实现是先把全库 pending 读进内存再在 Kotlin 里过滤）。
+     */
+    @Query(
+        "SELECT * FROM media WHERE trashedAt = 0 AND id IN (:ids) AND (" +
+            "(:retryFailed AND tagStatus IN ('error', 'retag_error')) OR " +
+            "(NOT :retryFailed AND tagStatus IN ('pending', 'retag_pending'))) " +
+            "ORDER BY importedAt ASC",
+    )
+    suspend fun pendingTaggingByIds(ids: List<Long>, retryFailed: Boolean): List<MediaEntity>
+
+    @Query(
+        "UPDATE media SET tagStatus = CASE WHEN tagStatus = 'error' THEN 'pending' ELSE 'retag_pending' END " +
+            "WHERE trashedAt = 0 AND id IN (:ids) AND tagStatus NOT IN ('pending', 'retag_pending')",
+    )
+    suspend fun queueRetagging(ids: List<Long>)
+
+    @Query(
+        "UPDATE media SET tagStatus = CASE WHEN tagStatus = 'error' THEN 'pending' ELSE 'retag_pending' END " +
+            "WHERE trashedAt = 0 AND tagStatus NOT IN ('pending', 'retag_pending')",
+    )
+    suspend fun queueAllRetagging()
+
+    @Insert
+    suspend fun insert(media: MediaEntity): Long
+
+    @Update
+    suspend fun update(media: MediaEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertMediaTags(tags: List<MediaTagEntity>)
+
+    @Query("SELECT * FROM media_tag WHERE mediaId = :mediaId")
+    suspend fun getMediaTags(mediaId: Long): List<MediaTagEntity>
+
+    @Query("DELETE FROM media_tag WHERE mediaId = :mediaId")
+    suspend fun deleteMediaTags(mediaId: Long)
+
+    @Query("DELETE FROM media_tag WHERE mediaId IN (:mediaIds)")
+    suspend fun deleteMediaTags(mediaIds: List<Long>)
+
+    @Query(
+        "DELETE FROM media_tag WHERE mediaId IN " +
+            "(SELECT id FROM media WHERE trashedAt = 0)",
+    )
+    suspend fun deleteAllActiveMediaTags()
+
+    @Transaction
+    suspend fun replaceMediaTags(mediaId: Long, tags: List<MediaTagEntity>) {
+        deleteMediaTags(mediaId)
+        if (tags.isNotEmpty()) insertMediaTags(tags)
+    }
+
+    @Query("UPDATE media SET favorite = :favorite WHERE id = :id")
+    suspend fun setFavorite(id: Long, favorite: Boolean)
+
+    @Query("UPDATE media SET favorite = :favorite, collectionsUpdatedAt = :updatedAt WHERE id = :id")
+    suspend fun setFavoriteWithClock(id: Long, favorite: Boolean, updatedAt: Long)
+
+    @Query("UPDATE media SET favorite = :favorite WHERE id IN (:ids)")
+    suspend fun setFavorite(ids: List<Long>, favorite: Boolean)
+
+    @Query("UPDATE media SET favorite = :favorite, collectionsUpdatedAt = :updatedAt WHERE id IN (:ids)")
+    suspend fun setFavoriteWithClock(ids: List<Long>, favorite: Boolean, updatedAt: Long)
+
+    @Query(
+        "UPDATE media SET isR18 = :isR18, tagsUpdatedAt = :updatedAt, tagStatus = CASE " +
+            "WHEN tagStatus = 'pending' THEN 'retag_pending' WHEN tagStatus = 'error' THEN 'retag_error' ELSE tagStatus END " +
+            "WHERE id = :id",
+    )
+    suspend fun setR18WithClock(id: Long, isR18: Boolean, updatedAt: Long)
+
+    @Query(
+        "UPDATE media SET isR18 = :isR18, tagsUpdatedAt = :updatedAt, tagStatus = CASE " +
+            "WHEN tagStatus = 'pending' THEN 'retag_pending' WHEN tagStatus = 'error' THEN 'retag_error' ELSE tagStatus END " +
+            "WHERE id IN (:ids)",
+    )
+    suspend fun setR18BatchWithClock(ids: List<Long>, isR18: Boolean, updatedAt: Long)
+
+    @Query("UPDATE media SET collectionsUpdatedAt = :updatedAt WHERE id IN (:ids)")
+    suspend fun touchCollectionsUpdatedAt(ids: List<Long>, updatedAt: Long)
+
+    @Query("DELETE FROM media WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<Long>)
+
+    @Query("UPDATE media SET trashedAt = :timestamp WHERE id IN (:ids)")
+    suspend fun moveToTrash(ids: List<Long>, timestamp: Long)
+
+    @Query("UPDATE media SET trashedAt = 0 WHERE id IN (:ids)")
+    suspend fun restoreFromTrash(ids: List<Long>)
+
+    @Query("SELECT * FROM media WHERE trashedAt > 0 AND trashedAt <= :cutoff")
+    suspend fun trashedBefore(cutoff: Long): List<MediaEntity>
+
+    @Query(
+        "UPDATE media SET tagsJson = :tagsJson, tagsUpdatedAt = :updatedAt, " +
+            "needsReview = :needsReview, lowConfidenceTagsJson = :lowConfidenceTagsJson " +
+            "WHERE id = :id",
+    )
+    suspend fun setTags(
+        id: Long,
+        tagsJson: String,
+        updatedAt: Long,
+        needsReview: Boolean = false,
+        lowConfidenceTagsJson: String = "[]",
+    )
+
+    @Query("UPDATE media SET suppressedTagsJson = :suppressedTagsJson WHERE id = :id")
+    suspend fun setSuppressedTags(id: Long, suppressedTagsJson: String)
+
+    @Transaction
+    suspend fun updateManualTags(
+        id: Long,
+        tagsJson: String,
+        updatedAt: Long,
+        tagEntities: List<MediaTagEntity>,
+        needsReview: Boolean = false,
+        lowConfidenceTagsJson: String = "[]",
+        suppressedTagsJson: String? = null,
+    ) {
+        setTags(id, tagsJson, updatedAt, needsReview, lowConfidenceTagsJson)
+        if (suppressedTagsJson != null) {
+            setSuppressedTags(id, suppressedTagsJson)
+        }
+        replaceMediaTags(id, tagEntities)
+    }
+
+    @Query(
+        "UPDATE media SET isR18 = :isR18, tagsJson = :tagsJson, tagStatus = :status, " +
+            "tagsUpdatedAt = :updatedAt, needsReview = :needsReview, " +
+            "lowConfidenceTagsJson = :lowConfidenceTagsJson WHERE id = :id",
+    )
+    suspend fun setTagResult(
+        id: Long,
+        isR18: Boolean,
+        tagsJson: String,
+        updatedAt: Long,
+        status: String = "done",
+        needsReview: Boolean = false,
+        lowConfidenceTagsJson: String = "[]",
+    )
+
+    @Transaction
+    suspend fun applyTagResult(
+        id: Long,
+        isR18: Boolean,
+        tagsJson: String,
+        updatedAt: Long,
+        status: String = "done",
+        needsReview: Boolean = false,
+        lowConfidenceTagsJson: String = "[]",
+        tagEntities: List<MediaTagEntity>,
+    ) {
+        setTagResult(id, isR18, tagsJson, updatedAt, status, needsReview, lowConfidenceTagsJson)
+        replaceMediaTags(id, tagEntities)
+    }
+
+    @Query("SELECT * FROM media WHERE contentHash = :hash AND trashedAt = 0 LIMIT 1")
+    suspend fun findByHash(hash: String): MediaEntity?
+
+    @Query("SELECT * FROM media WHERE contentHash = :hash AND trashedAt > 0 LIMIT 1")
+    suspend fun findTrashedByHash(hash: String): MediaEntity?
+
+    @Query("SELECT * FROM media WHERE sourceUri = :uri AND trashedAt = 0 LIMIT 1")
+    suspend fun findBySourceUri(uri: String): MediaEntity?
+
+    @Query("SELECT * FROM media WHERE contentHash = :hash AND trashedAt = 0 ORDER BY takenAt ASC")
+    suspend fun findAllByHash(hash: String): List<MediaEntity>
+
+    @Query("UPDATE media SET contentHash = :hash WHERE id = :id")
+    suspend fun setContentHash(id: Long, hash: String)
+
+    @Query("SELECT * FROM media WHERE trashedAt = 0 AND perceptualHash IS NULL")
+    suspend fun missingPerceptualHash(): List<MediaEntity>
+
+    @Query("UPDATE media SET perceptualHash = :pHash WHERE id = :id")
+    suspend fun setPerceptualHash(id: Long, pHash: String)
+
+    @Query("SELECT * FROM media WHERE trashedAt = 0 AND perceptualHash IS NOT NULL ORDER BY takenAt ASC")
+    suspend fun withPerceptualHashes(): List<MediaEntity>
+
+    @Query("SELECT * FROM media WHERE contentHash IS NOT NULL AND trashedAt = 0")
+    suspend fun withHashes(): List<MediaEntity>
+
+    @Query("SELECT * FROM media WHERE trashedAt = 0")
+    suspend fun allOnce(): List<MediaEntity>
+
+    @Query("SELECT * FROM media ORDER BY id ASC")
+    suspend fun allIncludingTrashOnce(): List<MediaEntity>
+
+    @Query("UPDATE media SET tagStatus = :status WHERE id = :id")
+    suspend fun setTagStatus(id: Long, status: String)
+
+    @Query(
+        "UPDATE media SET tagStatus = CASE WHEN tagStatus IN ('retag_pending', 'retag_error') " +
+            "THEN 'retag_error' ELSE 'error' END WHERE id = :id",
+    )
+    suspend fun markTaggingFailed(id: Long)
+
+    @Query("UPDATE media SET displayName = :displayName WHERE id = :id")
+    suspend fun updateDisplayName(id: Long, displayName: String)
+
+    @Query(
+        "UPDATE media SET tagStatus='pending', tagsJson='[]', tagsUpdatedAt=0, isR18=0, " +
+            "needsReview=0, lowConfidenceTagsJson='[]' WHERE trashedAt = 0",
+    )
+    suspend fun resetTagging()
+
+    @Transaction
+    suspend fun resetAllTaggingAndRefs() {
+        resetTagging()
+        deleteAllActiveMediaTags()
+    }
+
+    @Query(
+        "UPDATE media SET tagStatus='pending', tagsJson='[]', tagsUpdatedAt=0, isR18=0, " +
+            "needsReview=0, lowConfidenceTagsJson='[]' WHERE id IN (:ids)",
+    )
+    suspend fun resetTagging(ids: List<Long>)
+
+    @Transaction
+    suspend fun resetSelectedTaggingAndRefs(ids: List<Long>) {
+        if (ids.isEmpty()) return
+        resetTagging(ids)
+        deleteMediaTags(ids)
+    }
+
+    @Query("DELETE FROM media WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("SELECT COUNT(*) FROM media WHERE trashedAt = 0")
+    fun observeCount(): Flow<Int>
+
+    // v9 Multi-Model AI Features (SigLIP2, WD+JTP3 sparse, 4x4 blockHash, C4 face, C6 aesthetic, C2 textRatio)
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAiFeature(feature: MediaAiFeatureEntity)
+
+    @Query("SELECT * FROM media_ai_features WHERE mediaId = :mediaId LIMIT 1")
+    suspend fun getAiFeature(mediaId: Long): MediaAiFeatureEntity?
+
+    @Query("SELECT * FROM media_ai_features WHERE mediaId = :mediaId LIMIT 1")
+    fun observeAiFeature(mediaId: Long): Flow<MediaAiFeatureEntity?>
+
+    @Query(
+        "SELECT af.* FROM media_ai_features af " +
+            "INNER JOIN media m ON m.id = af.mediaId " +
+            "WHERE m.trashedAt = 0",
+    )
+    suspend fun allActiveAiFeatures(): List<MediaAiFeatureEntity>
+
+    @Query(
+        "SELECT mediaId, faceCenterX, faceCenterY, faceBoxNorm, faceCount, " +
+            "aestheticScore, textRatio, stageMask FROM media_ai_features",
+    )
+    fun observeAiFeatureSummaries(): Flow<List<AiFeatureSummary>>
+
+    @Query(
+        "SELECT m.* FROM media m " +
+            "LEFT JOIN media_ai_features af ON af.mediaId = m.id " +
+            "WHERE m.trashedAt = 0 AND (af.mediaId IS NULL OR ((af.stageMask & :requiredMask) != :requiredMask AND (:attemptedMask = 0 OR (af.stageMask & :attemptedMask) = 0))) " +
+            "ORDER BY m.importedAt ASC",
+    )
+    suspend fun mediaMissingFeatureStage(requiredMask: Int, attemptedMask: Int = 0): List<MediaEntity>
+
+    @Query("DELETE FROM media_ai_features WHERE mediaId = :mediaId")
+    suspend fun deleteAiFeature(mediaId: Long)
+
+    // v10 Viewing History (separate table to avoid invalidating media paging on view)
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertViewHistory(entry: ViewHistoryEntity)
+
+    @Query(
+        "DELETE FROM view_history WHERE mediaId NOT IN " +
+            "(SELECT mediaId FROM view_history ORDER BY viewedAt DESC LIMIT :limit)",
+    )
+    suspend fun pruneViewHistory(limit: Int = 50)
+
+    @Transaction
+    suspend fun recordViewHistory(mediaId: Long, viewedAt: Long, limit: Int = 50) {
+        upsertViewHistory(ViewHistoryEntity(mediaId = mediaId, viewedAt = viewedAt))
+        pruneViewHistory(limit)
+    }
+
+    @Query(
+        "SELECT m.* FROM view_history vh " +
+            "INNER JOIN media m ON m.id = vh.mediaId " +
+            "WHERE m.trashedAt = 0 " +
+            "ORDER BY vh.viewedAt DESC LIMIT :limit",
+    )
+    fun observeViewHistory(limit: Int = 50): Flow<List<MediaEntity>>
+
+    @Query(
+        "SELECT m.*, vh.viewedAt AS viewedAt FROM view_history vh " +
+            "INNER JOIN media m ON m.id = vh.mediaId " +
+            "WHERE m.trashedAt = 0 " +
+            "ORDER BY vh.viewedAt DESC LIMIT :limit",
+    )
+    fun observeViewHistoryWithTime(limit: Int = 50): Flow<List<ViewHistoryRow>>
+
+    @Query("DELETE FROM view_history")
+    suspend fun clearViewHistory()
+
+    @Query(
+        "SELECT id FROM media WHERE id IN (:ids) AND mediaType = 'image' AND trashedAt = 0",
+    )
+    suspend fun filterImageIds(ids: List<Long>): List<Long>
+}

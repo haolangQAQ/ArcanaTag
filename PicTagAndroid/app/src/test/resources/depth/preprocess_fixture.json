@@ -1,0 +1,99 @@
+{
+  "note": "由 tools/gen_depth_preprocess_fixture.py 生成，Kotlin 侧逐值对拍",
+  "imagenet_mean": [
+    0.485,
+    0.456,
+    0.406
+  ],
+  "imagenet_std": [
+    0.229,
+    0.224,
+    0.225
+  ],
+  "cases": [
+    {
+      "name": "gradient_64x48.png",
+      "src_width": 64,
+      "src_height": 48,
+      "dst_width": 392,
+      "dst_height": 294,
+      "r_samples": [
+        0.06253,
+        -2.1179,
+        2.24891,
+        -1.05058
+      ],
+      "g_samples": [
+        0.19625,
+        -0.56673
+      ],
+      "b_samples": [
+        0.41475,
+        2.64
+      ],
+      "channel_mean": [
+        0.05747,
+        0.18804,
+        0.40945
+      ],
+      "tensor_len": 345744,
+      "layout": "NCHW"
+    },
+    {
+      "name": "bars_40x40.png",
+      "src_width": 40,
+      "src_height": 40,
+      "dst_width": 392,
+      "dst_height": 392,
+      "r_samples": [
+        0.08824,
+        2.24891,
+        2.24891,
+        2.24891
+      ],
+      "g_samples": [
+        0.21083,
+        2.41106
+      ],
+      "b_samples": [
+        0.42331,
+        2.60514
+      ],
+      "channel_mean": [
+        0.0655,
+        0.18768,
+        0.40035
+      ],
+      "tensor_len": 460992,
+      "layout": "NCHW"
+    },
+    {
+      "name": "photo_96x72.png",
+      "src_width": 96,
+      "src_height": 72,
+      "dst_width": 392,
+      "dst_height": 294,
+      "r_samples": [
+        -1.6325,
+        -1.67266,
+        1.75229,
+        -0.18892
+      ],
+      "g_samples": [
+        -0.99431,
+        -0.1608
+      ],
+      "b_samples": [
+        1.30013,
+        0.46526
+      ],
+      "channel_mean": [
+        0.06205,
+        0.18349,
+        0.40275
+      ],
+      "tensor_len": 345744,
+      "layout": "NCHW"
+    }
+  ]
+}

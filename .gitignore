@@ -79,8 +79,17 @@ build/
 */build/
 .cxx/
 .kotlin/
+*.aar
+*.jar
+*.spm
+*.bak*
 PicTagAndroid/tools/
 PicTagAndroid/app/src/main/assets/models/
+PicTagAndroid/app/libs/
+PicTagAndroid/.tmp-artifacts/
+PicTagAndroid/gpt_ui_build/
+PicTagAndroid/gpt_bundle/
+PicTagAndroid/ui_backup_0.17/
 
 # === IDE / 系统 / 日志 ===
 .idea/

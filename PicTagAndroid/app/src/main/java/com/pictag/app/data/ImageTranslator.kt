@@ -1,0 +1,419 @@
+package com.pictag.app.data
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Rect
+import android.os.SystemClock
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
+import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.pictag.app.AppLogger
+import kotlinx.coroutines.suspendCancellableCoroutine
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import kotlin.coroutines.resume
+
+/** 一个待绘制的译文框。 */
+data class TranslatedBlock(
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+    val source: String,
+    val translation: String,
+    /** "JA" / "EN" */
+    val lang: String,
+    /** 译文框底的采样底色（ARGB），用于填充覆盖原文与自适应文字颜色。 */
+    val backgroundColor: Int,
+    /** 是否应使用白字（底色偏暗）。 */
+    val useLightText: Boolean,
+)
+
+/** 单张图的翻译结果。 */
+data class ImageTranslation(
+    val mediaId: Long,
+    val imageWidth: Int,
+    val imageHeight: Int,
+    val blocks: List<TranslatedBlock>,
+    val elapsedMs: Long,
+)
+
+/**
+ * 第 6 批 · 离线图片翻译引擎（OCR + 气泡合并 + 语种分流 + 翻译 + 缓存）。
+ *
+ * 全链路离线：
+ *  - OCR 用 ML Kit **Bundled**（模型随 APK，不依赖 GMS）。
+ *  - 翻译用端侧 Marian ONNX（[MarianTranslator]）。
+ *  - 结果缓存到 `cacheDir/translations/{mediaId}.json`，**不动数据库**。
+ */
+object ImageTranslator {
+
+    private const val TAG = "Translate"
+    const val CACHE_DIR_NAME = "translations"
+    const val CACHE_MAX_BYTES = 50L * 1024 * 1024
+    const val CACHE_VERSION = 1
+
+    // ── 语种分流 ───────────────────────────────────────────────────────
+
+    enum class Lang { JA, EN, SKIP }
+
+    /** 判定单个文本块走哪条链路。纯函数，便于单测。 */
+    fun detectLang(text: String): Lang {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return Lang.SKIP
+        var kana = 0
+        var cjk = 0
+        var latin = 0
+        var other = 0
+        for (ch in trimmed) {
+            when {
+                ch in '\u3040'..'\u309F' || ch in '\u30A0'..'\u30FF' -> kana++
+                ch in '\u4E00'..'\u9FFF' -> cjk++
+                ch.isLetter() && ch.code < 128 -> latin++
+                ch.isDigit() || ch.isWhitespace() || ch in "!?.,;:'\"()[]{}<>-–—…~/\\|@#\$%&*+=_" -> other++
+                else -> other++
+            }
+        }
+        // 含平假名/片假名 → 日语（日文里混汉字也很正常）
+        if (kana > 0) return Lang.JA
+        val letters = latin + cjk
+        if (letters == 0) return Lang.SKIP
+        // 拉丁字母占比 >= 50% → 英语
+        if (latin.toFloat() / letters >= 0.5f) return Lang.EN
+        // 纯中文/纯符号 → 不翻译
+        return Lang.SKIP
+    }
+
+    // ── 气泡合并 ───────────────────────────────────────────────────────
+
+    /** OCR 行。 */
+    data class OcrLine(
+        val text: String,
+        val box: Rect,
+    )
+
+    /**
+     * 把同一气泡内的多行合并成整句。
+     *
+     * 规则：
+     *  - 竖排（行高远大于行宽、且相邻行水平间距小）→ 从**右到左**拼接；
+     *  - 横排（相邻行垂直间距小、水平重叠）→ 从**上到下**拼接；
+     *  - 距离超过「行高 × 1.8」或「行宽 × 1.8」视为不同气泡，不合并。
+     *
+     * 纯函数，便于单测（日漫竖排切碎了会翻译不通，这一步是质量关键）。
+     */
+    fun mergeBubbles(lines: List<OcrLine>): List<OcrLine> {
+        if (lines.size <= 1) return lines
+        val remaining = lines.sortedBy { it.box.top }.toMutableList()
+        val merged = ArrayList<OcrLine>(lines.size)
+
+        while (remaining.isNotEmpty()) {
+            var current = remaining.removeAt(0)
+            var grew = true
+            while (grew) {
+                grew = false
+                val idx = remaining.indexOfFirst { other -> canMerge(current, other) }
+                if (idx >= 0) {
+                    val other = remaining.removeAt(idx)
+                    current = combine(current, other)
+                    grew = true
+                }
+            }
+            merged += current
+        }
+        return merged
+    }
+
+    private fun canMerge(a: OcrLine, b: OcrLine): Boolean {
+        val aVertical = a.box.height() > a.box.width() * 1.4f
+        val bVertical = b.box.height() > b.box.width() * 1.4f
+        return if (aVertical && bVertical) {
+            // 竖排：同一行带，水平相邻
+            val hGap = if (b.box.left >= a.box.right) b.box.left - a.box.right else a.box.left - b.box.right
+            val vGap = maxOf(a.box.top, b.box.top) - minOf(a.box.bottom, b.box.bottom)
+            hGap <= a.box.width() * 1.8f && vGap < a.box.height() * 0.5f
+        } else {
+            // 横排：垂直相邻且水平有重叠
+            val vGap = if (b.box.top >= a.box.bottom) b.box.top - a.box.bottom else a.box.top - b.box.bottom
+            val overlap = minOf(a.box.right, b.box.right) - maxOf(a.box.left, b.box.left)
+            vGap <= a.box.height() * 1.8f && overlap > 0
+        }
+    }
+
+    private fun combine(a: OcrLine, b: OcrLine): OcrLine {
+        val vertical = a.box.height() > a.box.width() * 1.4f
+        val box = Rect(
+            minOf(a.box.left, b.box.left),
+            minOf(a.box.top, b.box.top),
+            maxOf(a.box.right, b.box.right),
+            maxOf(a.box.bottom, b.box.bottom),
+        )
+        // 竖排从右到左：left 更大的先读
+        val text = if (vertical) {
+            val (first, second) = if (a.box.left >= b.box.left) a to b else b to a
+            first.text + second.text
+        } else {
+            val (first, second) = if (a.box.top <= b.box.top) a to b else b to a
+            // 横排拉丁字母之间补空格；中日文直接相连
+            val needSpace = first.text.lastOrNull()?.let { it.isLetter() && it.code < 128 } == true &&
+                second.text.firstOrNull()?.let { it.isLetter() && it.code < 128 } == true
+            if (needSpace) first.text + " " + second.text else first.text + second.text
+        }
+        return OcrLine(text, box)
+    }
+
+    // ── OCR ────────────────────────────────────────────────────────────
+
+    /** 跑日语 + 英语两个 Bundled 识别器，取文本更多的那一路。 */
+    suspend fun recognize(bitmap: Bitmap): List<OcrLine> {
+        require(bitmap.config == Bitmap.Config.ARGB_8888 || bitmap.config == null) {
+            "OCR 需要软件 ARGB_8888 位图"
+        }
+        val image = InputImage.fromBitmap(bitmap, 0)
+        val ja = recognizeWith(TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build()), image)
+        val en = recognizeWith(TextRecognition.getClient(TextRecognizerOptions.Builder().build()), image)
+        val jaChars = ja.sumOf { it.text.length }
+        val enChars = en.sumOf { it.text.length }
+        return if (jaChars >= enChars) ja else en
+    }
+
+    private suspend fun recognizeWith(recognizer: TextRecognizer, image: InputImage): List<OcrLine> =
+        suspendCancellableCoroutine { cont ->
+            recognizer.process(image)
+                .addOnSuccessListener { result ->
+                    val lines = ArrayList<OcrLine>()
+                    for (block in result.textBlocks) {
+                        for (line in block.lines) {
+                            val text = line.text.trim()
+                            if (text.isEmpty()) continue
+                            line.boundingBox?.let { lines.add(OcrLine(text, it)) }
+                        }
+                    }
+                    runCatching { recognizer.close() }
+                    cont.resume(lines)
+                }
+                .addOnFailureListener { e ->
+                    AppLogger.e(TAG, "OCR 失败", e)
+                    runCatching { recognizer.close() }
+                    cont.resume(emptyList())
+                }
+        }
+
+    // ── 主流程 ─────────────────────────────────────────────────────────
+
+    /**
+     * 对一张图执行「OCR → 合并 → 分流 → 翻译」。**只应在用户主动点「翻译」时调用。**
+     */
+    suspend fun translate(
+        context: Context,
+        mediaId: Long,
+        bitmap: Bitmap,
+    ): ImageTranslation? {
+        val started = SystemClock.elapsedRealtime()
+        MarianTranslator.attachContext(context)
+        val cached = loadCache(context, mediaId)
+        if (cached != null) return cached
+
+        val lines = runCatching { recognize(bitmap) }.getOrElse {
+            AppLogger.e(TAG, "OCR 流程异常 mediaId=$mediaId", it)
+            return null
+        }
+        if (lines.isEmpty()) {
+            saveCache(context, mediaId, emptyList(), bitmap.width, bitmap.height, started)
+            return ImageTranslation(mediaId, bitmap.width, bitmap.height, emptyList(), 0L)
+        }
+        val merged = mergeBubbles(lines)
+        val blocks = ArrayList<TranslatedBlock>(merged.size)
+        for (line in merged) {
+            val lang = detectLang(line.text)
+            if (lang == Lang.SKIP) continue
+            val translated = when (lang) {
+                Lang.JA -> MarianTranslator.translateJaToZh(line.text)?.text
+                // 英→中：本批模型在 ORT 上质量不达标，暂不外发（详见批次汇报）
+                Lang.EN -> null
+                Lang.SKIP -> null
+            } ?: continue
+            val bg = sampleBackground(bitmap, line.box)
+            blocks += TranslatedBlock(
+                left = line.box.left,
+                top = line.box.top,
+                right = line.box.right,
+                bottom = line.box.bottom,
+                source = line.text,
+                translation = translated,
+                lang = if (lang == Lang.JA) "JA" else "EN",
+                backgroundColor = bg,
+                useLightText = luminanceOf(bg) < 0.5f,
+            )
+        }
+        saveCache(context, mediaId, blocks, bitmap.width, bitmap.height, started)
+        val elapsed = SystemClock.elapsedRealtime() - started
+        AppLogger.i(TAG, "translated mediaId=$mediaId blocks=${blocks.size} elapsed=${elapsed}ms")
+        return ImageTranslation(mediaId, bitmap.width, bitmap.height, blocks, elapsed)
+    }
+
+    /** 采样框边缘底色（取外扩一圈的像素中位数近似，用平均即可）。 */
+    fun sampleBackground(bitmap: Bitmap, box: Rect): Int {
+        val x0 = (box.left - 3).coerceAtLeast(0)
+        val y0 = (box.top - 3).coerceAtLeast(0)
+        val x1 = (box.right + 3).coerceAtMost(bitmap.width - 1)
+        val y1 = (box.bottom + 3).coerceAtMost(bitmap.height - 1)
+        if (x1 <= x0 || y1 <= y0) return 0xFFFFFFFF.toInt()
+        var r = 0L
+        var g = 0L
+        var b = 0L
+        var n = 0
+        val stepX = ((x1 - x0) / 8).coerceAtLeast(1)
+        val stepY = ((y1 - y0) / 8).coerceAtLeast(1)
+        var y = y0
+        while (y <= y1) {
+            var x = x0
+            while (x <= x1) {
+                val px = bitmap.getPixel(x, y)
+                r += (px shr 16) and 0xFF
+                g += (px shr 8) and 0xFF
+                b += px and 0xFF
+                n++
+                x += stepX
+            }
+            y += stepY
+        }
+        if (n == 0) return 0xFFFFFFFF.toInt()
+        return (0xFF shl 24) or
+            (((r / n).toInt()) shl 16) or
+            (((g / n).toInt()) shl 8) or
+            ((b / n).toInt())
+    }
+
+    fun luminanceOf(color: Int): Float {
+        val r = ((color shr 16) and 0xFF) / 255f
+        val g = ((color shr 8) and 0xFF) / 255f
+        val b = (color and 0xFF) / 255f
+        return 0.299f * r + 0.587f * g + 0.114f * b
+    }
+
+    // ── 缓存 ───────────────────────────────────────────────────────────
+
+    fun cacheDir(context: Context): File =
+        File(context.cacheDir, CACHE_DIR_NAME).apply { if (!exists()) mkdirs() }
+
+    fun cacheFile(context: Context, mediaId: Long): File =
+        File(cacheDir(context), "$mediaId.json")
+
+    fun loadCache(context: Context, mediaId: Long): ImageTranslation? {
+        val f = cacheFile(context, mediaId)
+        if (!f.exists()) return null
+        return runCatching {
+            val obj = JSONObject(f.readText())
+            if (obj.optInt("version", 0) != CACHE_VERSION) return null
+            val arr = obj.optJSONArray("blocks") ?: JSONArray()
+            val blocks = ArrayList<TranslatedBlock>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                blocks += TranslatedBlock(
+                    left = o.getInt("l"),
+                    top = o.getInt("t"),
+                    right = o.getInt("r"),
+                    bottom = o.getInt("b"),
+                    source = o.getString("src"),
+                    translation = o.getString("dst"),
+                    lang = o.optString("lang", "JA"),
+                    backgroundColor = o.optInt("bg", 0xFFFFFFFF.toInt()),
+                    useLightText = o.optBoolean("light", false),
+                )
+            }
+            f.setLastModified(System.currentTimeMillis())
+            ImageTranslation(
+                mediaId = mediaId,
+                imageWidth = obj.optInt("w", 0),
+                imageHeight = obj.optInt("h", 0),
+                blocks = blocks,
+                elapsedMs = 0L,
+            )
+        }.onFailure {
+            AppLogger.e(TAG, "缓存读取失败 mediaId=$mediaId", it)
+        }.getOrNull()
+    }
+
+    fun saveCache(
+        context: Context,
+        mediaId: Long,
+        blocks: List<TranslatedBlock>,
+        width: Int,
+        height: Int,
+        startedAt: Long,
+    ) {
+        runCatching {
+            val arr = JSONArray()
+            blocks.forEach { blk ->
+                arr.put(
+                    JSONObject().apply {
+                        put("l", blk.left)
+                        put("t", blk.top)
+                        put("r", blk.right)
+                        put("b", blk.bottom)
+                        put("src", blk.source)
+                        put("dst", blk.translation)
+                        put("lang", blk.lang)
+                        put("bg", blk.backgroundColor)
+                        put("light", blk.useLightText)
+                    }
+                )
+            }
+            val obj = JSONObject().apply {
+                put("version", CACHE_VERSION)
+                put("w", width)
+                put("h", height)
+                put("blocks", arr)
+            }
+            cacheFile(context, mediaId).writeText(obj.toString())
+            enforceCacheBudget(context)
+        }.onFailure {
+            AppLogger.e(TAG, "缓存写入失败 mediaId=$mediaId", it)
+        }
+    }
+
+    fun clearCache(context: Context): Long {
+        val dir = cacheDir(context)
+        var freed = 0L
+        dir.listFiles()?.forEach { f ->
+            val len = f.length()
+            if (f.delete()) freed += len
+        }
+        AppLogger.i(TAG, "cache cleared freed=$freed")
+        return freed
+    }
+
+    fun cacheSize(context: Context): Long =
+        cacheDir(context).listFiles()?.sumOf { it.length() } ?: 0L
+
+    /** LRU：按最后修改时间淘汰，保留不超过 [CACHE_MAX_BYTES]。 */
+    fun enforceCacheBudget(context: Context) {
+        val files = cacheDir(context).listFiles()?.toList() ?: return
+        if (files.isEmpty()) return
+        selectFilesToEvict(
+            files.map { Triple(it, it.lastModified(), it.length()) },
+            CACHE_MAX_BYTES,
+        ).forEach { it.delete() }
+    }
+
+    /** 纯函数版 LRU 选择，单测直接覆盖。 */
+    fun selectFilesToEvict(
+        entries: List<Triple<File, Long, Long>>,
+        maxBytes: Long,
+    ): List<File> {
+        if (entries.isEmpty()) return emptyList()
+        val sorted = entries.sortedBy { it.second }
+        var total = sorted.sumOf { it.third }
+        val evict = ArrayList<File>()
+        for ((file, _, size) in sorted) {
+            if (total <= maxBytes) break
+            evict += file
+            total -= size
+        }
+        return evict
+    }
+}

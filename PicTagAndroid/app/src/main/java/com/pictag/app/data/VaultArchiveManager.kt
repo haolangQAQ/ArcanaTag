@@ -1,0 +1,865 @@
+package com.pictag.app.data
+
+import android.content.ContentResolver
+import android.net.Uri
+import androidx.room.withTransaction
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.EOFException
+import java.io.File
+import java.io.FilterInputStream
+import java.io.FilterOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.ByteBuffer
+import java.security.DigestInputStream
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.UUID
+import java.util.zip.Deflater
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
+import javax.crypto.AEADBadTagException
+import javax.crypto.Cipher
+import javax.crypto.SecretKey
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
+
+class VaultBadPasswordException(message: String = "归档密码不正确，请核对后重试") : IOException(message)
+
+data class VaultArchiveExportSummary(
+    val mediaCount: Int,
+    val albumCount: Int,
+    val smartAlbumCount: Int,
+)
+
+data class VaultArchiveRestoreSummary(
+    val importedMedia: Int,
+    val mergedExistingMedia: Int,
+    val restoredAlbums: Int,
+    val restoredSmartAlbums: Int,
+    val restoredFavoriteTags: Set<String>,
+    val restoredThresholds: Map<String, Float>,
+)
+
+/**
+ * Pure offline, zero-network full-vault encrypted archive (`PTVB` v1):
+ * - Derives an AES-256 key from the user's passphrase via PBKDF2-HMAC-SHA256 (210,000 iterations + 16-byte random salt).
+ * - Streams a ZIP archive inside 512 KB AES-256-GCM AEAD frames (chunk index + frame length bound in AAD + authenticated 0-byte EOF sentinel).
+ * - Never writes decrypted media to external storage or large heap buffers, supporting multi-GB vaults safely.
+ */
+object VaultArchiveManager {
+    private val MAGIC = byteArrayOf(0x50, 0x54, 0x56, 0x42) // "PTVB"
+    private const val FORMAT_VERSION: Byte = 1
+    private const val SALT_BYTES = 16
+    private const val IV_BYTES = 12
+    private const val GCM_TAG_BITS = 128
+    private const val GCM_TAG_BYTES = 16
+    private const val CHUNK_SIZE = 512 * 1024
+    private const val MIN_CHUNK_SIZE = 4 * 1024
+    private const val MAX_CHUNK_SIZE = 4 * 1024 * 1024
+    private const val DEFAULT_ITERATIONS = 210_000
+    private const val TRANSFORMATION = "AES/GCM/NoPadding"
+    private val SHA_256_HEX = Regex("[0-9a-fA-F]{64}")
+
+    suspend fun exportArchive(
+        output: OutputStream,
+        password: String,
+        mediaDir: File,
+        thumbDir: File,
+        crypto: CryptoManager,
+        mediaDao: MediaDao,
+        albumDao: AlbumDao,
+        favoriteTags: Set<String>,
+        tagThresholds: Map<String, Float>,
+        contentResolver: ContentResolver? = null,
+        pbkdf2Iterations: Int = DEFAULT_ITERATIONS,
+        onProgress: (done: Int, total: Int, label: String) -> Unit = { _, _, _ -> },
+    ): VaultArchiveExportSummary = output.use {
+        require(password.length >= 4) { "迁移密码至少需要 4 位字符" }
+        val context = currentCoroutineContext()
+        val allMedia = mediaDao.allIncludingTrashOnce()
+        val allAlbums = albumDao.allAlbumsOnce()
+        val albumWithItems = albumDao.allAlbumsWithItemsOnce()
+        val smartAlbums = albumDao.allSmartAlbumsOnce()
+
+        val entryKeyById = allMedia.associate { it.id to "m_${it.id}" }
+        val sortedMembersByAlbumId = albumWithItems.associate { row ->
+            val ordered = sortAlbumEntities(row.items, row.links, row.album.sortMode)
+            row.album.id to ordered.mapNotNull { entryKeyById[it.id] }.distinct()
+        }
+
+        val manifest = JSONObject().apply {
+            put("formatVersion", 1)
+            put("exportedAt", System.currentTimeMillis())
+            put("favoriteTags", JSONArray(favoriteTags.sorted()))
+            val thresholdsObj = JSONObject()
+            tagThresholds.forEach { (k, v) -> thresholdsObj.put(k, v.toDouble()) }
+            put("tagThresholds", thresholdsObj)
+
+            val albumsArr = JSONArray()
+            allAlbums.forEach { album ->
+                albumsArr.put(
+                    JSONObject().apply {
+                        put("name", album.name)
+                        put("createdAt", album.createdAt)
+                        put("sortMode", album.sortMode)
+                        album.coverMediaId?.let { cid -> entryKeyById[cid]?.let { put("coverEntryKey", it) } }
+                        put("members", JSONArray(sortedMembersByAlbumId[album.id].orEmpty()))
+                    },
+                )
+            }
+            put("albums", albumsArr)
+
+            val smartArr = JSONArray()
+            smartAlbums.forEach { sa ->
+                smartArr.put(
+                    JSONObject().apply {
+                        put("name", sa.name)
+                        put("filterJson", sa.filterJson)
+                        put("createdAt", sa.createdAt)
+                    },
+                )
+            }
+            put("smartAlbums", smartArr)
+
+            val itemsArr = JSONArray()
+            allMedia.forEach { e ->
+                val thumbExists = e.encryptedThumbName?.let { File(thumbDir, it).exists() } == true
+                val automaticTags = mediaDao.getMediaTags(e.id)
+                    .filter { it.source == "auto" }.mapTo(HashSet()) { it.tag }
+                itemsArr.put(
+                    JSONObject().apply {
+                        put("entryKey", "m_${e.id}")
+                        put("hasThumb", thumbExists)
+                        put("displayName", e.displayName)
+                        put("mimeType", e.mimeType)
+                        put("mediaType", e.mediaType)
+                        put("sizeBytes", e.sizeBytes)
+                        put("width", e.width)
+                        put("height", e.height)
+                        if (e.durationMs != null) put("durationMs", e.durationMs)
+                        put("takenAt", e.takenAt)
+                        put("importedAt", e.importedAt)
+                        put("isR18", e.isR18)
+                        put("favorite", e.favorite)
+                        put("tags", JSONArray(e.tagList()))
+                        put("manualTags", JSONArray(e.tagList().filterNot { it in automaticTags }))
+                        put("suppressedTags", JSONArray(e.suppressedTagList()))
+                        put("tagStatus", e.tagStatus)
+                        if (!e.contentHash.isNullOrBlank()) put("contentHash", e.contentHash)
+                        put("tagsUpdatedAt", e.tagsUpdatedAt)
+                        put("trashedAt", e.trashedAt)
+                        if (!e.perceptualHash.isNullOrBlank()) put("perceptualHash", e.perceptualHash)
+                    },
+                )
+            }
+            put("items", itemsArr)
+        }
+
+        val random = SecureRandom()
+        val salt = ByteArray(SALT_BYTES).also { random.nextBytes(it) }
+        val key = deriveKey(password, salt, pbkdf2Iterations)
+
+        val aeadOut = AeadArchiveOutputStream(output, key, salt, pbkdf2Iterations, random, context::ensureActive)
+        val total = allMedia.size.coerceAtLeast(1)
+        ZipOutputStream(NonClosingOutputStream(aeadOut)).use { zipOut ->
+            zipOut.setLevel(Deflater.DEFAULT_COMPRESSION)
+            zipOut.putNextEntry(ZipEntry("manifest.json"))
+            zipOut.write(manifest.toString().toByteArray(Charsets.UTF_8))
+            zipOut.closeEntry()
+
+            // Media & thumbnails are already JPEG/PNG/MP4 compressed; level 0 streams fast without CRC pre-scan.
+            zipOut.setLevel(Deflater.NO_COMPRESSION)
+            val nonClosingZip = NonClosingOutputStream(zipOut)
+            allMedia.forEachIndexed { idx, e ->
+                context.ensureActive()
+                onProgress(idx, total, "加密打包 ${idx + 1}/${allMedia.size}：${e.displayName}")
+                val keyName = "m_${e.id}"
+                val entry = ZipEntry("media/$keyName.bin")
+                try {
+                    zipOut.putNextEntry(entry)
+                    if (e.isExternalLink) {
+                        val source = contentResolver?.openInputStream(Uri.parse(e.sourceUri))
+                            ?: throw IOException("无法读取原位索引的原文件")
+                        source.use { input ->
+                            val digest = MessageDigest.getInstance("SHA-256")
+                            val copied = DigestInputStream(input, digest).copyTo(nonClosingZip, 64 * 1024)
+                            if (copied == 0L) throw IOException("原文件为空")
+                            val expectedHash = e.contentHash?.takeIf(SHA_256_HEX::matches)
+                            if (expectedHash != null) {
+                                val actualHash = digest.digest().joinToString("") { "%02x".format(it) }
+                                if (!expectedHash.equals(actualHash, ignoreCase = true)) {
+                                    throw IOException("原位索引的原文件已变更，请重新导入后再备份")
+                                }
+                            }
+                        }
+                    } else {
+                        val mediaFile = File(mediaDir, e.encryptedName)
+                        mediaFile.inputStream().use { src -> crypto.decrypt(src, nonClosingZip) }
+                    }
+                    zipOut.closeEntry()
+                    if (entry.size == 0L) throw IOException("原文件为空")
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    throw IOException("无法备份「${e.displayName}」：${error.message ?: "读取媒体失败"}", error)
+                }
+
+                val thumbName = e.encryptedThumbName
+                if (thumbName != null) {
+                    val thumbFile = File(thumbDir, thumbName)
+                    if (thumbFile.exists()) {
+                        zipOut.putNextEntry(ZipEntry("thumbs/$keyName.jpg"))
+                        thumbFile.inputStream().use { src ->
+                            crypto.decrypt(src, nonClosingZip)
+                        }
+                        zipOut.closeEntry()
+                    }
+                }
+            }
+        }
+        context.ensureActive()
+        aeadOut.finishArchive()
+        onProgress(total, total, "整库加密归档完成")
+
+        VaultArchiveExportSummary(
+            mediaCount = allMedia.size,
+            albumCount = allAlbums.size,
+            smartAlbumCount = smartAlbums.size,
+        )
+    }
+
+    suspend fun restoreArchive(
+        input: InputStream,
+        password: String,
+        mediaDir: File,
+        thumbDir: File,
+        crypto: CryptoManager,
+        database: AppDatabase,
+        onProgress: (done: Int, total: Int, label: String) -> Unit = { _, _, _ -> },
+    ): VaultArchiveRestoreSummary {
+        val context = currentCoroutineContext()
+        val mediaDao = database.mediaDao()
+        val albumDao = database.albumDao()
+        val createdFiles = mutableListOf<File>()
+        val retainedFiles = mutableSetOf<File>()
+        var dbCommitted = false
+
+        data class ParsedPcAiFeatures(
+            val siglipVec: ByteArray?,
+            val blockHash: ByteArray?,
+            val faceCenterX: Float?,
+            val faceCenterY: Float?,
+            val faceBoxNorm: String?,
+            val faceCount: Int,
+            val aestheticScore: Float,
+            val textRatio: Float,
+        )
+
+        data class PendingMeta(
+            val displayName: String,
+            val mimeType: String,
+            val mediaType: String,
+            val width: Int,
+            val height: Int,
+            val durationMs: Long?,
+            val takenAt: Long,
+            val importedAt: Long,
+            val isR18: Boolean,
+            val favorite: Boolean,
+            val tags: List<String>,
+            val manualTags: Set<String>,
+            val suppressedTags: List<String>,
+            val tagStatus: String,
+            val contentHash: String?,
+            val tagsUpdatedAt: Long,
+            val trashedAt: Long,
+            val perceptualHash: String?,
+            val pcAiFeatures: ParsedPcAiFeatures? = null,
+        )
+
+        val metaByKey = LinkedHashMap<String, PendingMeta>()
+        val payloadSizes = LinkedHashMap<String, Long>()
+        val stagedMedia = HashMap<String, File>()
+        val stagedThumbs = HashMap<String, File>()
+        var manifestObj: JSONObject? = null
+
+        try {
+            input.use { rawInput ->
+                require(password.isNotEmpty()) { "请输入迁移密码" }
+                mediaDir.mkdirs()
+                thumbDir.mkdirs()
+                val aeadIn = AeadArchiveInputStream(rawInput, password, context::ensureActive)
+                val initialHashes = mediaDao.allIncludingTrashOnce()
+                    .mapNotNullTo(mutableSetOf()) { it.contentHash }
+                ZipInputStream(BufferedInputStream(NonClosingInputStream(aeadIn), 64 * 1024)).use { zipIn ->
+                    val nonClosingIn = NonClosingInputStream(zipIn)
+                    while (true) {
+                        context.ensureActive()
+                        val entry = zipIn.nextEntry ?: break
+                        val name = entry.name
+                        when {
+                            name == "manifest.json" -> {
+                                if (manifestObj != null) throw IOException("归档包含重复清单")
+                                val jsonBytes = zipIn.readBytes()
+                                val obj = JSONObject(String(jsonBytes, Charsets.UTF_8))
+                                manifestObj = obj
+                                val itemsArr = obj.optJSONArray("items") ?: JSONArray()
+                                for (i in 0 until itemsArr.length()) {
+                                    val o = itemsArr.getJSONObject(i)
+                                    val key = o.getString("entryKey")
+                                    if (key.isBlank() || key in metaByKey) throw IOException("归档媒体标识无效或重复")
+                                    fun strList(field: String): List<String> {
+                                        val a = o.optJSONArray(field) ?: return emptyList()
+                                        return (0 until a.length())
+                                            .mapNotNull { idx -> a.optString(idx).trim().takeIf { it.isNotEmpty() } }
+                                            .distinct()
+                                    }
+                                    val pcAiObj = o.optJSONObject("pcAiFeatures")
+                                    val parsedAi = pcAiObj?.let { ai ->
+                                        val sigB64 = ai.optString("siglipVecB64", "").trim()
+                                        val blkB64 = ai.optString("blockHashB64", "").trim()
+                                        fun optFloatOrNull(keyName: String): Float? =
+                                            if (ai.has(keyName) && !ai.isNull(keyName)) ai.optDouble(keyName).toFloat() else null
+                                        ParsedPcAiFeatures(
+                                            siglipVec = if (sigB64.isNotEmpty()) runCatching { java.util.Base64.getDecoder().decode(sigB64) }.getOrNull() else null,
+                                            blockHash = if (blkB64.isNotEmpty()) runCatching { java.util.Base64.getDecoder().decode(blkB64) }.getOrNull() else null,
+                                            faceCenterX = optFloatOrNull("faceCenterX"),
+                                            faceCenterY = optFloatOrNull("faceCenterY"),
+                                            faceBoxNorm = ai.optString("faceBoxNorm", "").takeIf { it.isNotBlank() },
+                                            faceCount = ai.optInt("faceCount", 0),
+                                            aestheticScore = ai.optDouble("aestheticScore", 0.0).toFloat(),
+                                            textRatio = ai.optDouble("textRatio", 0.0).toFloat(),
+                                        )
+                                    }
+                                    metaByKey[key] = PendingMeta(
+                                        displayName = o.optString("displayName", "restored_media"),
+                                        mimeType = o.optString("mimeType", "image/jpeg"),
+                                        mediaType = o.optString("mediaType", "image"),
+                                        width = o.optInt("width", 0),
+                                        height = o.optInt("height", 0),
+                                        durationMs = if (o.has("durationMs") && !o.isNull("durationMs")) o.optLong("durationMs") else null,
+                                        takenAt = o.optLong("takenAt", System.currentTimeMillis()),
+                                        importedAt = o.optLong("importedAt", System.currentTimeMillis()),
+                                        isR18 = o.optBoolean("isR18", false),
+                                        favorite = o.optBoolean("favorite", false),
+                                        tags = strList("tags"),
+                                        manualTags = strList(if (o.has("manualTags")) "manualTags" else "tags").toSet(),
+                                        suppressedTags = strList("suppressedTags"),
+                                        tagStatus = o.optString("tagStatus", "done"),
+                                        contentHash = o.optString("contentHash", "").takeIf { it.isNotBlank() },
+                                        tagsUpdatedAt = o.optLong("tagsUpdatedAt", 0L),
+                                        trashedAt = o.optLong("trashedAt", 0L),
+                                        perceptualHash = o.optString("perceptualHash", "").takeIf { it.isNotBlank() },
+                                        pcAiFeatures = parsedAi,
+                                    )
+                                }
+                            }
+
+                            name.startsWith("media/") && name.endsWith(".bin") -> {
+                                val key = name.removePrefix("media/").removeSuffix(".bin")
+                                val meta = metaByKey[key] ?: throw IOException("归档中有未列入清单的媒体：$key")
+                                if (key in payloadSizes) throw IOException("归档包含重复媒体：${meta.displayName}")
+                                if (meta.contentHash != null && meta.contentHash in initialHashes) {
+                                    // PC tag sync often includes media that already exist on this device.
+                                    drainStream(nonClosingIn)
+                                } else {
+                                    val target = File(mediaDir, "${UUID.randomUUID()}.bin")
+                                    createdFiles += target
+                                    target.outputStream().use { out ->
+                                        crypto.encrypt(nonClosingIn, NonClosingOutputStream(out))
+                                    }
+                                    stagedMedia[key] = target
+                                }
+                                if (entry.size <= 0L) throw IOException("归档中的媒体为空：${meta.displayName}")
+                                payloadSizes[key] = entry.size
+                                val total = metaByKey.size.coerceAtLeast(1)
+                                onProgress(payloadSizes.size, total, "正在校验 ${payloadSizes.size}/$total：${meta.displayName}")
+                            }
+
+                            name.startsWith("thumbs/") && name.endsWith(".jpg") -> {
+                                val key = name.removePrefix("thumbs/").removeSuffix(".jpg")
+                                if (key in stagedMedia) {
+                                    if (key in stagedThumbs) throw IOException("归档包含重复缩略图：$key")
+                                    val target = File(thumbDir, "${UUID.randomUUID()}.thumb.bin")
+                                    createdFiles += target
+                                    target.outputStream().use { out ->
+                                        crypto.encrypt(nonClosingIn, NonClosingOutputStream(out))
+                                    }
+                                    if (entry.size > 0L) stagedThumbs[key] = target
+                                } else {
+                                    drainStream(nonClosingIn)
+                                }
+                            }
+
+                            else -> drainStream(nonClosingIn)
+                        }
+                        zipIn.closeEntry()
+                    }
+                }
+
+                // The ZIP reader stops at the central directory. Authenticate the remaining PTVB frames.
+                drainStream(aeadIn)
+            }
+
+            val manifest = manifestObj ?: throw VaultBadPasswordException("归档缺少清单数据")
+            val missingEntry = metaByKey.entries.firstOrNull { (key, _) -> key !in payloadSizes }
+            if (missingEntry != null) throw IOException("归档缺少媒体：${missingEntry.value.displayName}")
+            val finalTotal = metaByKey.size.coerceAtLeast(1)
+            onProgress(finalTotal, finalTotal, "正在写入数据库与相册关联…")
+            context.ensureActive()
+
+            // Keep the file cleanup in step with Room's commit, even if the caller
+            // is cancelled as withTransaction returns from the transaction dispatcher.
+            return withContext(NonCancellable) {
+                val summary = database.withTransaction {
+                    context.ensureActive()
+                    val existingByHash = mediaDao.allIncludingTrashOnce()
+                        .mapNotNull { media -> media.contentHash?.let { it to media } }.toMap()
+                    val resolvedIdByKey = HashMap<String, Long>()
+                    var importedCount = 0
+                    var mergedCount = 0
+
+                    for ((key, size) in payloadSizes) {
+                        context.ensureActive()
+                        val meta = metaByKey.getValue(key)
+                        val existing = meta.contentHash?.let { existingByHash[it] }?.let { mediaDao.get(it.id) }
+                        if (existing != null) {
+                            val mergedSuppressed = (existing.suppressedTagList() + meta.suppressedTags).distinct()
+                            val mergedTags = ((existing.tagList() + meta.tags).distinct() - mergedSuppressed.toSet())
+                            val now = maxOf(existing.tagsUpdatedAt, meta.tagsUpdatedAt, System.currentTimeMillis())
+                            val currentRefs = mediaDao.getMediaTags(existing.id).associateBy { it.tag }
+                            val currentTags = existing.tagList().toSet()
+                            val refs = mergedTags.map { tag ->
+                                if (tag in meta.manualTags || tag in currentTags && tag !in currentRefs) {
+                                    MediaTagEntity(mediaId = existing.id, tag = tag, confidence = 1f, source = "manual")
+                                } else {
+                                    currentRefs[tag] ?: MediaTagEntity(mediaId = existing.id, tag = tag, source = "auto")
+                                }
+                            }
+                            mediaDao.updateManualTags(
+                                id = existing.id,
+                                tagsJson = tagsToJson(mergedTags),
+                                updatedAt = now,
+                                tagEntities = refs,
+                                suppressedTagsJson = tagsToJson(mergedSuppressed),
+                            )
+                            if (meta.favorite && !existing.favorite) {
+                                mediaDao.setFavoriteWithClock(existing.id, true, now)
+                            }
+                            if (meta.isR18 && !existing.isR18) {
+                                mediaDao.setR18WithClock(existing.id, true, now)
+                            }
+                            if (meta.displayName.isNotBlank() &&
+                                meta.displayName != "restored_media" &&
+                                meta.displayName != existing.displayName &&
+                                meta.tagsUpdatedAt >= existing.tagsUpdatedAt
+                            ) {
+                                mediaDao.updateDisplayName(existing.id, meta.displayName)
+                            }
+                            meta.pcAiFeatures?.let { ai ->
+                                val prevAi = mediaDao.getAiFeature(existing.id)
+                                var mask = (prevAi?.stageMask ?: 0) or 1
+                                val mergedSig = ai.siglipVec ?: prevAi?.siglipVec
+                                if (mergedSig != null) mask = mask or 2
+                                if (meta.tagStatus == "done") mask = mask or 4
+                                mediaDao.upsertAiFeature(
+                                    MediaAiFeatureEntity(
+                                        mediaId = existing.id,
+                                        siglipVec = mergedSig,
+                                        wdJtpSparse = prevAi?.wdJtpSparse,
+                                        blockHash = ai.blockHash ?: prevAi?.blockHash,
+                                        faceCenterX = ai.faceCenterX ?: prevAi?.faceCenterX,
+                                        faceCenterY = ai.faceCenterY ?: prevAi?.faceCenterY,
+                                        faceBoxNorm = ai.faceBoxNorm ?: prevAi?.faceBoxNorm,
+                                        faceCount = maxOf(ai.faceCount, prevAi?.faceCount ?: 0),
+                                        aestheticScore = if (ai.aestheticScore > 0f) ai.aestheticScore else (prevAi?.aestheticScore ?: 0f),
+                                        textRatio = if (ai.textRatio > 0f) ai.textRatio else (prevAi?.textRatio ?: 0f),
+                                        stageMask = mask,
+                                        updatedAt = now,
+                                    ),
+                                )
+                            }
+                            resolvedIdByKey[key] = existing.id
+                            mergedCount++
+                            continue
+                        }
+                        val media = stagedMedia[key]
+                            ?: throw IOException("图库中的「${meta.displayName}」在恢复期间发生变动，请重试")
+                        val thumb = stagedThumbs[key]
+                        val entity = MediaEntity(
+                            displayName = meta.displayName,
+                            mimeType = meta.mimeType,
+                            mediaType = meta.mediaType,
+                            encryptedName = media.name,
+                            encryptedThumbName = thumb?.name,
+                            sizeBytes = size,
+                            width = meta.width,
+                            height = meta.height,
+                            durationMs = meta.durationMs,
+                            takenAt = meta.takenAt,
+                            importedAt = meta.importedAt,
+                            isR18 = meta.isR18,
+                            favorite = meta.favorite,
+                            tagsJson = tagsToJson(meta.tags),
+                            tagStatus = meta.tagStatus,
+                            contentHash = meta.contentHash,
+                            tagsUpdatedAt = meta.tagsUpdatedAt,
+                            trashedAt = meta.trashedAt,
+                            perceptualHash = meta.perceptualHash,
+                            suppressedTagsJson = tagsToJson(meta.suppressedTags),
+                        )
+                        val newId = mediaDao.insert(entity)
+                        if (meta.tags.isNotEmpty()) {
+                            mediaDao.insertMediaTags(
+                                meta.tags.distinct().map { t ->
+                                    MediaTagEntity(mediaId = newId, tag = t, source = if (t in meta.manualTags) "manual" else "auto")
+                                },
+                            )
+                        }
+                        if (meta.pcAiFeatures != null || meta.tagStatus == "done") {
+                            val ai = meta.pcAiFeatures
+                            var mask = 1
+                            if (ai?.siglipVec != null) mask = mask or 2
+                            if (meta.tagStatus == "done") mask = mask or 4
+                            mediaDao.upsertAiFeature(
+                                MediaAiFeatureEntity(
+                                    mediaId = newId,
+                                    siglipVec = ai?.siglipVec,
+                                    blockHash = ai?.blockHash,
+                                    faceCenterX = ai?.faceCenterX,
+                                    faceCenterY = ai?.faceCenterY,
+                                    faceBoxNorm = ai?.faceBoxNorm,
+                                    faceCount = ai?.faceCount ?: 0,
+                                    aestheticScore = ai?.aestheticScore ?: 0f,
+                                    textRatio = ai?.textRatio ?: 0f,
+                                    stageMask = mask,
+                                    updatedAt = System.currentTimeMillis(),
+                                ),
+                            )
+                        }
+                        resolvedIdByKey[key] = newId
+                        retainedFiles += media
+                        if (thumb != null) retainedFiles += thumb
+                        importedCount++
+                    }
+
+                    // Restore regular albums and member links
+                    var restoredAlbums = 0
+                    val albumsArr = manifest.optJSONArray("albums") ?: JSONArray()
+                    val baseAddedAt = System.currentTimeMillis()
+                    for (i in 0 until albumsArr.length()) {
+                        val ao = albumsArr.getJSONObject(i)
+                        val name = ao.optString("name", "").trim()
+                        if (name.isEmpty()) continue
+                        val existingAlbum = albumDao.findByName(name)
+                        val sortMode = ao.optString("sortMode", "natural").ifBlank { "natural" }
+                        val albumId = existingAlbum?.id ?: run {
+                            restoredAlbums++
+                            albumDao.insert(
+                                AlbumEntity(
+                                    name = name,
+                                    createdAt = ao.optLong("createdAt", System.currentTimeMillis()),
+                                    sortMode = sortMode,
+                                ),
+                            )
+                        }
+                        val members = ao.optJSONArray("members") ?: JSONArray()
+                        for (m in 0 until members.length()) {
+                            val memberKey = members.optString(m)
+                            val targetMediaId = resolvedIdByKey[memberKey] ?: continue
+                            albumDao.link(
+                                AlbumMediaCrossRef(
+                                    albumId = albumId,
+                                    mediaId = targetMediaId,
+                                    addedAt = baseAddedAt + m,
+                                ),
+                            )
+                        }
+                        val coverKey = ao.optString("coverEntryKey", "")
+                        if (coverKey.isNotEmpty() && existingAlbum?.coverMediaId == null) {
+                            resolvedIdByKey[coverKey]?.let { coverId ->
+                                albumDao.setAlbumCover(albumId, coverId)
+                            }
+                        }
+                    }
+
+                    // Restore Smart Dynamic Collections
+                    var restoredSmart = 0
+                    val smartArr = manifest.optJSONArray("smartAlbums") ?: JSONArray()
+                    for (i in 0 until smartArr.length()) {
+                        val so = smartArr.getJSONObject(i)
+                        val name = so.optString("name", "").trim()
+                        val filterJson = so.optString("filterJson", "").trim()
+                        if (name.isEmpty() || filterJson.isEmpty()) continue
+                        if (albumDao.findSmartByName(name) == null) {
+                            albumDao.insertSmart(
+                                SmartAlbumEntity(
+                                    name = name,
+                                    filterJson = filterJson,
+                                    createdAt = so.optLong("createdAt", System.currentTimeMillis()),
+                                ),
+                            )
+                            restoredSmart++
+                        }
+                    }
+
+                    // Extract favoriteTags & tagThresholds
+                    val favSet = LinkedHashSet<String>()
+                    val favArr = manifest.optJSONArray("favoriteTags") ?: JSONArray()
+                    for (i in 0 until favArr.length()) {
+                        val t = favArr.optString(i).trim()
+                        if (t.isNotEmpty()) favSet += t
+                    }
+                    val thresholds = LinkedHashMap<String, Float>()
+                    val threshObj = manifest.optJSONObject("tagThresholds")
+                    if (threshObj != null) {
+                        val iter = threshObj.keys()
+                        while (iter.hasNext()) {
+                            val k = iter.next()
+                            val v = threshObj.optDouble(k, Double.NaN)
+                            if (!v.isNaN() && v in 0.10..0.95) {
+                                thresholds[k] = v.toFloat()
+                            }
+                        }
+                    }
+
+                    context.ensureActive()
+                    VaultArchiveRestoreSummary(
+                        importedMedia = importedCount,
+                        mergedExistingMedia = mergedCount,
+                        restoredAlbums = restoredAlbums,
+                        restoredSmartAlbums = restoredSmart,
+                        restoredFavoriteTags = favSet,
+                        restoredThresholds = thresholds,
+                    )
+                }
+                dbCommitted = true
+                summary
+            }
+        } finally {
+            createdFiles.forEach { file ->
+                if (!dbCommitted || file !in retainedFiles) runCatching { file.delete() }
+            }
+        }
+    }
+
+    private fun drainStream(input: InputStream) {
+        val buf = ByteArray(16 * 1024)
+        while (input.read(buf) >= 0) {
+            // discard
+        }
+    }
+
+    private fun deriveKey(password: String, salt: ByteArray, iterations: Int): SecretKey {
+        val spec = PBEKeySpec(password.toCharArray(), salt, iterations, 256)
+        return try {
+            val raw = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                .generateSecret(spec)
+                .encoded
+            SecretKeySpec(raw, "AES")
+        } finally {
+            spec.clearPassword()
+        }
+    }
+
+    private fun buildAad(chunkIndex: Long, plainLen: Int): ByteArray =
+        ByteBuffer.allocate(16)
+            .put(MAGIC)
+            .putLong(chunkIndex)
+            .putInt(plainLen)
+            .array()
+
+    private class NonClosingOutputStream(out: OutputStream) : FilterOutputStream(out) {
+        override fun write(b: ByteArray, off: Int, len: Int) = out.write(b, off, len)
+        override fun close() = out.flush()
+    }
+
+    private class NonClosingInputStream(input: InputStream) : FilterInputStream(input) {
+        override fun close() = Unit
+    }
+
+    private class AeadArchiveOutputStream(
+        rawOut: OutputStream,
+        private val key: SecretKey,
+        salt: ByteArray,
+        iterations: Int,
+        private val random: SecureRandom,
+        private val checkActive: () -> Unit,
+    ) : OutputStream() {
+        private val out = DataOutputStream(BufferedOutputStream(rawOut, 64 * 1024))
+        private val buffer = ByteArray(CHUNK_SIZE)
+        private var buffered = 0
+        private var chunkIndex = 0L
+        private var finished = false
+
+        init {
+            out.write(MAGIC)
+            out.writeByte(FORMAT_VERSION.toInt())
+            out.writeInt(iterations)
+            out.write(salt)
+            out.writeInt(CHUNK_SIZE)
+        }
+
+        override fun write(b: Int) {
+            buffer[buffered++] = b.toByte()
+            if (buffered == buffer.size) flushChunk()
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            var cursor = off
+            var remaining = len
+            while (remaining > 0) {
+                val space = buffer.size - buffered
+                val toCopy = minOf(space, remaining)
+                System.arraycopy(b, cursor, buffer, buffered, toCopy)
+                buffered += toCopy
+                cursor += toCopy
+                remaining -= toCopy
+                if (buffered == buffer.size) flushChunk()
+            }
+        }
+
+        private fun flushChunk() {
+            if (buffered <= 0) return
+            writeEncryptedFrame(buffer, buffered)
+            buffered = 0
+        }
+
+        private fun writeEncryptedFrame(src: ByteArray, plainLen: Int) {
+            checkActive()
+            val iv = ByteArray(IV_BYTES).also { random.nextBytes(it) }
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+            cipher.updateAAD(buildAad(chunkIndex, plainLen))
+            val ciphertext = cipher.doFinal(src, 0, plainLen)
+            out.writeInt(plainLen)
+            out.write(iv)
+            out.write(ciphertext)
+            chunkIndex++
+        }
+
+        fun finishArchive() {
+            if (finished) return
+            flushChunk()
+            // Write 0-byte authenticated EOF sentinel
+            writeEncryptedFrame(ByteArray(0), 0)
+            out.flush()
+            finished = true
+        }
+
+        override fun flush() {
+            out.flush()
+        }
+    }
+
+    private class AeadArchiveInputStream(
+        rawIn: InputStream,
+        password: String,
+        private val checkActive: () -> Unit,
+    ) : InputStream() {
+        private val source = DataInputStream(BufferedInputStream(rawIn, 64 * 1024))
+        private val key: SecretKey
+        private val maxChunkSize: Int
+        private var currentPlain: ByteArray = ByteArray(0)
+        private var pos = 0
+        private var limit = 0
+        private var chunkIndex = 0L
+        private var eofReached = false
+
+        init {
+            val magic = ByteArray(4)
+            readExact(source, magic)
+            if (!magic.contentEquals(MAGIC)) {
+                throw VaultBadPasswordException("不是有效的 .ptvault 归档文件，请确认在 Download/PicTagUSB 或导出目录选择了正确的备份包")
+            }
+            val version = source.readByte()
+            if (version != FORMAT_VERSION) {
+                throw VaultBadPasswordException("不支持的归档版本：$version")
+            }
+            val iterations = source.readInt()
+            if (iterations !in 1_000..1_000_000) {
+                throw VaultBadPasswordException("归档密钥参数异常")
+            }
+            val salt = ByteArray(SALT_BYTES)
+            readExact(source, salt)
+            maxChunkSize = source.readInt()
+            if (maxChunkSize !in MIN_CHUNK_SIZE..MAX_CHUNK_SIZE) {
+                throw VaultBadPasswordException("归档分块大小异常")
+            }
+            key = deriveKey(password, salt, iterations)
+        }
+
+        override fun read(): Int {
+            if (pos >= limit && !refill()) return -1
+            return currentPlain[pos++].toInt() and 0xFF
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
+            if (pos >= limit && !refill()) return -1
+            val count = minOf(len, limit - pos)
+            System.arraycopy(currentPlain, pos, b, off, count)
+            pos += count
+            return count
+        }
+
+        private fun refill(): Boolean {
+            if (eofReached) return false
+            checkActive()
+            val plainLen = try {
+                source.readInt()
+            } catch (_: EOFException) {
+                throw VaultBadPasswordException("归档文件不完整或意外截断")
+            }
+            if (plainLen < 0 || plainLen > maxChunkSize) {
+                throw VaultBadPasswordException("归档数据块长度无效")
+            }
+            val iv = ByteArray(IV_BYTES)
+            readExact(source, iv)
+            val cipherBytes = ByteArray(plainLen + GCM_TAG_BYTES)
+            readExact(source, cipherBytes)
+            val plain = try {
+                val cipher = Cipher.getInstance(TRANSFORMATION)
+                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+                cipher.updateAAD(buildAad(chunkIndex, plainLen))
+                cipher.doFinal(cipherBytes)
+            } catch (_: AEADBadTagException) {
+                throw VaultBadPasswordException("归档密码不正确，请核对后重试")
+            } catch (e: Exception) {
+                throw VaultBadPasswordException("解密归档失败，请检查密码或文件完整性：${e.message ?: "密码错误"}")
+            }
+            chunkIndex++
+            if (plainLen == 0) {
+                eofReached = true
+                return false
+            }
+            currentPlain = plain
+            pos = 0
+            limit = plain.size
+            return true
+        }
+
+        private fun readExact(input: DataInputStream, dst: ByteArray) {
+            try {
+                input.readFully(dst)
+            } catch (_: EOFException) {
+                throw VaultBadPasswordException("归档文件已损坏或被截断")
+            }
+        }
+    }
+}

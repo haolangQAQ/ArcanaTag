@@ -1,0 +1,4433 @@
+package com.pictag.app.data
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.Build
+import android.os.SystemClock
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.util.LruCache
+import android.webkit.MimeTypeMap
+import androidx.documentfile.provider.DocumentFile
+import com.pictag.app.AppLogger
+import androidx.paging.Pager
+import androidx.paging.PagingConfig
+import androidx.paging.PagingData
+import androidx.room.withTransaction
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import java.io.Closeable
+import java.io.File
+import java.io.FilterInputStream
+import java.io.FilterOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.DigestInputStream
+import java.security.DigestOutputStream
+import java.security.MessageDigest
+import java.util.UUID
+import org.json.JSONObject
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
+import kotlin.math.ln
+import kotlin.math.sqrt
+
+data class ImportProgress(
+    val current: Int,
+    val total: Int,
+    val fileName: String,
+    val fraction: Float,
+    val phase: String = "importing",
+)
+
+data class ImportResult(
+    val imported: Int,
+    val failed: Int,
+    val errors: List<String>,
+    val successUris: List<Uri>,
+    val skippedDuplicates: Int = 0,
+    val skippedUnsupported: Int = 0,
+    val importedIds: List<Long> = emptyList(),
+    val safeToDeleteUris: List<Uri> = emptyList(),
+)
+
+sealed class PlaybackVideoSource : Closeable {
+    class StreamingPtG3(val file: File, val crypto: CryptoManager) : PlaybackVideoSource() {
+        override fun close() = Unit
+    }
+
+    class ExternalUri(val uri: Uri) : PlaybackVideoSource() {
+        override fun close() = Unit
+    }
+
+    class TempFile(val file: File) : PlaybackVideoSource() {
+        override fun close() {
+            runCatching { file.delete() }
+        }
+    }
+}
+
+data class ExportBatchResult(
+    val exported: Int,
+    val failed: Int,
+    val errors: List<String>,
+)
+
+data class TaggingProgress(
+    val processed: Int,
+    val total: Int,
+    val fileName: String,
+    val fraction: Float,
+    val phase: String = "tagging",
+    val etaMs: Long? = null,
+    val stage: String = "",
+)
+
+data class TaggingFailureItem(
+    val fileName: String,
+    val reason: String,
+)
+
+data class TaggingSummary(
+    val tagged: Int,
+    val failed: Int,
+    val errors: List<String>,
+    val memoryDowngraded: Boolean = false,
+    val cancelled: Boolean = false,
+    val failures: List<TaggingFailureItem> = emptyList(),
+    /**
+     * 本次真正入队的 mediaId（= 调用方给的目标 id ∩ 未打标）。
+     * 导入链路用它自证“只打了新图”，单测也断言这个集合。
+     */
+    val enqueuedIds: List<Long> = emptyList(),
+)
+
+data class EncryptionOptimizationResult(
+    val migrated: Int,
+    val failed: Int,
+)
+
+data class StorageSlimResult(
+    val processed: Int,
+    val converted: Int,
+    val bytesSaved: Long,
+)
+
+data class StorageSlimPreview(
+    val thumbCandidates: Int = 0,
+    val largePngCount: Int = 0,
+    val largePngBytes: Long = 0L,
+)
+
+data class SemanticSearchHit(
+    val item: MediaItem,
+    val score: Float,
+)
+
+class TaggingTimeoutException(
+    val itemName: String,
+    val idleMs: Long,
+) : Exception("「$itemName」处理超过 ${idleMs / 1000} 秒仍未完成，已中断")
+
+data class SimilarMediaMatch(
+    val entity: MediaEntity,
+    val distance: Int,
+    val similarityPercent: Int,
+)
+
+data class DuplicateScanGroup(
+    val isExact: Boolean,
+    val similarityPercent: Int,
+    val items: List<MediaEntity>,
+)
+
+data class TagRefinementSummary(
+    val updatedCount: Int,
+    val addedTagsCount: Int,
+    val removedTagsCount: Int,
+)
+
+enum class CropSaveMode {
+    SAVE_AS_NEW,
+    OVERWRITE,
+}
+
+data class CropNormalizedRect(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+)
+
+class MediaRepository(
+    context: Context,
+    private val database: AppDatabase,
+    private val crypto: CryptoManager,
+    private val autoTagger: AutoTagger,
+) {
+    private val mediaDao = database.mediaDao()
+    private val albumDao = database.albumDao()
+    private val appContext = context.applicationContext
+    private val resolver = appContext.contentResolver
+    private val mediaDir = File(appContext.filesDir, "media").apply { mkdirs() }
+    private val thumbDir = File(appContext.filesDir, "thumbs").apply { mkdirs() }
+
+    private val thumbCache = object : LruCache<String, Bitmap>(
+        (Runtime.getRuntime().maxMemory() / 8).toInt().coerceAtLeast(8 * 1024 * 1024),
+    ) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
+
+    private val fullImageCache = object : LruCache<String, Bitmap>(
+        (Runtime.getRuntime().maxMemory() / 8).toInt().coerceAtLeast(12 * 1024 * 1024),
+    ) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
+
+    // Fast scrolling otherwise starts dozens of decrypt/decode jobs at once,
+    // which is both janky and a common source of temporary OOMs.
+    private val thumbLoads = Semaphore(4)
+    private val fullImageLoads = Semaphore(2)
+    private val migrationMutex = Mutex()
+
+    private data class SeriesCacheEntry(
+        val signatureKey: String,
+        val candidates: List<SeriesClusterCandidate>,
+    )
+
+    @Volatile
+    private var cachedSeriesResult: SeriesCacheEntry? = null
+
+    @Volatile
+    private var cachedSiglipVectors: Map<Long, ByteArray>? = null
+
+    fun invalidateSeriesCache() {
+        cachedSeriesResult = null
+    }
+
+    private fun invalidateAiCaches() {
+        cachedSeriesResult = null
+        cachedSiglipVectors = null
+    }
+
+    @Volatile
+    var taggingPaused: Boolean = false
+
+    @Volatile
+    var taggingCancelled: Boolean = false
+
+    private suspend fun awaitTaggingUnpaused(): Boolean {
+        while (taggingPaused && !taggingCancelled) {
+            delay(150)
+        }
+        return !taggingCancelled
+    }
+
+    /**
+     * 读取系统热状态并换算成「图间喘息间隔」。API < 29 或读不到时返回 null（不节流）。
+     */
+    private fun thermalGapMs(): Long? = runCatching {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) return null
+        val pm = appContext.getSystemService(android.content.Context.POWER_SERVICE)
+            as? android.os.PowerManager ?: return null
+        val status = pm.currentThermalStatus
+        val gap = ThermalThrottle.gapMsFor(status)
+        if (gap > 0L) {
+            AppLogger.i("Thermal", "thermalStatus=$status 插入 ${gap}ms 喘息间隔")
+        }
+        gap.takeIf { it > 0L }
+    }.getOrNull()
+
+    private fun humanizeTaggingError(error: Throwable): String {        val raw = error.message.orEmpty()
+        val lower = raw.lowercase()
+        return when {
+            error is SecurityException ||
+                "could not access" in lower ||
+                "enoent" in lower ||
+                "permission denial" in lower ||
+                error is java.io.FileNotFoundException ->
+                "无法读取外部原文件（文件已被移动、删除，或系统临时访问权限已失效）"
+            error is OutOfMemoryError ->
+                "处理该文件时手机可用内存不足，建议先关闭后台大型应用后重试"
+            "无法解码" in raw || "decode" in lower || "codec" in lower || "extractor" in lower ->
+                "文件格式损坏或当前设备不支持该编码"
+            "timeout" in lower || error is TaggingTimeoutException ->
+                "单项处理耗时过长，已自动跳过"
+            raw.contains("content://") ->
+                "无法读取所选媒体文件，请重新导入后重试"
+            raw.isNotBlank() -> raw.take(120)
+            else -> "处理失败（${error.javaClass.simpleName}）"
+        }
+    }
+
+    val allMedia: Flow<List<MediaEntity>> = mediaDao.observeAll()
+    val favorites: Flow<List<MediaEntity>> = mediaDao.observeFavorites()
+    val trashedMedia: Flow<List<MediaEntity>> = mediaDao.observeTrash()
+    val albums: Flow<List<AlbumWithItems>> = albumDao.observeAlbums()
+    val smartAlbums: Flow<List<SmartAlbum>> = albumDao.observeSmartAlbums().map { list ->
+        list.map { row ->
+            SmartAlbum(
+                id = row.id,
+                name = row.name,
+                filter = MediaFilterState.fromJson(row.filterJson),
+                createdAt = row.createdAt,
+            )
+        }
+    }
+    val tagCounts: Flow<Map<String, Int>> = mediaDao.observeTagCounts().map { rows ->
+        rows.associate { it.tag to it.count }
+    }
+    val aiFeatureSummaries: Flow<Map<Long, AiFeatureSummary>> =
+        mediaDao.observeAiFeatureSummaries().map { rows -> rows.associateBy { it.mediaId } }
+    val favoriteCount: Flow<Int> = mediaDao.observeFavoriteCount()
+    val vaultStats: Flow<VaultStats> = mediaDao.observeVaultStats()
+
+    fun pagedMedia(filter: MediaFilterState): Flow<PagingData<MediaEntity>> = Pager(
+        config = PagingConfig(
+            pageSize = 60,
+            prefetchDistance = 30,
+            initialLoadSize = 120,
+            enablePlaceholders = true,
+        ),
+        pagingSourceFactory = {
+            mediaDao.pagedFiltered(MediaQueryBuilder.buildPagedQuery(filter))
+        },
+    ).flow
+
+    fun observeFilteredCount(filter: MediaFilterState): Flow<Int> =
+        mediaDao.observeFilteredCount(MediaQueryBuilder.buildCountQuery(filter))
+
+    fun observeFilteredPreview(filter: MediaFilterState, limit: Int = 4): Flow<List<MediaEntity>> =
+        mediaDao.observeFilteredPreview(MediaQueryBuilder.buildPreviewQuery(filter, limit))
+
+    suspend fun filteredIds(filter: MediaFilterState): List<Long> = withContext(Dispatchers.IO) {
+        mediaDao.filteredIds(MediaQueryBuilder.buildIdsQuery(filter))
+    }
+
+    suspend fun loadItemsByIds(ids: List<Long>): List<MediaItem> = withContext(Dispatchers.IO) {
+        ids.mapNotNull { mediaDao.get(it)?.toUi() }
+    }
+
+    fun observeMedia(id: Long): Flow<MediaEntity?> = mediaDao.observe(id)
+
+    /**
+     * P0 #1/#6/#14：单一串行导入（文件加密写入并发固定为 1），支持暂停/取消、去重预筛，
+     * 以及每落库 [ImportCoordinator.TAGGING_BATCH_SIZE] 张就把 mediaId 推给打标队列。
+     * 新增参数都有默认值，老的调用方与单测不受影响。
+     */
+    suspend fun importUris(
+        uris: List<Uri>,
+        options: TaggingOptions = TaggingOptions(),
+        isPaused: () -> Boolean = { false },
+        onBatchImported: (List<Long>) -> Unit = {},
+        shouldImport: suspend (Uri, String) -> Boolean = { _, _ -> true },
+        onProgress: (ImportProgress) -> Unit,
+    ): ImportResult = withContext(Dispatchers.IO) {
+        var imported = 0
+        var failed = 0
+        var skippedDuplicates = 0
+        var skippedUnsupported = 0
+        val errors = mutableListOf<String>()
+        val successUris = mutableListOf<Uri>()
+        val importedIds = mutableListOf<Long>()
+        val safeToDeleteUris = mutableListOf<Uri>()
+        val pendingTagBatch = ArrayList<Long>(ImportCoordinator.TAGGING_BATCH_SIZE)
+        val removeSource = options.storageMode != ImportStorageMode.LINK_EXTERNAL &&
+            (options.storageMode == ImportStorageMode.MOVE_ENCRYPTED || options.moveOriginals)
+        val total = uris.size
+        val startedAt = SystemClock.elapsedRealtime()
+        AppLogger.import("start", "count=$total mode=${options.storageMode}")
+
+        fun drainBatch() {
+            if (pendingTagBatch.isEmpty()) return
+            onBatchImported(pendingTagBatch.toList())
+            pendingTagBatch.clear()
+        }
+
+        try {
+            uris.forEachIndexed { index, uri ->
+                currentCoroutineContext().ensureActive()
+                // 暂停只发生在两张之间：当前这张要么已写完，要么还没开始，绝不会写一半。
+                while (isPaused()) {
+                    currentCoroutineContext().ensureActive()
+                    delay(100)
+                }
+                val displayName = queryString(uri, OpenableColumns.DISPLAY_NAME)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: (if (uri.scheme == "file") uri.path?.let { File(it).name } else null)
+                        ?.takeIf { it.isNotBlank() }
+                    ?: uri.lastPathSegment
+                        ?.substringAfterLast('/')
+                        ?.substringAfterLast('\\')
+                        ?.takeIf { it.isNotBlank() }
+                    ?: "导入文件_${index + 1}"
+                try {
+                    if (!shouldImport(uri, displayName)) {
+                        skippedDuplicates++
+                        // 严禁逐张写 skip 日志：大批量导入会瞬间刷爆 3 MiB 日志，
+                        // 把真正的报错冲掉。批次结束只写一条汇总。
+                        onProgress(
+                            ImportProgress(index + 1, total, displayName, (index + 1f) / total)
+                        )
+                        return@forEachIndexed
+                    }
+                    onProgress(ImportProgress(index, total, displayName, index.toFloat() / total))
+                    when (
+                        val outcome = importOne(uri, displayName, options) { localFraction ->
+                            onProgress(
+                                ImportProgress(
+                                    current = index,
+                                    total = total,
+                                    fileName = displayName,
+                                    fraction = (index + localFraction) / total,
+                                ),
+                            )
+                        }
+                    ) {
+                        is ImportOneOutcome.Inserted -> {
+                            val newId = commitImportedMedia(outcome, removeSource)
+                            imported++
+                            successUris += uri
+                            importedIds += newId
+                            pendingTagBatch += newId
+                            if (pendingTagBatch.size >= ImportCoordinator.TAGGING_BATCH_SIZE) drainBatch()
+                            if (removeSource) safeToDeleteUris += uri
+                        }
+                        is ImportOneOutcome.RestoredFromTrash -> {
+                            imported++
+                            successUris += uri
+                            if (outcome.needsTagging) {
+                                importedIds += outcome.mediaId
+                                pendingTagBatch += outcome.mediaId
+                                if (pendingTagBatch.size >= ImportCoordinator.TAGGING_BATCH_SIZE) drainBatch()
+                            }
+                        }
+                        ImportOneOutcome.SkippedDuplicate -> {
+                            skippedDuplicates++
+                            // 同上：只计数，不逐条写日志。
+                        }
+                        ImportOneOutcome.SkippedUnsupported -> {
+                            skippedUnsupported++
+                        }
+                    }
+                    onProgress(
+                        ImportProgress(
+                            current = index + 1,
+                            total = total,
+                            fileName = displayName,
+                            fraction = (index + 1f) / total,
+                        ),
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    // 单张失败必须隔离：解码 OOM / 损坏文件抛的是 Error，
+                    // 用 Exception 接不住会直接把整个进程带走。
+                    failed++
+                    errors += "$displayName: ${e.message ?: e.javaClass.simpleName}"
+                    AppLogger.import("error", "index=$index name=$displayName", e)
+                }
+            }
+            drainBatch()
+            AppLogger.import(
+                "done",
+                "imported=$imported skipped=$skippedDuplicates unsupported=$skippedUnsupported " +
+                    "failed=$failed elapsed=${SystemClock.elapsedRealtime() - startedAt}ms",
+            )
+        } catch (e: CancellationException) {
+            drainBatch()
+            AppLogger.import(
+                "cancel",
+                "imported=$imported elapsed=${SystemClock.elapsedRealtime() - startedAt}ms",
+            )
+            throw e
+        }
+        if (imported > 0) invalidateAiCaches()
+        ImportResult(imported, failed, errors, successUris, skippedDuplicates, skippedUnsupported, importedIds, safeToDeleteUris)
+    }
+
+    /**
+     * P0 #6 去重预筛用的轻量索引：sourceUri 或「文件名 + 文件大小」。
+     * 只查数据库，不读文件内容，几千张也能在 IO 线程瞬间完成。
+     */
+    suspend fun existingImportKeys(): Set<String> = withContext(Dispatchers.IO) {
+        val keys = HashSet<String>()
+        mediaDao.allOnce().forEach { entity ->
+            entity.sourceUri?.takeIf { it.isNotBlank() }?.let { keys += "uri:$it" }
+            if (entity.displayName.isNotBlank() && entity.sizeBytes > 0) {
+                keys += "meta:${entity.displayName.lowercase()}|${entity.sizeBytes}"
+            }
+        }
+        keys
+    }
+
+    /** 候选文件的预筛 key；读不到大小时返回 null，交由深层 contentHash 去重兜底。 */
+    suspend fun candidateImportKey(uri: Uri, displayName: String): String? = withContext(Dispatchers.IO) {
+        val size = queryLong(uri, OpenableColumns.SIZE)
+            ?: if (uri.scheme == "file") {
+                uri.path?.let { File(it).takeIf(File::exists)?.length()?.takeIf { l -> l > 0L } }
+            } else {
+                null
+            }
+        size?.let { "meta:${displayName.lowercase()}|$it" }
+    }
+
+    private sealed interface ImportOneOutcome {
+        data class Inserted(val entity: MediaEntity, val replacedTrashId: Long? = null) : ImportOneOutcome
+        data class RestoredFromTrash(val mediaId: Long, val needsTagging: Boolean) : ImportOneOutcome
+        data object SkippedDuplicate : ImportOneOutcome
+        data object SkippedUnsupported : ImportOneOutcome
+    }
+
+    private suspend fun commitImportedMedia(outcome: ImportOneOutcome.Inserted, verifyBeforeDeleting: Boolean): Long {
+        val entity = outcome.entity
+        var replaced: MediaEntity? = null
+        val id = try {
+            if (verifyBeforeDeleting) {
+                check(entity.encryptedName.isNotBlank() && entity.sizeBytes > 0) { "加密副本为空，已保留原文件" }
+                val context = currentCoroutineContext()
+                var decodedSize = 0L
+                File(mediaDir, entity.encryptedName).inputStream().use { input ->
+                    crypto.decrypt(input, object : OutputStream() {
+                        override fun write(b: Int) { decodedSize++ }
+                        override fun write(b: ByteArray, off: Int, len: Int) { decodedSize += len }
+                    }) { context.ensureActive() }
+                }
+                check(decodedSize == entity.sizeBytes) { "加密副本校验失败，已保留原文件" }
+            }
+            currentCoroutineContext().ensureActive()
+            withContext(NonCancellable) {
+                database.withTransaction {
+                    val previous = outcome.replacedTrashId?.let { mediaDao.get(it) }
+                    if (previous == null || previous.trashedAt == 0L) {
+                        mediaDao.insert(entity)
+                    } else {
+                        mediaDao.update(previous.copy(
+                            mimeType = entity.mimeType,
+                            mediaType = entity.mediaType,
+                            encryptedName = entity.encryptedName,
+                            encryptedThumbName = entity.encryptedThumbName ?: previous.encryptedThumbName,
+                            sizeBytes = entity.sizeBytes,
+                            width = entity.width,
+                            height = entity.height,
+                            durationMs = entity.durationMs,
+                            perceptualHash = entity.perceptualHash ?: previous.perceptualHash,
+                            sourceUri = null,
+                            trashedAt = 0L,
+                        ))
+                        replaced = previous
+                        previous.id
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            entity.encryptedName.takeIf { it.isNotBlank() }?.let { File(mediaDir, it).delete() }
+            entity.encryptedThumbName?.let { File(thumbDir, it).delete() }
+            throw e
+        }
+        replaced?.encryptedName?.takeIf { it.isNotBlank() }?.let { File(mediaDir, it).delete() }
+        if (entity.encryptedThumbName != null) {
+            replaced?.encryptedThumbName?.let { File(thumbDir, it).delete() }
+        }
+        return id
+    }
+
+    private suspend fun importOne(
+        uri: Uri,
+        displayName: String,
+        options: TaggingOptions,
+        onFileProgress: (Float) -> Unit,
+    ): ImportOneOutcome {
+        val explicitMime = resolver.getType(uri)
+        var category = MediaFormatClassifier.classify(explicitMime, displayName)
+        var sniffedMime: String? = null
+        if (category == ImportMediaCategory.OTHER) {
+            val sniffed = runCatching {
+                resolver.openInputStream(uri)?.use { sniffMediaMagic(it) }
+            }.getOrNull()
+            if (sniffed != null) {
+                category = sniffed.first
+                sniffedMime = sniffed.second
+            }
+        }
+        if (category == ImportMediaCategory.OTHER) {
+            return ImportOneOutcome.SkippedUnsupported
+        }
+        val rawMime = when (category) {
+            ImportMediaCategory.IMAGE_GIF -> "image/gif"
+            ImportMediaCategory.VIDEO -> sniffedMime
+                ?: explicitMime?.takeIf { it.startsWith("video/", ignoreCase = true) }
+                ?: mimeFromName(displayName).takeIf { it.startsWith("video/", ignoreCase = true) }
+                ?: "video/mp4"
+            ImportMediaCategory.IMAGE_STATIC -> sniffedMime
+                ?: explicitMime?.takeIf { it.startsWith("image/", ignoreCase = true) && it != "image/svg+xml" }
+                ?: mimeFromName(displayName).takeIf { it.startsWith("image/", ignoreCase = true) }
+                ?: "image/jpeg"
+            ImportMediaCategory.OTHER -> return ImportOneOutcome.SkippedUnsupported
+        }
+        val mediaType = if (category == ImportMediaCategory.VIDEO) "video" else "image"
+        val size = queryLong(uri, OpenableColumns.SIZE) ?: -1L
+        val takenAt = queryLong(uri, MediaStore.MediaColumns.DATE_TAKEN)?.takeIf { it > 0 }
+            ?: queryLong(uri, MediaStore.MediaColumns.DATE_MODIFIED)
+                ?.takeIf { it > 0 }
+                ?.times(1000)
+            ?: System.currentTimeMillis()
+        val linkExternal = options.storageMode == ImportStorageMode.LINK_EXTERNAL
+        val removeSource = options.storageMode == ImportStorageMode.MOVE_ENCRYPTED || options.moveOriginals
+
+        if (linkExternal) {
+            if (mediaDao.findBySourceUri(uri.toString()) != null) {
+                return ImportOneOutcome.SkippedDuplicate
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
+            var readTotal = 0L
+            resolver.openInputStream(uri)?.use { input ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buf)
+                    if (read < 0) break
+                    digest.update(buf, 0, read)
+                    readTotal += read
+                    if (size > 0) onFileProgress((readTotal.toFloat() / size * 0.85f).coerceIn(0f, 0.85f))
+                }
+            } ?: throw IllegalStateException("无法读取来源文件")
+            val contentHash = digest.digest().toHex()
+
+            if (mediaDao.findByHash(contentHash) != null) {
+                return ImportOneOutcome.SkippedDuplicate
+            }
+            val trashed = mediaDao.findTrashedByHash(contentHash)
+            if (trashed != null) {
+                if (isBackingReadable(trashed)) {
+                    mediaDao.restoreFromTrash(listOf(trashed.id))
+                    return ImportOneOutcome.RestoredFromTrash(
+                        mediaId = trashed.id,
+                        needsTagging = trashed.tagStatus == "pending" || trashed.tagsJson == "[]",
+                    )
+                } else {
+                    permanentlyDelete(listOf(trashed.id))
+                }
+            }
+
+            val uuid = UUID.randomUUID().toString()
+            val thumbName = "$uuid.thumb.bin"
+            val thumbFile = File(thumbDir, thumbName)
+            var width = 0
+            var height = 0
+            var durationMs: Long? = null
+            var perceptualHash: String? = null
+            try {
+                val thumbBytes = buildThumbBytes(
+                    uri = uri,
+                    mediaType = mediaType,
+                    onImageMeta = { w, h, ph ->
+                        width = w
+                        height = h
+                        perceptualHash = ph
+                    },
+                    onVideoMeta = { w, h, d, ph ->
+                        width = w
+                        height = h
+                        durationMs = d
+                        perceptualHash = ph
+                    },
+                )
+                val encryptedThumbName = if (thumbBytes != null) {
+                    thumbFile.writeBytes(crypto.encryptBytes(thumbBytes))
+                    thumbName
+                } else {
+                    thumbFile.delete()
+                    null
+                }
+                return ImportOneOutcome.Inserted(
+                    MediaEntity(
+                        displayName = displayName,
+                        mimeType = rawMime,
+                        mediaType = mediaType,
+                        encryptedName = "",
+                        encryptedThumbName = encryptedThumbName,
+                        sizeBytes = if (size > 0) size else readTotal,
+                        width = width,
+                        height = height,
+                        durationMs = durationMs,
+                        takenAt = takenAt,
+                        importedAt = System.currentTimeMillis(),
+                        isR18 = false,
+                        favorite = false,
+                        tagsJson = "[]",
+                        tagStatus = "pending",
+                        contentHash = contentHash,
+                        tagsUpdatedAt = 0,
+                        perceptualHash = perceptualHash,
+                        sourceUri = uri.toString(),
+                    ),
+                )
+            } catch (e: Exception) {
+                thumbFile.delete()
+                throw e
+            }
+        }
+
+        val uuid = UUID.randomUUID().toString()
+        val encryptedName = "$uuid.bin"
+        val thumbName = "$uuid.thumb.bin"
+        val encryptedFile = File(mediaDir, encryptedName)
+        val thumbFile = File(thumbDir, thumbName)
+        var finalMime = rawMime
+        var storedSize = size
+        var width = 0
+        var height = 0
+        var durationMs: Long? = null
+        val digest = MessageDigest.getInstance("SHA-256")
+        val tempOrig = if (
+            options.compressImages &&
+            mediaType == "image" &&
+            !rawMime.equals("image/gif", ignoreCase = true)
+        ) {
+            File(appContext.cacheDir, "imp_orig_$uuid.tmp")
+        } else {
+            null
+        }
+        val tempWebp = if (tempOrig != null) File(appContext.cacheDir, "imp_webp_$uuid.webp") else null
+
+        try {
+            if (tempOrig != null && tempWebp != null) {
+                var writtenOrig = 0L
+                resolver.openInputStream(uri)?.use { input ->
+                    tempOrig.outputStream().use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read < 0) break
+                            digest.update(buf, 0, read)
+                            out.write(buf, 0, read)
+                            writtenOrig += read
+                            if (size > 0) onFileProgress((writtenOrig.toFloat() / size * 0.6f).coerceIn(0f, 0.6f))
+                        }
+                    }
+                } ?: throw IllegalStateException("无法读取来源文件")
+                val contentHash = digest.digest().toHex()
+
+                if (mediaDao.findByHash(contentHash) != null) {
+                    return ImportOneOutcome.SkippedDuplicate
+                }
+                val trashed = mediaDao.findTrashedByHash(contentHash)
+                if (trashed != null && !removeSource && !trashed.isExternalLink && isBackingReadable(trashed)) {
+                    mediaDao.restoreFromTrash(listOf(trashed.id))
+                    return ImportOneOutcome.RestoredFromTrash(
+                        mediaId = trashed.id,
+                        needsTagging = trashed.tagStatus == "pending" || trashed.tagsJson == "[]",
+                    )
+                }
+
+                val compressedOk = tryCompressImageToWebp(tempOrig, tempWebp) &&
+                    tempWebp.length() in 1L until tempOrig.length()
+                onFileProgress(0.65f)
+                val sourceForEncrypt = if (compressedOk) {
+                    finalMime = "image/webp"
+                    storedSize = tempWebp.length()
+                    tempWebp
+                } else {
+                    storedSize = tempOrig.length()
+                    tempOrig
+                }
+                sourceForEncrypt.inputStream().use { input ->
+                    encryptedFile.outputStream().use { raw ->
+                        val totalEnc = sourceForEncrypt.length().coerceAtLeast(1L)
+                        val counting = CountingOutputStream(raw, totalEnc) { w ->
+                            onFileProgress((0.65f + (w.toFloat() / totalEnc) * 0.25f).coerceIn(0.65f, 0.90f))
+                        }
+                        crypto.encrypt(input, counting)
+                    }
+                }
+                var perceptualHash: String? = null
+                val thumbBytes = decodeImageThumbnail(sourceForEncrypt)?.let { pair ->
+                    width = pair.width
+                    height = pair.height
+                    perceptualHash = runCatching { PerceptualHash.computeFromBitmap(pair.bitmap) }.getOrNull()
+                    compressThumbWebp(pair.bitmap)
+                }
+                val encryptedThumbName = if (thumbBytes != null) {
+                    thumbFile.writeBytes(crypto.encryptBytes(thumbBytes))
+                    thumbName
+                } else {
+                    thumbFile.delete()
+                    null
+                }
+                return ImportOneOutcome.Inserted(
+                    MediaEntity(
+                        displayName = displayName,
+                        mimeType = finalMime,
+                        mediaType = mediaType,
+                        encryptedName = encryptedName,
+                        encryptedThumbName = encryptedThumbName,
+                        sizeBytes = if (storedSize > 0) storedSize else encryptedFile.length(),
+                        width = width,
+                        height = height,
+                        durationMs = null,
+                        takenAt = takenAt,
+                        importedAt = System.currentTimeMillis(),
+                        isR18 = false,
+                        favorite = false,
+                        tagsJson = "[]",
+                        tagStatus = "pending",
+                        contentHash = contentHash,
+                        tagsUpdatedAt = 0,
+                        perceptualHash = perceptualHash,
+                    ),
+                    replacedTrashId = trashed?.id,
+                )
+            }
+
+            resolver.openInputStream(uri)?.use { input ->
+                val digestInput = CountingInputStream(DigestInputStream(input, digest), size) {}
+                encryptedFile.outputStream().use { raw ->
+                    val counting = CountingOutputStream(raw, size) { written ->
+                        if (size > 0) onFileProgress((written.toFloat() / size * 0.85f).coerceIn(0f, 0.85f))
+                    }
+                    crypto.encrypt(digestInput, counting)
+                }
+                storedSize = digestInput.bytesRead
+            } ?: throw IllegalStateException("无法读取来源文件")
+            val contentHash = digest.digest().toHex()
+
+            if (mediaDao.findByHash(contentHash) != null) {
+                encryptedFile.delete()
+                return ImportOneOutcome.SkippedDuplicate
+            }
+            val trashed = mediaDao.findTrashedByHash(contentHash)
+            if (trashed != null && !removeSource && !trashed.isExternalLink && isBackingReadable(trashed)) {
+                encryptedFile.delete()
+                mediaDao.restoreFromTrash(listOf(trashed.id))
+                return ImportOneOutcome.RestoredFromTrash(
+                    mediaId = trashed.id,
+                    needsTagging = trashed.tagStatus == "pending" || trashed.tagsJson == "[]",
+                )
+            }
+
+            var perceptualHash: String? = null
+            val thumbBytes = buildThumbBytes(
+                uri = uri,
+                mediaType = mediaType,
+                onImageMeta = { w, h, ph ->
+                    width = w
+                    height = h
+                    perceptualHash = ph
+                },
+                onVideoMeta = { w, h, d, ph ->
+                    width = w
+                    height = h
+                    durationMs = d
+                    perceptualHash = ph
+                },
+            )
+
+            val encryptedThumbName = if (thumbBytes != null) {
+                thumbFile.writeBytes(crypto.encryptBytes(thumbBytes))
+                thumbName
+            } else {
+                thumbFile.delete()
+                null
+            }
+
+            return ImportOneOutcome.Inserted(
+                MediaEntity(
+                    displayName = displayName,
+                    mimeType = finalMime,
+                    mediaType = mediaType,
+                    encryptedName = encryptedName,
+                    encryptedThumbName = encryptedThumbName,
+                    sizeBytes = storedSize,
+                    width = width,
+                    height = height,
+                    durationMs = durationMs,
+                    takenAt = takenAt,
+                    importedAt = System.currentTimeMillis(),
+                    isR18 = false,
+                    favorite = false,
+                    tagsJson = "[]",
+                    tagStatus = "pending",
+                    contentHash = contentHash,
+                    tagsUpdatedAt = 0,
+                    perceptualHash = perceptualHash,
+                ),
+                replacedTrashId = trashed?.id,
+            )
+        } catch (e: Exception) {
+            encryptedFile.delete()
+            thumbFile.delete()
+            throw e
+        } finally {
+            tempOrig?.delete()
+            tempWebp?.delete()
+        }
+    }
+
+    private fun buildThumbBytes(
+        uri: Uri,
+        mediaType: String,
+        onImageMeta: (width: Int, height: Int, perceptualHash: String?) -> Unit,
+        onVideoMeta: (width: Int, height: Int, durationMs: Long?, perceptualHash: String?) -> Unit,
+    ): ByteArray? = if (mediaType == "image") {
+        decodeImageThumbnail(uri)?.let { pair ->
+            val ph = runCatching { PerceptualHash.computeFromBitmap(pair.bitmap) }.getOrNull()
+            onImageMeta(pair.width, pair.height, ph)
+            compressThumbWebp(pair.bitmap)
+        }
+    } else {
+        decodeVideoThumbnail(uri)?.let { pair ->
+            val ph = runCatching { PerceptualHash.computeFromBitmap(pair.bitmap) }.getOrNull()
+            onVideoMeta(pair.width, pair.height, pair.durationMs ?: readDurationMs(uri), ph)
+            compressThumbWebp(pair.bitmap)
+        } ?: run {
+            onVideoMeta(0, 0, readDurationMs(uri), null)
+            null
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun tryCompressImageToWebp(source: File, dest: File): Boolean {
+        val decoded = decodeSampledBitmap(source, 4096) ?: return false
+        return try {
+            val format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Bitmap.CompressFormat.WEBP_LOSSY
+            } else {
+                Bitmap.CompressFormat.WEBP
+            }
+            dest.outputStream().use { out ->
+                decoded.compress(format, 86, out)
+            }
+        } catch (_: Exception) {
+            false
+        } finally {
+            decoded.recycle()
+        }
+    }
+
+    suspend fun export(
+        mediaId: Long,
+        destination: Uri,
+        onProgress: (Float) -> Unit = {},
+    ): Boolean = withContext(Dispatchers.IO) {
+        val entity = mediaDao.get(mediaId) ?: return@withContext false
+        if (entity.isExternalLink) {
+            val uri = runCatching { Uri.parse(entity.sourceUri) }.getOrNull() ?: return@withContext false
+            val total = entity.sizeBytes.coerceAtLeast(1L)
+            resolver.openOutputStream(destination)?.use { output ->
+                resolver.openInputStream(uri)?.use { input ->
+                    val buf = ByteArray(64 * 1024)
+                    var copied = 0L
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read < 0) break
+                        output.write(buf, 0, read)
+                        copied += read
+                        onProgress((copied.toFloat() / total).coerceIn(0f, 1f))
+                    }
+                } ?: return@withContext false
+            } ?: return@withContext false
+            onProgress(1f)
+            return@withContext true
+        }
+        val source = File(mediaDir, entity.encryptedName)
+        if (!source.exists()) return@withContext false
+        resolver.openOutputStream(destination)?.use { output ->
+            source.inputStream().use { input ->
+                val counting = CountingInputStream(input, source.length()) { read ->
+                    onProgress((read.toFloat() / source.length()).coerceIn(0f, 1f))
+                }
+                crypto.decrypt(counting, output)
+            }
+        } ?: return@withContext false
+        onProgress(1f)
+        true
+    }
+
+    fun peekThumbnail(entity: MediaEntity, targetPx: Int = 0): Bitmap? {
+        val name = entity.encryptedThumbName ?: return null
+        return thumbCache.get(thumbCacheKey(name, targetPx))
+    }
+
+    /**
+     * 解码并返回缩略图。
+     *
+     * [targetPx] > 0 时按"目标像素"决定解码降采样系数（inSampleSize），
+     * 避免"网格里 100dp 的小格子却解码 448px 原尺寸"这种纯浪费。
+     *
+     * 缓存键带的是**降采样系数**而不是原始像素值：系数相同 ⇒ 位图尺寸相同 ⇒ 可以直接共享，
+     * 于是切换 3 栏/4 栏不会把缓存翻倍，而 68dp 的小头像又能真正省下 3/4 内存。
+     *
+     * 解码一律在 [Dispatchers.IO] 上、且受 [thumbLoads] 信号量限流，绝不阻塞主线程。
+     */
+    suspend fun loadThumbnail(entity: MediaEntity, targetPx: Int = 0): Bitmap? =
+        withContext(Dispatchers.IO) {
+            val name = entity.encryptedThumbName ?: return@withContext null
+            val key = thumbCacheKey(name, targetPx)
+            thumbCache.get(key)?.let { return@withContext it }
+            thumbLoads.withPermit {
+                thumbCache.get(key)?.let { return@withPermit it }
+                val file = File(thumbDir, name)
+                if (!file.exists()) return@withPermit null
+                try {
+                    val bytes = crypto.decryptBytes(file.readBytes())
+                    val opts = BitmapFactory.Options().apply {
+                        inSampleSize = thumbSampleSize(targetPx)
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                        inScaled = false
+                        inTempStorage = ByteArray(16 * 1024)
+                    }
+                    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                    if (bitmap != null) thumbCache.put(key, bitmap)
+                    bitmap
+                } catch (_: OutOfMemoryError) {
+                    // 一张异常大的图不该把整个图库拖垮：清空缓存让系统回收后继续。
+                    thumbCache.evictAll()
+                    null
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+
+    private fun thumbCacheKey(name: String, targetPx: Int): String {
+        val sample = thumbSampleSize(targetPx)
+        return if (sample <= 1) name else "$name@s$sample"
+    }
+
+    /**
+     * 缩略图缓存按降采样系数分档（`name` / `name@s2` / `name@s4` …），
+     * 删除/替换原文件时必须把所有档位一起清掉，否则会一直显示旧图。
+     */
+    private fun evictThumbnails(name: String) {
+        thumbCache.remove(name)
+        for (sample in intArrayOf(2, 4, 8)) thumbCache.remove("$name@s$sample")
+    }
+
+    /**
+     * 存储的缩略图最长边固定是 [THUMB_MAX]。
+     * 选最大的 2 的幂，使降采样后仍不低于目标的 85%（宁可略清晰，也不要糊）。
+     */
+    private fun thumbSampleSize(targetPx: Int): Int {
+        if (targetPx <= 0 || targetPx >= THUMB_MAX) return 1
+        val floorPx = targetPx * 0.85f
+        var sample = 1
+        while (sample < 8 && THUMB_MAX / (sample * 2) >= floorPx) sample *= 2
+        return sample
+    }
+
+    suspend fun loadFullImage(entity: MediaEntity, maxSize: Int = 2560): Bitmap? =
+        withContext(Dispatchers.IO) {
+            val key = "${entity.id}_$maxSize"
+            fullImageCache.get(key)?.let { return@withContext it }
+            fullImageLoads.withPermit {
+                fullImageCache.get(key)?.let { return@withPermit it }
+                val decoded = if (entity.isExternalLink) {
+                    val uri = runCatching { Uri.parse(entity.sourceUri) }.getOrNull() ?: return@withPermit null
+                    decodeSampledUri(uri, maxSize)
+                } else {
+                    val source = File(mediaDir, entity.encryptedName)
+                    if (!source.exists()) return@withPermit null
+                    val temp = File(appContext.cacheDir, "full_${entity.id}.img")
+                    try {
+                        decryptFile(source, temp)
+                        decodeSampledBitmap(temp, maxSize)
+                    } catch (_: Exception) {
+                        null
+                    } finally {
+                        temp.delete()
+                    }
+                }
+                if (decoded != null) {
+                    runCatching { fullImageCache.put(key, decoded) }
+                }
+                decoded
+            }
+        }
+
+    suspend fun loadAnimatedGifBytes(
+        entity: MediaEntity,
+        maxBytes: Long = 48L * 1024 * 1024,
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        val isGif = entity.mimeType.equals("image/gif", ignoreCase = true) ||
+            entity.displayName.endsWith(".gif", ignoreCase = true)
+        if (!isGif) return@withContext null
+        val bytes = if (entity.isExternalLink) {
+            val uri = runCatching { Uri.parse(entity.sourceUri) }.getOrNull() ?: return@withContext null
+            runCatching {
+                resolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                    if (afd.length > maxBytes) return@withContext null
+                }
+                resolver.openInputStream(uri)?.use { input ->
+                    val bos = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(64 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val r = input.read(buf)
+                        if (r < 0) break
+                        total += r
+                        if (total > maxBytes) return@withContext null
+                        bos.write(buf, 0, r)
+                    }
+                    bos.toByteArray()
+                }
+            }.getOrNull()
+        } else {
+            val source = File(mediaDir, entity.encryptedName)
+            if (!source.exists() || source.length() > maxBytes) return@withContext null
+            runCatching {
+                val bos = java.io.ByteArrayOutputStream(source.length().toInt().coerceAtLeast(1024))
+                source.inputStream().use { input ->
+                    crypto.decrypt(input, bos)
+                }
+                bos.toByteArray()
+            }.getOrNull()
+        } ?: return@withContext null
+        val info = GifHeaderParser.inspectBytes(bytes)
+        if (info.isGif && info.frameCount > 1) bytes else null
+    }
+
+    suspend fun prepareVideoSource(
+        entity: MediaEntity,
+        onProgress: (Float) -> Unit = {},
+    ): PlaybackVideoSource? = withContext(Dispatchers.IO) {
+        if (entity.isExternalLink) {
+            val uri = runCatching { Uri.parse(entity.sourceUri) }.getOrNull() ?: return@withContext null
+            val readable = runCatching {
+                resolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false
+            }.getOrDefault(false)
+            if (!readable) return@withContext null
+            onProgress(1f)
+            return@withContext PlaybackVideoSource.ExternalUri(uri)
+        }
+        val source = File(mediaDir, entity.encryptedName)
+        if (!source.exists()) return@withContext null
+        if (!crypto.isLegacy(source)) {
+            onProgress(1f)
+            return@withContext PlaybackVideoSource.StreamingPtG3(source, crypto)
+        }
+        prepareVideo(entity, onProgress)?.let { PlaybackVideoSource.TempFile(it) }
+    }
+
+    suspend fun prepareVideo(
+        entity: MediaEntity,
+        onProgress: (Float) -> Unit = {},
+    ): File? = withContext(Dispatchers.IO) {
+        val source = File(mediaDir, entity.encryptedName)
+        if (!source.exists()) return@withContext null
+        val extension = MimeTypeMap.getSingleton()
+            .getExtensionFromMimeType(entity.mimeType)
+            ?.takeIf { it.isNotBlank() }
+            ?: "mp4"
+        val temp = File(appContext.cacheDir, "video_${entity.id}.$extension")
+        if (temp.exists() && temp.length() > 0) {
+            onProgress(1f)
+            return@withContext temp
+        }
+        try {
+            decryptFile(source, temp, onProgress)
+            temp
+        } catch (_: Exception) {
+            temp.delete()
+            null
+        }
+    }
+
+    suspend fun setFavorite(mediaId: Long, favorite: Boolean) {
+        mediaDao.setFavoriteWithClock(mediaId, favorite, System.currentTimeMillis())
+    }
+
+    suspend fun setFavorite(ids: List<Long>, favorite: Boolean) = withContext(Dispatchers.IO) {
+        if (ids.isNotEmpty()) {
+            mediaDao.setFavoriteWithClock(ids, favorite, System.currentTimeMillis())
+        }
+    }
+
+    suspend fun toggleFavorite(mediaId: Long) {
+        val entity = mediaDao.get(mediaId) ?: return
+        mediaDao.setFavoriteWithClock(mediaId, !entity.favorite, System.currentTimeMillis())
+    }
+
+    suspend fun setR18(mediaId: Long, isR18: Boolean) = withContext(Dispatchers.IO) {
+        mediaDao.setR18WithClock(mediaId, isR18, System.currentTimeMillis())
+    }
+
+    suspend fun setR18(ids: List<Long>, isR18: Boolean) = withContext(Dispatchers.IO) {
+        if (ids.isNotEmpty()) {
+            mediaDao.setR18BatchWithClock(ids, isR18, System.currentTimeMillis())
+        }
+    }
+
+    suspend fun toggleR18(mediaId: Long) = withContext(Dispatchers.IO) {
+        val entity = mediaDao.get(mediaId) ?: return@withContext
+        mediaDao.setR18WithClock(mediaId, !entity.isR18, System.currentTimeMillis())
+    }
+
+    suspend fun toggleTag(mediaId: Long, tag: String) = withContext(Dispatchers.IO) {
+        val cleanTag = tag.trim()
+        if (cleanTag.isEmpty()) return@withContext
+        database.withTransaction {
+            val entity = mediaDao.get(mediaId) ?: return@withTransaction
+            val tags = entity.tagList().toMutableList()
+            val suppressed = entity.suppressedTagList().toMutableSet()
+            val added = !tags.remove(cleanTag)
+            if (added) {
+                tags.add(cleanTag)
+                suppressed.remove(cleanTag)
+            } else {
+                suppressed.add(cleanTag)
+            }
+            saveManualTagEdit(mediaId, tags, suppressed, cleanTag.takeIf { added }, System.currentTimeMillis())
+        }
+    }
+
+    /** Adds or removes one tag across many items (manual tags only). */
+    suspend fun bulkTag(ids: List<Long>, tag: String, add: Boolean) = withContext(Dispatchers.IO) {
+        val cleanTag = tag.trim()
+        if (cleanTag.isEmpty()) return@withContext
+        val now = System.currentTimeMillis()
+        ids.forEach { id ->
+            database.withTransaction {
+                val entity = mediaDao.get(id) ?: return@withTransaction
+                val tags = entity.tagList().toMutableList()
+                val suppressed = entity.suppressedTagList().toMutableSet()
+                if (add) {
+                    if (cleanTag !in tags) tags.add(0, cleanTag)
+                    suppressed.remove(cleanTag)
+                } else {
+                    tags.remove(cleanTag)
+                    suppressed.add(cleanTag)
+                }
+                saveManualTagEdit(id, tags, suppressed, cleanTag.takeIf { add }, now)
+            }
+        }
+    }
+
+    private suspend fun saveManualTagEdit(
+        id: Long,
+        tags: List<String>,
+        suppressed: Set<String>,
+        addedTag: String?,
+        now: Long,
+    ) {
+        val previous = mediaDao.getMediaTags(id).associateBy { it.tag }
+        val refs = tags.distinct().map { tag ->
+            val existing = previous[tag]
+            if (tag != addedTag && existing != null) {
+                existing
+            } else {
+                MediaTagEntity(mediaId = id, tag = tag, confidence = 1f, source = "manual")
+            }
+        }
+        mediaDao.updateManualTags(
+            id = id,
+            tagsJson = tagsToJson(tags),
+            updatedAt = now,
+            tagEntities = refs,
+            suppressedTagsJson = tagsToJson(suppressed),
+        )
+    }
+
+    suspend fun moveToTrash(mediaId: Long) = moveToTrash(listOf(mediaId))
+
+    suspend fun moveToTrash(ids: List<Long>) = withContext(Dispatchers.IO) {
+        if (ids.isEmpty()) return@withContext
+        mediaDao.moveToTrash(ids, System.currentTimeMillis())
+        invalidateSeriesCache()
+    }
+
+    suspend fun restoreFromTrash(ids: List<Long>) = withContext(Dispatchers.IO) {
+        if (ids.isEmpty()) return@withContext
+        mediaDao.restoreFromTrash(ids)
+        invalidateSeriesCache()
+    }
+
+    /**
+     * Removes all encrypted copies. Used by "彻底删除" and by the 30-day cleanup,
+     * never by a normal gallery delete (that only moves items into the trash).
+     */
+    suspend fun permanentlyDelete(mediaId: Long) = permanentlyDelete(listOf(mediaId))
+
+    suspend fun permanentlyDelete(ids: List<Long>) = withContext(Dispatchers.IO) {
+        if (ids.isEmpty()) return@withContext
+        val entities = ids.mapNotNull { mediaDao.get(it) }
+        mediaDao.deleteByIds(ids)
+        invalidateAiCaches()
+        entities.forEach { entity ->
+            if (entity.encryptedName.isNotBlank()) {
+                File(mediaDir, entity.encryptedName).delete()
+            }
+            val prefix = "${entity.id}_"
+            fullImageCache.snapshot().keys
+                .filter { it.startsWith(prefix) }
+                .forEach { fullImageCache.remove(it) }
+            entity.encryptedThumbName?.let {
+                evictThumbnails(it)
+                File(thumbDir, it).delete()
+            }
+            appContext.cacheDir.listFiles()?.forEach { file ->
+                if (file.name.startsWith("video_${entity.id}.") ||
+                    file.name.startsWith("tag_${entity.id}.") ||
+                    file.name == "full_${entity.id}.img"
+                ) {
+                    file.delete()
+                }
+            }
+        }
+    }
+
+    suspend fun exportTagsJson(): String {
+        val list = mediaDao.allOnce()
+        val arr = org.json.JSONArray()
+        for (e in list) {
+            val o = org.json.JSONObject()
+            o.put("name", e.displayName)
+            o.put("hash", e.contentHash)
+            o.put("r18", e.isR18)
+            o.put("tags", org.json.JSONArray(e.tagList()))
+            arr.put(o)
+        }
+        return arr.toString(2)
+    }
+
+    suspend fun cleanupTrash(retentionMs: Long = TRASH_RETENTION_MS): Int =
+        withContext(Dispatchers.IO) {
+            val cutoff = System.currentTimeMillis() - retentionMs
+            val expired = mediaDao.trashedBefore(cutoff)
+            if (expired.isNotEmpty()) {
+                permanentlyDelete(expired.map { it.id })
+            }
+            expired.size
+        }
+
+    suspend fun addToAlbum(albumId: Long, ids: List<Long>) = withContext(Dispatchers.IO) {
+        if (ids.isEmpty()) return@withContext
+        val now = System.currentTimeMillis()
+        ids.forEachIndexed { idx, id ->
+            albumDao.link(AlbumMediaCrossRef(albumId, id, addedAt = now + idx))
+        }
+        mediaDao.touchCollectionsUpdatedAt(ids, now)
+        invalidateSeriesCache()
+    }
+
+    suspend fun transferAlbumItems(
+        sourceAlbumId: Long,
+        targetAlbumId: Long,
+        mediaIds: List<Long>,
+        removeFromSource: Boolean,
+    ): Int = withContext(Dispatchers.IO) {
+        if (mediaIds.isEmpty() || sourceAlbumId == targetAlbumId) return@withContext 0
+        val now = System.currentTimeMillis()
+        val existingTarget = albumDao.mediaIdsForAlbum(targetAlbumId).toHashSet()
+        mediaIds.forEachIndexed { idx, id ->
+            if (id !in existingTarget) {
+                albumDao.link(AlbumMediaCrossRef(targetAlbumId, id, addedAt = now + idx))
+            }
+        }
+        if (removeFromSource) {
+            albumDao.unlinkBatch(sourceAlbumId, mediaIds)
+            val sourceAlbum = albumDao.allAlbumsOnce().firstOrNull { it.id == sourceAlbumId }
+            if (sourceAlbum != null && sourceAlbum.coverMediaId != null && sourceAlbum.coverMediaId in mediaIds) {
+                albumDao.setAlbumCover(sourceAlbumId, null)
+            }
+        }
+        mediaDao.touchCollectionsUpdatedAt(mediaIds, now)
+        invalidateSeriesCache()
+        mediaIds.size
+    }
+
+    suspend fun filterImageIds(ids: List<Long>): List<Long> = withContext(Dispatchers.IO) {
+        if (ids.isEmpty()) return@withContext emptyList()
+        val allowed = HashSet<Long>(ids.size)
+        ids.chunked(500).forEach { chunk ->
+            allowed.addAll(mediaDao.filterImageIds(chunk))
+        }
+        ids.filter { it in allowed }
+    }
+
+    suspend fun removeItemsFromAlbum(albumId: Long, ids: List<Long>) = withContext(Dispatchers.IO) {
+        if (ids.isEmpty()) return@withContext
+        albumDao.unlinkBatch(albumId, ids)
+        val album = albumDao.allAlbumsOnce().firstOrNull { it.id == albumId }
+        if (album != null && album.coverMediaId != null && album.coverMediaId in ids) {
+            albumDao.setAlbumCover(albumId, null)
+        }
+        mediaDao.touchCollectionsUpdatedAt(ids, System.currentTimeMillis())
+        invalidateSeriesCache()
+    }
+
+    suspend fun setAlbumCover(albumId: Long, coverMediaId: Long?) = withContext(Dispatchers.IO) {
+        albumDao.setAlbumCover(albumId, coverMediaId)
+    }
+
+    suspend fun setAlbumSortMode(albumId: Long, sortMode: String) = withContext(Dispatchers.IO) {
+        albumDao.setAlbumSortMode(albumId, sortMode)
+    }
+
+    suspend fun setAlbumReadMode(albumId: Long, readMode: String) = withContext(Dispatchers.IO) {
+        val safe = if (readMode in setOf("standard", "webtoon", "manga_rtl")) readMode else "standard"
+        albumDao.setAlbumReadMode(albumId, safe)
+    }
+
+    suspend fun updateAlbumReadProgress(
+        albumId: Long,
+        mediaId: Long?,
+        index: Int,
+    ) = withContext(Dispatchers.IO) {
+        albumDao.updateAlbumReadProgress(albumId, mediaId, index.coerceAtLeast(0))
+    }
+
+    suspend fun recommendAlbumCoverByAesthetic(albumId: Long): Long? = withContext(Dispatchers.IO) {
+        val row = albumDao.allAlbumsWithItemsOnce().firstOrNull { it.album.id == albumId }
+            ?: return@withContext null
+        val activeIds = row.items.asSequence().filter { it.trashedAt == 0L }.map { it.id }.toList()
+        if (activeIds.isEmpty()) return@withContext null
+        val scores = mediaDao.allActiveAiFeatures().associate { it.mediaId to it.aestheticScore }
+        val bestId = activeIds.maxByOrNull { scores[it] ?: 0f } ?: activeIds.first()
+        albumDao.setAlbumCover(albumId, bestId)
+        bestId
+    }
+
+    suspend fun saveCapturedVideoFrame(
+        sourceMediaId: Long,
+        frameBitmap: Bitmap,
+        positionMs: Long,
+    ): Long? = withContext(Dispatchers.IO) {
+        val source = mediaDao.get(sourceMediaId) ?: return@withContext null
+        val now = System.currentTimeMillis()
+        val format = webpLossyFormat()
+        val fullOut = java.io.ByteArrayOutputStream()
+        if (!frameBitmap.compress(format, 92, fullOut)) return@withContext null
+        val fullBytes = fullOut.toByteArray()
+        val contentHash = MessageDigest.getInstance("SHA-256").digest(fullBytes).toHex()
+        val w = frameBitmap.width
+        val h = frameBitmap.height
+        val thumbSrc = scaleDownCopy(frameBitmap, THUMB_MAX)
+        val pHash = runCatching { PerceptualHash.computeFromBitmap(thumbSrc) }.getOrNull()
+        val thumbBytes = compressThumbWebp(thumbSrc)
+
+        val uuid = UUID.randomUUID().toString()
+        val encName = "$uuid.bin"
+        val thumbName = "$uuid.thumb.bin"
+        val encFile = File(mediaDir, encName)
+        val thumbFile = File(thumbDir, thumbName)
+        try {
+            fullBytes.inputStream().use { src ->
+                encFile.outputStream().use { dst -> crypto.encrypt(src, dst) }
+            }
+            thumbFile.writeBytes(crypto.encryptBytes(thumbBytes))
+        } catch (e: Exception) {
+            encFile.delete()
+            thumbFile.delete()
+            throw e
+        }
+
+        val (stem, _) = splitNameAndExt(source.displayName)
+        val sec = (positionMs.coerceAtLeast(0L) / 1000L)
+        val newName = "${stem.ifBlank { "video" }}_frame_${sec}s.webp"
+        val tags = source.tagList()
+        val insertedId = mediaDao.insert(
+            MediaEntity(
+                displayName = newName,
+                mimeType = "image/webp",
+                mediaType = "image",
+                encryptedName = encName,
+                encryptedThumbName = thumbName,
+                sizeBytes = fullBytes.size.toLong(),
+                width = w,
+                height = h,
+                durationMs = null,
+                takenAt = now,
+                importedAt = now,
+                isR18 = source.isR18,
+                favorite = false,
+                tagsJson = tagsToJson(tags),
+                tagStatus = if (tags.isNotEmpty()) "done" else "pending",
+                contentHash = contentHash,
+                tagsUpdatedAt = if (tags.isNotEmpty()) now else 0L,
+                perceptualHash = pHash,
+                collectionsUpdatedAt = now,
+                suppressedTagsJson = source.suppressedTagsJson,
+            ),
+        )
+        if (tags.isNotEmpty()) {
+            mediaDao.insertMediaTags(
+                tags.map { t -> MediaTagEntity(insertedId, t, 1.0f, "manual") },
+            )
+        }
+        albumDao.allAlbumsWithItemsOnce()
+            .filter { row -> row.items.any { it.id == source.id } }
+            .forEach { row ->
+                albumDao.link(AlbumMediaCrossRef(row.album.id, insertedId, addedAt = now))
+            }
+        insertedId
+    }
+
+    suspend fun previewStorageSlim(
+        minPngBytes: Long = 2L * 1024L * 1024L,
+    ): StorageSlimPreview = withContext(Dispatchers.IO) {
+        val all = mediaDao.allIncludingTrashOnce()
+        val thumbs = all.count { !it.encryptedThumbName.isNullOrBlank() }
+        val largePngs = all.filter {
+            !it.isExternalLink &&
+                it.mediaType == "image" &&
+                it.mimeType.equals("image/png", ignoreCase = true) &&
+                it.sizeBytes >= minPngBytes
+        }
+        StorageSlimPreview(
+            thumbCandidates = thumbs,
+            largePngCount = largePngs.size,
+            largePngBytes = largePngs.sumOf { it.sizeBytes },
+        )
+    }
+
+    suspend fun slimHistoricalThumbnails(
+        onProgress: (done: Int, total: Int, label: String) -> Unit = { _, _, _ -> },
+    ): StorageSlimResult = withContext(Dispatchers.IO) {
+        val candidates = mediaDao.allIncludingTrashOnce()
+            .filter { !it.encryptedThumbName.isNullOrBlank() }
+        var converted = 0
+        var bytesSaved = 0L
+        candidates.forEachIndexed { index, entity ->
+            onProgress(index, candidates.size, entity.displayName)
+            val thumbName = entity.encryptedThumbName ?: return@forEachIndexed
+            val thumbFile = File(thumbDir, thumbName)
+            if (!thumbFile.exists()) return@forEachIndexed
+            val oldSize = thumbFile.length()
+            val plain = runCatching { crypto.decryptBytes(thumbFile.readBytes()) }.getOrNull()
+                ?: return@forEachIndexed
+            val isAlreadyWebp = plain.size >= 12 &&
+                plain[0] == 'R'.code.toByte() &&
+                plain[1] == 'I'.code.toByte() &&
+                plain[2] == 'F'.code.toByte() &&
+                plain[3] == 'F'.code.toByte() &&
+                plain[8] == 'W'.code.toByte() &&
+                plain[9] == 'E'.code.toByte() &&
+                plain[10] == 'B'.code.toByte() &&
+                plain[11] == 'P'.code.toByte()
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(plain, 0, plain.size, bounds)
+            if (isAlreadyWebp && maxOf(bounds.outWidth, bounds.outHeight) in 1..THUMB_MAX) {
+                return@forEachIndexed
+            }
+            val decoded = BitmapFactory.decodeByteArray(plain, 0, plain.size) ?: return@forEachIndexed
+            val scaled = if (maxOf(decoded.width, decoded.height) > THUMB_MAX) {
+                scaleDown(decoded, THUMB_MAX)
+            } else {
+                decoded
+            }
+            val newWebp = compressThumbWebp(scaled, quality = 80)
+            val encrypted = crypto.encryptBytes(newWebp)
+            val tmpFile = File(thumbDir, "$thumbName.slimtmp")
+            tmpFile.writeBytes(encrypted)
+            Files.move(
+                tmpFile.toPath(),
+                thumbFile.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+            evictThumbnails(thumbName)
+            converted++
+            bytesSaved += (oldSize - thumbFile.length()).coerceAtLeast(0L)
+        }
+        onProgress(candidates.size, candidates.size, "缩略图瘦身完成")
+        StorageSlimResult(candidates.size, converted, bytesSaved)
+    }
+
+    suspend fun archiveLargePngsToWebp(
+        minBytes: Long = 2L * 1024L * 1024L,
+        onProgress: (done: Int, total: Int, label: String) -> Unit = { _, _, _ -> },
+    ): StorageSlimResult = withContext(Dispatchers.IO) {
+        val candidates = mediaDao.allIncludingTrashOnce().filter {
+            !it.isExternalLink &&
+                it.mediaType == "image" &&
+                it.mimeType.equals("image/png", ignoreCase = true) &&
+                it.sizeBytes >= minBytes
+        }
+        var converted = 0
+        var bytesSaved = 0L
+        candidates.forEachIndexed { index, entity ->
+            onProgress(index, candidates.size, entity.displayName)
+            val source = File(mediaDir, entity.encryptedName)
+            if (!source.exists()) return@forEachIndexed
+            val temp = File(appContext.cacheDir, "slim_png_${entity.id}.png")
+            try {
+                decryptFile(source, temp)
+                val fullOpts = BitmapFactory.Options().apply {
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                    inScaled = false
+                }
+                val rawBmp = BitmapFactory.decodeFile(temp.absolutePath, fullOpts) ?: return@forEachIndexed
+                val rotated = applyExifRotation(temp, rawBmp)
+                val outStream = java.io.ByteArrayOutputStream()
+                val ok = try {
+                    rotated.compress(webpLossyFormat(), 92, outStream)
+                } finally {
+                    rotated.recycle()
+                }
+                if (!ok) return@forEachIndexed
+                val webpBytes = outStream.toByteArray()
+                if (webpBytes.isEmpty() || webpBytes.size.toLong() >= entity.sizeBytes) {
+                    return@forEachIndexed
+                }
+                val newHash = MessageDigest.getInstance("SHA-256").digest(webpBytes).toHex()
+                val newEncName = "${UUID.randomUUID()}.bin"
+                val newEncFile = File(mediaDir, newEncName)
+                webpBytes.inputStream().use { inp ->
+                    newEncFile.outputStream().use { dst -> crypto.encrypt(inp, dst) }
+                }
+                val (stem, _) = splitNameAndExt(entity.displayName)
+                val updatedName = "${stem.ifBlank { "image" }}.webp"
+                mediaDao.update(
+                    entity.copy(
+                        displayName = updatedName,
+                        mimeType = "image/webp",
+                        encryptedName = newEncName,
+                        sizeBytes = webpBytes.size.toLong(),
+                        contentHash = newHash,
+                    ),
+                )
+                val cachePrefix = "${entity.id}_"
+                fullImageCache.snapshot().keys
+                    .filter { it.startsWith(cachePrefix) }
+                    .forEach { fullImageCache.remove(it) }
+                source.delete()
+                converted++
+                bytesSaved += (entity.sizeBytes - webpBytes.size.toLong()).coerceAtLeast(0L)
+            } finally {
+                temp.delete()
+            }
+        }
+        onProgress(candidates.size, candidates.size, "原图无感瘦身完成")
+        StorageSlimResult(candidates.size, converted, bytesSaved)
+    }
+
+    /**
+     * Hybrid SigLIP2 + bilingual TagCatalog semantic search. Returns scored [SemanticSearchHit]s
+     * ordered by descending relevance while respecting non-query attributes of [baseFilter].
+     */
+    suspend fun semanticSearch(
+        query: String,
+        baseFilter: MediaFilterState,
+        limit: Int = 200,
+    ): List<SemanticSearchHit> = withContext(Dispatchers.IO) {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return@withContext emptyList()
+        val allowedIds = mediaDao.filteredIds(MediaQueryBuilder.buildIdsQuery(baseFilter.copy(query = ""))).toHashSet()
+        if (allowedIds.isEmpty()) return@withContext emptyList()
+
+        val allEntities = mediaDao.allOnce().filter { it.id in allowedIds }
+        val siglipVecById = cachedSiglipVectors ?: mediaDao.allActiveAiFeatures()
+            .asSequence()
+            .mapNotNull { feature -> feature.siglipVec?.let { feature.mediaId to it } }
+            .toMap()
+            .also { cachedSiglipVectors = it }
+
+        // Extract Chinese natural-language parts + core TagCatalog concepts ("戴护目镜的兽人" -> ["护目镜", "兽人"])
+        val trimmedLower = trimmed.lowercase()
+        val rawSegments = trimmedLower
+            .split(SEMANTIC_PARTICLE_RE)
+            .map { it.trim() }
+            .filter { it.length >= 2 }
+        val catalog = runCatching { TagCatalog.load(appContext) }.getOrNull()
+        val matchedConceptRules = if (catalog != null) {
+            val candidates = catalog.defs.filter { rule ->
+                val zhLower = rule.zh.lowercase()
+                val baseZh = rule.zh.substringBefore('（').lowercase()
+                (zhLower.length >= 2 && trimmedLower.contains(zhLower)) ||
+                    (baseZh.length >= 2 && trimmedLower.contains(baseZh)) ||
+                    (rule.en.length >= 3 && trimmedLower.contains(rule.en.replace('_', ' ').lowercase()))
+            }.sortedByDescending { cand ->
+                cand.zh.substringBefore('（').length.coerceAtLeast(cand.zh.length)
+            }
+            val kept = ArrayList<TagRule>()
+            for (cand in candidates) {
+                val zhL = cand.zh.lowercase()
+                val baseL = cand.zh.substringBefore('（').lowercase()
+                val subsumed = kept.any { prev ->
+                    val prevBase = prev.zh.substringBefore('（').lowercase()
+                    (prev.zh.lowercase().contains(zhL) || prevBase.contains(baseL)) &&
+                        rawSegments.none { it == zhL || it == baseL }
+                }
+                if (!subsumed && kept.none { it.zh == cand.zh }) {
+                    kept += cand
+                }
+                if (kept.size >= 8) break
+            }
+            kept
+        } else {
+            emptyList()
+        }
+        val matchedConcepts = buildSet {
+            matchedConceptRules.forEach { rule ->
+                add(rule.zh.lowercase())
+                val baseZh = rule.zh.substringBefore('（').lowercase()
+                if (baseZh.length >= 2) add(baseZh)
+            }
+        }
+        val coreTerms = buildList {
+            rawSegments.forEach { if (it !in this) add(it) }
+            matchedConceptRules.forEach { rule ->
+                val baseZh = rule.zh.substringBefore('（').lowercase()
+                val preferred = if (baseZh.length >= 2) baseZh else rule.zh.lowercase()
+                if (preferred !in this) add(preferred)
+            }
+        }
+
+        val zhVec = autoTagger.encodeTextQuery(trimmed)
+        val enTerms = matchedConceptRules.map { it.en.replace('_', ' ') }.distinct().take(6)
+        val enVec = if (enTerms.isNotEmpty()) {
+            autoTagger.encodeTextQuery("an illustration of ${enTerms.joinToString(", ")}")
+        } else {
+            null
+        }
+        val hasQueryVec = zhVec != null || enVec != null
+
+        var sumCos = 0.0
+        var vecCount = 0
+        val rawCosMap = HashMap<Long, Float>(allEntities.size)
+        if (hasQueryVec) {
+            for (e in allEntities) {
+                val vec = siglipVecById[e.id] ?: continue
+                val cosZh = zhVec?.let { AiFeatureCodec.cosineFloat16VsFloat(vec, it) } ?: -1f
+                val cosEn = enVec?.let { AiFeatureCodec.cosineFloat16VsFloat(vec, it) * 0.96f } ?: -1f
+                val cos = maxOf(cosZh, cosEn)
+                if (cos > -0.5f) {
+                    rawCosMap[e.id] = cos
+                    sumCos += cos
+                    vecCount++
+                }
+            }
+        }
+        // Library z-score calibration (#11) filters domain bias (e.g. homogeneous art collections)
+        val meanCos = if (vecCount > 0) (sumCos / vecCount).toFloat() else 0.042f
+        val stdDev = if (vecCount >= 8) {
+            var sqSum = 0.0
+            rawCosMap.values.forEach { c ->
+                val d = c - meanCos
+                sqSum += d * d
+            }
+            sqrt(sqSum / vecCount).toFloat().coerceAtLeast(0.012f)
+        } else {
+            0.018f
+        }
+
+        val hits = ArrayList<SemanticSearchHit>()
+        for (entity in allEntities) {
+            val lowerTags = entity.tagList().map { it.lowercase() }
+            val lowerName = entity.displayName.lowercase()
+            var lexicalScore = 0f
+
+            if (lowerName.contains(trimmedLower) || lowerTags.any { it.contains(trimmedLower) }) {
+                lexicalScore += 0.55f
+            }
+            if (coreTerms.isNotEmpty()) {
+                var termHits = 0
+                for (t in coreTerms) {
+                    val matched = lowerName.contains(t) || lowerTags.any { it.contains(t) }
+                    if (matched) termHits++
+                }
+                if (termHits > 0) {
+                    lexicalScore += if (termHits == coreTerms.size && coreTerms.size >= 2) {
+                        0.72f
+                    } else {
+                        0.32f * (termHits.toFloat() / coreTerms.size)
+                    }
+                }
+            }
+            if (matchedConcepts.isNotEmpty()) {
+                val conceptExact = lowerTags.count { it in matchedConcepts }
+                lexicalScore += (conceptExact * 0.14f).coerceAtMost(0.42f)
+            }
+
+            val rawCos = rawCosMap[entity.id] ?: 0f
+            val zScore = if (vecCount > 0 && rawCos > 0f) (rawCos - meanCos) / stdDev else 0f
+            val hasSemanticMatch = hasQueryVec && if (vecCount >= 8) {
+                zScore >= 1.45f && rawCos >= 0.055f
+            } else {
+                rawCos >= 0.070f
+            }
+            if (lexicalScore > 0f || hasSemanticMatch) {
+                val semanticScore = if (hasSemanticMatch) {
+                    ((zScore - 1.0f) / 3.0f).coerceIn(0.12f, 0.85f)
+                } else {
+                    0f
+                }
+                val combined = when {
+                    lexicalScore > 0f && semanticScore > 0f ->
+                        (lexicalScore * 0.65f + semanticScore * 0.55f).coerceIn(0.10f, 0.99f)
+                    lexicalScore > 0f -> lexicalScore.coerceIn(0.10f, 0.99f)
+                    else -> semanticScore
+                }
+                hits += SemanticSearchHit(item = entity.toUi(), score = combined)
+            }
+        }
+        hits.sortByDescending { it.score }
+        hits.take(limit)
+    }
+
+    suspend fun createAlbumWithItems(
+        name: String,
+        orderedIds: List<Long>,
+        coverMediaId: Long? = orderedIds.firstOrNull(),
+        sortMode: String = "natural",
+        readMode: String = "standard",
+        clusterKind: String? = null,
+        collapseInGallery: Boolean = false,
+    ): Long? = withContext(Dispatchers.IO) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return@withContext null
+        val safeReadMode = if (readMode in setOf("standard", "webtoon", "manga_rtl")) readMode else "standard"
+        val now = System.currentTimeMillis()
+        val existing = albumDao.findByName(trimmed)
+        val albumId = existing?.id ?: albumDao.insert(
+            AlbumEntity(
+                name = trimmed,
+                createdAt = now,
+                coverMediaId = coverMediaId,
+                sortMode = sortMode,
+                readMode = safeReadMode,
+                clusterKind = clusterKind,
+                collapseInGallery = collapseInGallery,
+            ),
+        )
+        if (existing != null) {
+            if (safeReadMode != "standard" && existing.readMode != safeReadMode) {
+                albumDao.setAlbumReadMode(albumId, safeReadMode)
+            }
+            val nextCollapse = existing.collapseInGallery || collapseInGallery
+            if (clusterKind != null || collapseInGallery) {
+                albumDao.updateClusterMeta(
+                    albumId,
+                    existing.clusterKind ?: clusterKind,
+                    nextCollapse,
+                )
+            }
+            if (existing.coverMediaId == null && nextCollapse) {
+                val resolvedCover = coverMediaId ?: orderedIds.firstOrNull()
+                if (resolvedCover != null) {
+                    albumDao.setAlbumCover(albumId, resolvedCover)
+                }
+            }
+        }
+        orderedIds.forEachIndexed { idx, mediaId ->
+            albumDao.link(AlbumMediaCrossRef(albumId, mediaId, addedAt = now + idx))
+        }
+        if (orderedIds.isNotEmpty()) {
+            mediaDao.touchCollectionsUpdatedAt(orderedIds, now)
+        }
+        invalidateSeriesCache()
+        albumId
+    }
+
+    /**
+     * 每个文件夹独立排版（v11）。
+     *
+     * 只写这一条记录，其它文件夹完全不受影响——这是"全局共用一个 albumLayout"的替代方案。
+     */
+    suspend fun setAlbumLayoutMode(albumId: Long, mode: String) = withContext(Dispatchers.IO) {
+        val safe = if (mode in setOf("grid", "staggered", "list")) mode else "grid"
+        albumDao.setAlbumLayoutMode(albumId, safe)
+    }
+
+    suspend fun setAlbumGridColumns(albumId: Long, columns: Int) = withContext(Dispatchers.IO) {
+        albumDao.setAlbumGridColumns(albumId, if (columns in 2..4) columns else 0)
+    }
+
+    suspend fun setAlbumStackInGallery(albumId: Long, enabled: Boolean) = withContext(Dispatchers.IO) {
+        albumDao.setCollapseInGallery(albumId, enabled)
+        invalidateSeriesCache()
+    }
+
+    suspend fun persistSeriesGroups(groups: List<SeriesGroupEntity>) = withContext(Dispatchers.IO) {
+        if (groups.isNotEmpty()) albumDao.upsertSeriesGroups(groups)
+    }
+
+    suspend fun loadSeriesGroups(): List<SeriesGroupEntity> = withContext(Dispatchers.IO) {
+        albumDao.allSeriesGroupsOnce()
+    }
+
+    suspend fun bindSeriesGroup(signature: String, albumId: Long) = withContext(Dispatchers.IO) {
+        albumDao.bindSeriesGroupToAlbum(signature, albumId)
+    }
+
+    suspend fun updateAlbumClusterMeta(
+        albumId: Long,
+        clusterKind: String?,
+        collapseInGallery: Boolean,
+    ) = withContext(Dispatchers.IO) {
+        albumDao.updateClusterMeta(albumId, clusterKind, collapseInGallery)
+        if (collapseInGallery) {
+            val row = albumDao.allAlbumsWithItemsOnce().firstOrNull { it.album.id == albumId }
+            if (row != null && row.album.coverMediaId == null) {
+                val activeIds = row.items.asSequence().filter { it.trashedAt == 0L }.map { it.id }.toHashSet()
+                val firstLink = row.links
+                    .asSequence()
+                    .filter { it.mediaId in activeIds }
+                    .sortedWith(compareBy<AlbumMediaCrossRef> { it.addedAt }.thenBy { it.mediaId })
+                    .firstOrNull()
+                val resolvedCover = firstLink?.mediaId ?: row.items.firstOrNull { it.trashedAt == 0L }?.id
+                if (resolvedCover != null) {
+                    albumDao.setAlbumCover(albumId, resolvedCover)
+                }
+            }
+        }
+        invalidateSeriesCache()
+    }
+
+    fun observeViewHistory(limit: Int = 50): Flow<List<MediaEntity>> =
+        mediaDao.observeViewHistory(limit)
+
+    fun observeViewHistoryWithTime(limit: Int = 50): Flow<List<ViewHistoryRow>> =
+        mediaDao.observeViewHistoryWithTime(limit)
+
+    suspend fun recordViewHistory(
+        mediaId: Long,
+        viewedAt: Long = System.currentTimeMillis(),
+        limit: Int = 50,
+    ) = withContext(Dispatchers.IO) {
+        mediaDao.recordViewHistory(mediaId, viewedAt, limit)
+    }
+
+    suspend fun clearViewHistory() = withContext(Dispatchers.IO) {
+        mediaDao.clearViewHistory()
+    }
+
+    suspend fun renameMedia(
+        mediaId: Long,
+        newStemOrName: String,
+        preserveExtension: Boolean = true,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val entity = mediaDao.get(mediaId) ?: return@withContext false
+        val cleaned = sanitizeFileName(newStemOrName)
+        if (cleaned.isEmpty()) return@withContext false
+        val (_, origExt) = splitNameAndExt(entity.displayName)
+        val finalName = if (preserveExtension && origExt.isNotEmpty() &&
+            !cleaned.endsWith(origExt, ignoreCase = true)
+        ) {
+            "$cleaned$origExt"
+        } else {
+            cleaned
+        }
+        if (finalName == entity.displayName) return@withContext true
+        mediaDao.updateDisplayName(mediaId, finalName)
+        true
+    }
+
+    suspend fun batchRenameMedia(
+        orderedIds: List<Long>,
+        prefix: String,
+        startNumber: Int = 1,
+        padDigits: Int = 2,
+    ): Int = withContext(Dispatchers.IO) {
+        if (orderedIds.isEmpty()) return@withContext 0
+        val cleanPrefix = sanitizeFileName(prefix).trimEnd('_', '-', ' ')
+        if (cleanPrefix.isEmpty()) return@withContext 0
+        val width = maxOf(
+            padDigits,
+            (startNumber + orderedIds.size - 1).coerceAtLeast(1).toString().length,
+        )
+        var renamed = 0
+        orderedIds.forEachIndexed { idx, id ->
+            val entity = mediaDao.get(id) ?: return@forEachIndexed
+            val (_, origExt) = splitNameAndExt(entity.displayName)
+            val seq = (startNumber + idx).coerceAtLeast(0).toString().padStart(width, '0')
+            val finalName = "${cleanPrefix}_$seq$origExt"
+            if (finalName != entity.displayName) {
+                mediaDao.updateDisplayName(id, finalName)
+            }
+            renamed++
+        }
+        renamed
+    }
+
+    @Suppress("DEPRECATION")
+    suspend fun cropImage(
+        mediaId: Long,
+        rect: CropNormalizedRect,
+        rotationQuarters: Int = 0,
+        saveMode: CropSaveMode = CropSaveMode.SAVE_AS_NEW,
+    ): Long? = withContext(Dispatchers.IO) {
+        val entity = mediaDao.get(mediaId) ?: return@withContext null
+        if (entity.mediaType != "image") return@withContext null
+
+        val sourceBmp = loadFullImage(entity, maxSize = 4096) ?: return@withContext null
+        val q = ((rotationQuarters % 4) + 4) % 4
+        val rotated = if (q != 0) {
+            val matrix = Matrix().apply { postRotate(q * 90f) }
+            Bitmap.createBitmap(sourceBmp, 0, 0, sourceBmp.width, sourceBmp.height, matrix, true)
+        } else {
+            sourceBmp
+        }
+        var cropped: Bitmap? = null
+        try {
+            val l = rect.left.coerceIn(0f, 0.98f)
+            val t = rect.top.coerceIn(0f, 0.98f)
+            val r = rect.right.coerceIn(l + 0.02f, 1f)
+            val b = rect.bottom.coerceIn(t + 0.02f, 1f)
+            val px = (l * rotated.width).toInt().coerceIn(0, (rotated.width - 1).coerceAtLeast(0))
+            val py = (t * rotated.height).toInt().coerceIn(0, (rotated.height - 1).coerceAtLeast(0))
+            val pw = ((r * rotated.width).toInt() - px).coerceIn(1, (rotated.width - px).coerceAtLeast(1))
+            val ph = ((b * rotated.height).toInt() - py).coerceIn(1, (rotated.height - py).coerceAtLeast(1))
+            cropped = Bitmap.createBitmap(rotated, px, py, pw, ph)
+            val croppedW = cropped.width
+            val croppedH = cropped.height
+
+            val (format, outMime, outExt) = when {
+                entity.mimeType.equals("image/png", ignoreCase = true) ->
+                    Triple(Bitmap.CompressFormat.PNG, "image/png", ".png")
+                entity.mimeType.equals("image/webp", ignoreCase = true) -> {
+                    val fmt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        Bitmap.CompressFormat.WEBP_LOSSY
+                    } else {
+                        Bitmap.CompressFormat.WEBP
+                    }
+                    Triple(fmt, "image/webp", ".webp")
+                }
+                else -> Triple(Bitmap.CompressFormat.JPEG, "image/jpeg", ".jpg")
+            }
+            val encodedOut = java.io.ByteArrayOutputStream()
+            val quality = if (format == Bitmap.CompressFormat.PNG) 100 else 92
+            if (!cropped.compress(format, quality, encodedOut)) return@withContext null
+            val croppedBytes = encodedOut.toByteArray()
+            val contentHash = MessageDigest.getInstance("SHA-256").digest(croppedBytes).toHex()
+            val pHash = runCatching { PerceptualHash.computeFromBitmap(cropped) }.getOrNull()
+
+            // compressThumbWebp recycles the passed bitmap, so build/scale thumbnail last.
+            val thumbBmp = if (maxOf(croppedW, croppedH) > THUMB_MAX) {
+                scaleDown(cropped, THUMB_MAX)
+            } else {
+                cropped
+            }
+            val thumbBytes = compressThumbWebp(thumbBmp)
+            cropped = null
+
+            val uuid = UUID.randomUUID().toString()
+            val newEncName = "$uuid.bin"
+            val newThumbName = "$uuid.thumb.bin"
+            val newEncFile = File(mediaDir, newEncName)
+            val newThumbFile = File(thumbDir, newThumbName)
+            try {
+                croppedBytes.inputStream().use { src ->
+                    newEncFile.outputStream().use { dst -> crypto.encrypt(src, dst) }
+                }
+                newThumbFile.writeBytes(crypto.encryptBytes(thumbBytes))
+            } catch (e: Exception) {
+                newEncFile.delete()
+                newThumbFile.delete()
+                throw e
+            }
+
+            val effectiveOverwrite = saveMode == CropSaveMode.OVERWRITE && !entity.isExternalLink
+            if (effectiveOverwrite) {
+                val oldEncName = entity.encryptedName
+                val oldThumbName = entity.encryptedThumbName
+                mediaDao.update(
+                    entity.copy(
+                        mimeType = outMime,
+                        encryptedName = newEncName,
+                        encryptedThumbName = newThumbName,
+                        sizeBytes = croppedBytes.size.toLong(),
+                        width = croppedW,
+                        height = croppedH,
+                        contentHash = contentHash,
+                        perceptualHash = pHash,
+                    ),
+                )
+                val cachePrefix = "${entity.id}_"
+                fullImageCache.snapshot().keys
+                    .filter { it.startsWith(cachePrefix) }
+                    .forEach { fullImageCache.remove(it) }
+                oldThumbName?.let {
+                    evictThumbnails(it)
+                    File(thumbDir, it).delete()
+                }
+                if (oldEncName.isNotBlank()) {
+                    File(mediaDir, oldEncName).delete()
+                }
+                return@withContext entity.id
+            } else {
+                val (stem, _) = splitNameAndExt(entity.displayName)
+                val now = System.currentTimeMillis()
+                val newName = "${stem.ifBlank { "image" }}_crop$outExt"
+                val insertedId = mediaDao.insert(
+                    MediaEntity(
+                        displayName = newName,
+                        mimeType = outMime,
+                        mediaType = "image",
+                        encryptedName = newEncName,
+                        encryptedThumbName = newThumbName,
+                        sizeBytes = croppedBytes.size.toLong(),
+                        width = croppedW,
+                        height = croppedH,
+                        durationMs = null,
+                        takenAt = now,
+                        importedAt = now,
+                        isR18 = entity.isR18,
+                        favorite = entity.favorite,
+                        tagsJson = entity.tagsJson,
+                        tagStatus = entity.tagStatus,
+                        contentHash = contentHash,
+                        tagsUpdatedAt = entity.tagsUpdatedAt,
+                        perceptualHash = pHash,
+                        collectionsUpdatedAt = now,
+                        suppressedTagsJson = entity.suppressedTagsJson,
+                    ),
+                )
+                val tags = entity.tagList()
+                if (tags.isNotEmpty()) {
+                    mediaDao.insertMediaTags(
+                        tags.map { t -> MediaTagEntity(insertedId, t, 1.0f, "manual") },
+                    )
+                }
+                val albumLinks = albumDao.allAlbumsWithItemsOnce()
+                    .filter { row -> row.items.any { it.id == entity.id } }
+                albumLinks.forEach { row ->
+                    albumDao.link(AlbumMediaCrossRef(row.album.id, insertedId, addedAt = now))
+                }
+                return@withContext insertedId
+            }
+        } finally {
+            if (rotated !== sourceBmp && rotated !== cropped) {
+                runCatching { if (!rotated.isRecycled) rotated.recycle() }
+            }
+            if (cropped != null && cropped !== sourceBmp) {
+                runCatching { if (!cropped.isRecycled) cropped.recycle() }
+            }
+        }
+    }
+
+    suspend fun scanSeriesClusters(
+        ignoredSignatures: Set<String> = emptySet(),
+        forceRefresh: Boolean = false,
+    ): List<SeriesClusterCandidate> = withContext(Dispatchers.IO) {
+        val allMedia = mediaDao.allOnce()
+        val albums = albumDao.allAlbumsWithItemsOnce()
+        val maxTs = allMedia.maxOfOrNull { maxOf(it.importedAt, it.tagsUpdatedAt, it.collectionsUpdatedAt) } ?: 0L
+        val albumSig = albums.joinToString(";") { row ->
+            "${row.album.id}:${row.items.size}:${row.album.clusterKind.orEmpty()}"
+        }
+        val key = "${allMedia.size}:$maxTs:${albums.size}:$albumSig:${ignoredSignatures.sorted().joinToString("|")}"
+        if (!forceRefresh) {
+            cachedSeriesResult?.takeIf { it.signatureKey == key }?.let { return@withContext it.candidates }
+        }
+        val features = mediaDao.allActiveAiFeatures().associateBy { it.mediaId }
+        val detected = SeriesClusterDetector.detect(
+            allMedia = allMedia,
+            albums = albums,
+            ignoredSignatures = ignoredSignatures,
+            aiFeatures = features,
+        )
+        cachedSeriesResult = SeriesCacheEntry(key, detected)
+        // #3：把识别结果落库（v11），下次进入「套图归档」可以直接回放，不必全库重算。
+        val now = System.currentTimeMillis()
+        albumDao.upsertSeriesGroups(
+            detected.map { c ->
+                SeriesGroupEntity(
+                    signature = c.signature,
+                    clusterKind = c.kind.name,
+                    albumId = c.targetExistingAlbum?.id,
+                    memberIds = c.items.joinToString(",") { it.id.toString() },
+                    memberCount = c.items.size,
+                    suggestedName = c.suggestedName,
+                    reason = c.reason,
+                    detectedAt = now,
+                )
+            },
+        )
+        detected
+    }
+
+    suspend fun findSeriesClusterForMedia(
+        mediaId: Long,
+        ignoredSignatures: Set<String> = emptySet(),
+    ): SeriesClusterCandidate? {
+        val candidate = scanSeriesClusters(ignoredSignatures = ignoredSignatures)
+            .firstOrNull { c -> c.items.any { it.id == mediaId } }
+            ?: return null
+        return refineMangaContinuity(candidate)
+    }
+
+    /**
+     * 第 5 批 · 漫画四维连贯复核。
+     *
+     * `SeriesClusterDetector` 只能看到 pHash / 向量 / 标签，**看不到像素**，
+     * 所以「被切开的条漫」经常因为中间画面完全不同而被判成"没关系"或误判成差分。
+     * 这里对候选组按顺序抽样相邻页（最多 8 对），用真实像素补两条硬证据：
+     *  - 信号 A：前图底部 16px 与后图顶部 16px 是否无缝衔接 → 直接判连贯条漫；
+     *  - 8×8 分块：整组都是「锁死背景 + 局部变化」→ 判差分，且**严禁**再当漫画。
+     */
+    private suspend fun refineMangaContinuity(
+        candidate: SeriesClusterCandidate,
+    ): SeriesClusterCandidate {
+        val items = candidate.items
+        if (items.size < 2) return candidate
+        val pairCount = kotlin.math.min(items.size - 1, 8)
+        var seamHits = 0
+        var fineDiffs = 0
+        var bigChanges = 0
+        var sampled = 0
+        val seamPairs = ArrayList<String>(pairCount)
+
+        for (i in 0 until pairCount) {
+            val a = items[i]
+            val b = items[i + 1]
+            if (a.mediaType != "image" || b.mediaType != "image") continue
+            if (!MangaContinuityAnalyzer.sameWidth(a.width, b.width)) continue
+            val bmpA = runCatching { loadFullImage(a, maxSize = 256) }.getOrNull() ?: continue
+            val bmpB = runCatching { loadFullImage(b, maxSize = 256) }.getOrNull() ?: continue
+            val pxA = IntArray(bmpA.width * bmpA.height)
+            val pxB = IntArray(bmpB.width * bmpB.height)
+            bmpA.getPixels(pxA, 0, bmpA.width, 0, 0, bmpA.width, bmpA.height)
+            bmpB.getPixels(pxB, 0, bmpB.width, 0, 0, bmpB.width, bmpB.height)
+            // 注意：loadFullImage 返回的是 LruCache 共享位图，绝不能 recycle，
+            // 否则其它页面再取同一张图会命中已回收对象直接崩。
+
+            val bottom = MangaContinuityAnalyzer.edgeProfile(pxA, bmpA.width, bmpA.height, fromTop = false)
+            val top = MangaContinuityAnalyzer.edgeProfile(pxB, bmpB.width, bmpB.height, fromTop = true)
+            val seam = MangaContinuityAnalyzer.isSeamContinuous(bottom, top)
+            val diff = MangaContinuityAnalyzer.blockDiffOf(
+                pxA, bmpA.width, bmpA.height,
+                pxB, bmpB.width, bmpB.height,
+            )
+            sampled++
+            if (seam) {
+                seamHits++
+                if (seamPairs.size < 3) {
+                    seamPairs += "${a.displayName.take(18)} ↕ ${b.displayName.take(18)}"
+                }
+            }
+            when (
+                MangaContinuityAnalyzer.classifyPair(
+                    blockDiff = diff,
+                    phashDistance = null,
+                    dinoCosine = null,
+                    seamContinuous = seam,
+                )
+            ) {
+                MangaContinuityAnalyzer.PairClass.FINE_DIFF -> fineDiffs++
+                MangaContinuityAnalyzer.PairClass.MANGA_PAGE -> bigChanges++
+                else -> Unit
+            }
+        }
+
+        if (sampled == 0) return candidate
+        AppLogger.i(
+            "MangaContinuity",
+            "cluster=${candidate.signature} sampled=$sampled seam=$seamHits fineDiff=$fineDiffs bigChange=$bigChanges",
+        )
+
+        // 铁律 1：只要多数相邻页上下边缘无缝 → 归根到底是同一条被切开的条漫，
+        // 即使中间画面完全不同也必须判连贯漫画，绝不能判差分。
+        if (seamHits * 2 >= sampled) {
+            val tallStrip = items.all { it.width > 0 && it.height >= it.width * 1.35f }
+            val kind = if (tallStrip) SeriesClusterKind.VERTICAL_MANGA else SeriesClusterKind.FILENAME_SERIES
+            return candidate.copy(
+                kind = kind,
+                reason = "上下边缘无缝衔接 ${seamHits}/${sampled} 处 · 判定为连贯条漫" +
+                    if (seamPairs.isNotEmpty()) "（${seamPairs.first()}）" else "",
+            )
+        }
+
+        // 铁律 2：整组都满足「≥55% 锁死 + 5~40% 局部变化」→ 精细差分，
+        // 严禁归入漫画；同时把 kind 明确写成 VISUAL_ALT，避免 UI 上被当成页码序列。
+        if (fineDiffs * 2 > sampled && bigChanges == 0) {
+            return candidate.copy(
+                kind = SeriesClusterKind.VISUAL_ALT,
+                reason = "同构图局部变化 ${fineDiffs}/${sampled} 处 · 8×8 分块判定为精细差分",
+            )
+        }
+
+        return candidate
+    }
+
+    suspend fun refineAlbumClusterTags(albumId: Long): TagRefinementSummary = withContext(Dispatchers.IO) {
+        val row = albumDao.allAlbumsWithItemsOnce().firstOrNull { it.album.id == albumId }
+            ?: return@withContext TagRefinementSummary(0, 0, 0)
+        val activeItems = row.items.filter { it.trashedAt == 0L }
+        if (activeItems.size < 2) return@withContext TagRefinementSummary(0, 0, 0)
+
+        val existingRefsByMedia = HashMap<Long, List<MediaTagEntity>>(activeItems.size)
+        val inputs = activeItems.map { entity ->
+            val refs = mediaDao.getMediaTags(entity.id)
+            existingRefsByMedia[entity.id] = refs
+            val manual = refs.filter { it.source == "manual" }.mapTo(HashSet()) { it.tag }
+            val auto = entity.tagList().filterNot { it in manual }
+            ClusterTagInput(
+                mediaId = entity.id,
+                autoTags = auto,
+                manualTags = manual,
+                suppressedTags = entity.suppressedTagList().toSet(),
+            )
+        }
+        val clusterKind = row.album.clusterKind ?: "comic"
+        val updates = SeriesTagConsensusRefiner.refine(inputs, clusterKind)
+        if (updates.isEmpty()) return@withContext TagRefinementSummary(0, 0, 0)
+
+        val byId = activeItems.associateBy { it.id }
+        val now = System.currentTimeMillis()
+        var addedTotal = 0
+        var removedTotal = 0
+        var updatedCount = 0
+        for (u in updates) {
+            val latest = byId[u.mediaId] ?: continue
+            val refs = existingRefsByMedia[u.mediaId].orEmpty()
+            val manualTags = refs.filter { it.source == "manual" }.map { it.tag }
+            val confMap = refs.associate { it.tag to it.confidence }
+            val merged = (manualTags + u.finalAutoTags).distinct()
+            val newRefs = merged.map { t ->
+                val isManual = t in manualTags
+                MediaTagEntity(
+                    mediaId = u.mediaId,
+                    tag = t,
+                    confidence = confMap[t] ?: if (isManual) 1.0f else 0.78f,
+                    source = if (isManual) "manual" else "auto",
+                )
+            }
+            mediaDao.applyTagResult(
+                id = u.mediaId,
+                isR18 = latest.isR18,
+                tagsJson = tagsToJson(merged),
+                updatedAt = now,
+                status = latest.tagStatus,
+                needsReview = latest.needsReview,
+                lowConfidenceTagsJson = latest.lowConfidenceTagsJson,
+                tagEntities = newRefs,
+            )
+            addedTotal += u.addedTags.size
+            removedTotal += u.removedTags.size
+            updatedCount++
+        }
+        if (updatedCount > 0) invalidateSeriesCache()
+        TagRefinementSummary(updatedCount, addedTotal, removedTotal)
+    }
+
+    suspend fun findSimilarByStyleOrCharacter(
+        mediaId: Long,
+        limit: Int = 24,
+    ): List<SimilarRecommendation> = withContext(Dispatchers.IO) {
+        val features = mediaDao.allActiveAiFeatures().associateBy { it.mediaId }
+        SeriesClusterDetector.findSimilarByStyleOrCharacter(
+            targetId = mediaId,
+            allMedia = mediaDao.allOnce(),
+            aiFeatures = features,
+            limit = limit,
+        )
+    }
+
+    suspend fun findSimilarByComposition(
+        mediaId: Long,
+        limit: Int = 24,
+    ): List<SimilarRecommendation> = withContext(Dispatchers.IO) {
+        val features = mediaDao.allActiveAiFeatures().associateBy { it.mediaId }
+        SeriesClusterDetector.findSimilarByComposition(
+            targetId = mediaId,
+            allMedia = mediaDao.allOnce(),
+            aiFeatures = features,
+            limit = limit,
+        )
+    }
+
+    private fun isBackingReadable(entity: MediaEntity): Boolean {
+        if (entity.isExternalLink) {
+            val uri = runCatching { Uri.parse(entity.sourceUri) }.getOrNull() ?: return false
+            return runCatching {
+                resolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false
+            }.getOrDefault(false)
+        }
+        return entity.encryptedName.isNotBlank() && File(mediaDir, entity.encryptedName).exists()
+    }
+
+    private fun sanitizeFileName(raw: String): String =
+        raw.replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001F]"), "_").trim()
+
+    private fun splitNameAndExt(name: String): Pair<String, String> {
+        val dot = name.lastIndexOf('.')
+        return if (dot > 0 && dot < name.length - 1) {
+            val ext = name.substring(dot)
+            if (ext.length <= 8 && ext.drop(1).all { it.isLetterOrDigit() }) {
+                name.substring(0, dot) to ext
+            } else {
+                name to ""
+            }
+        } else {
+            name to ""
+        }
+    }
+
+    suspend fun resetTagging(ids: List<Long>) = withContext(Dispatchers.IO) {
+        if (ids.isNotEmpty()) {
+            mediaDao.resetSelectedTaggingAndRefs(ids)
+            invalidateAiCaches()
+        }
+    }
+
+    suspend fun exportToTree(
+        ids: List<Long>,
+        treeUri: Uri,
+        onProgress: (index: Int, total: Int, name: String, fraction: Float) -> Unit = { _, _, _, _ -> },
+    ): ExportBatchResult = withContext(Dispatchers.IO) {
+        val directory = DocumentFile.fromTreeUri(appContext, treeUri)
+            ?: return@withContext ExportBatchResult(0, ids.size, listOf("无法打开选择的文件夹"))
+        var exported = 0
+        var failed = 0
+        val errors = mutableListOf<String>()
+        ids.forEachIndexed { index, id ->
+            val entity = mediaDao.get(id)
+            if (entity == null) {
+                failed++
+                errors += "找不到媒体 $id"
+                return@forEachIndexed
+            }
+            val mime = exportMime(entity)
+            val name = uniqueDocumentName(directory, entity.displayName)
+            val document = try {
+                directory.createFile(mime, name)
+            } catch (_: Exception) {
+                null
+            }
+            if (document == null) {
+                failed++
+                errors += "无法创建 ${entity.displayName}"
+                return@forEachIndexed
+            }
+            val ok = try {
+                export(entity.id, document.uri) { fraction ->
+                    onProgress(index, ids.size, entity.displayName, fraction)
+                }
+            } catch (_: Exception) {
+                false
+            }
+            if (ok) {
+                exported++
+            } else {
+                failed++
+                errors += entity.displayName
+                document.delete()
+            }
+        }
+        ExportBatchResult(exported, failed, errors)
+    }
+
+    private fun exportMime(entity: MediaEntity): String {
+        val mime = entity.mimeType
+        if (mime.contains("/") && !mime.endsWith("/*")) return mime
+        return if (entity.mediaType == "video") "video/mp4" else "image/jpeg"
+    }
+
+    private fun uniqueDocumentName(directory: DocumentFile, rawName: String): String {
+        val name = rawName.ifBlank { "media_${System.currentTimeMillis()}" }
+        if (directory.findFile(name) == null) return name
+        val dot = name.lastIndexOf('.')
+        val base = if (dot > 0) name.substring(0, dot) else name
+        val extension = if (dot > 0) name.substring(dot) else ""
+        for (index in 1..999) {
+            val candidate = "$base ($index)$extension"
+            if (directory.findFile(candidate) == null) return candidate
+        }
+        return "$base ${System.currentTimeMillis()}$extension"
+    }
+
+    suspend fun resetTagging() = withContext(Dispatchers.IO) {
+        mediaDao.resetAllTaggingAndRefs()
+    }
+
+    /**
+     * Re-encrypts files written with the old whole-file Keystore format into the
+     * chunked media-key format. The old format can take minutes for a 30 MB video
+     * because every block goes through Android Keystore; after this pass, opening
+     * and tagging are fast. Safe to call repeatedly: current files are skipped.
+     */
+    suspend fun optimizeEncryptionIfNeeded(
+        onProgress: (done: Int, total: Int, itemFraction: Float) -> Unit = { _, _, _ -> },
+    ): EncryptionOptimizationResult = migrationMutex.withLock {
+        withContext(Dispatchers.IO) {
+            cleanMigrationTemps()
+            val files = (mediaDir.listFiles()?.toList().orEmpty() +
+                thumbDir.listFiles()?.toList().orEmpty())
+                .filter { it.isFile && it.length() > 8 && crypto.isLegacy(it) }
+                .sortedBy { it.length() }
+            var migrated = 0
+            var failed = 0
+            files.forEachIndexed { index, file ->
+                onProgress(index, files.size, 0f)
+                val ok = runCatching {
+                    migrateLegacyFile(file) { fraction ->
+                        onProgress(index, files.size, fraction)
+                    }
+                }.getOrDefault(false)
+                if (ok) migrated++ else failed++
+                onProgress(index + 1, files.size, 0f)
+            }
+            EncryptionOptimizationResult(migrated, failed)
+        }
+    }
+
+    private fun cleanMigrationTemps() {
+        (mediaDir.listFiles()?.toList().orEmpty() + thumbDir.listFiles()?.toList().orEmpty())
+            .filter { it.name.endsWith(MIGRATION_SUFFIX) }
+            .forEach { runCatching { it.delete() } }
+    }
+
+    private fun migrateLegacyFile(file: File, onFraction: (Float) -> Unit): Boolean {
+        val total = file.length().coerceAtLeast(1L)
+        val temp = File(file.parentFile, file.name + MIGRATION_SUFFIX)
+        var lastFraction = -1f
+        return try {
+            crypto.decryptingInputStream(file) { read ->
+                val fraction = (read.toFloat() / total).coerceIn(0f, 0.99f)
+                if (fraction - lastFraction >= 0.01f) {
+                    lastFraction = fraction
+                    onFraction(fraction)
+                }
+            }.use { plain ->
+                temp.outputStream().use { out -> crypto.encrypt(plain, out) }
+            }
+            if (temp.length() <= 8) return false
+            val magic = ByteArray(4)
+            var magicRead = 0
+            temp.inputStream().use { stream ->
+                while (magicRead < magic.size) {
+                    val read = stream.read(magic, magicRead, magic.size - magicRead)
+                    if (read < 0) break
+                    magicRead += read
+                }
+            }
+            if (magicRead != magic.size || !magic.contentEquals(MAGIC_V3)) return false
+            try {
+                Files.move(
+                    temp.toPath(),
+                    file.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: Exception) {
+                Files.move(
+                    temp.toPath(),
+                    file.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+            onFraction(1f)
+            true
+        } catch (_: Exception) {
+            false
+        } finally {
+            temp.delete()
+        }
+    }
+
+    suspend fun diagnose(mediaId: Long): TagDiagnostics? = withContext(Dispatchers.IO) {
+        val entity = mediaDao.get(mediaId) ?: return@withContext null
+        if (entity.mediaType == "video") {
+            if (entity.isExternalLink) {
+                val uri = Uri.parse(entity.sourceUri)
+                autoTagger.diagnoseVideoUri(uri, entity.displayName, entity.durationMs)
+            } else {
+                val source = File(mediaDir, entity.encryptedName)
+                if (source.exists() && !crypto.isLegacy(source)) {
+                    crypto.openMediaDataSource(source).use { ds ->
+                        autoTagger.diagnoseVideoDataSource(ds, entity.displayName, entity.durationMs)
+                    }
+                } else {
+                    val temp = decryptToTemp(entity)
+                    try {
+                        autoTagger.diagnoseVideo(temp, entity.displayName, entity.durationMs)
+                    } finally {
+                        temp.delete()
+                    }
+                }
+            }
+        } else {
+            val temp = copyOrDecryptToTemp(entity)
+            try {
+                autoTagger.diagnoseImage(temp, entity.displayName)
+            } finally {
+                temp.delete()
+            }
+        }
+    }
+
+    /**
+     * 用户显式触发的打标（设置页“全库重打 / 补标”、勾选重打）。
+     * [targetIds] 为 null 才表示全库；导入链路请走 [tagImported]。
+     */
+    suspend fun tagPending(
+        options: TaggingOptions = TaggingOptions(),
+        targetIds: Set<Long>? = null,
+        includeBackfill: Boolean = false,
+        retryFailed: Boolean = false,
+        onProgress: (TaggingProgress) -> Unit,
+    ): TaggingSummary = tagPendingInternal(
+        options = options,
+        targetIds = targetIds,
+        includeBackfill = includeBackfill,
+        retryFailed = retryFailed,
+        onProgress = onProgress,
+    )
+
+    /**
+     * #21 导入触发的自动打标：队列 = 本次新导入的 mediaId ∩ 未打标。
+     *
+     * 这个入口不接受“全库”语义，也永远不做特征回填：即使库里躺着几千张旧版本号、
+     * 甚至仍处于 pending 的老图，它们也不会被这次导入顺带打标。全库回填只能走
+     * [backfillAiFeaturesIfNeeded]（设置页显式按钮）。
+     */
+    suspend fun tagImported(
+        mediaIds: Collection<Long>,
+        options: TaggingOptions = TaggingOptions(),
+        onProgress: (TaggingProgress) -> Unit = {},
+    ): TaggingSummary {
+        val ids = mediaIds.toHashSet()
+        if (ids.isEmpty()) return TaggingSummary(0, 0, emptyList())
+        return tagPendingInternal(
+            options = options,
+            targetIds = ids,
+            includeBackfill = false,
+            retryFailed = false,
+            onProgress = onProgress,
+        )
+    }
+
+    private suspend fun tagPendingInternal(
+        options: TaggingOptions,
+        targetIds: Set<Long>?,
+        includeBackfill: Boolean,
+        retryFailed: Boolean,
+        onProgress: (TaggingProgress) -> Unit,
+    ): TaggingSummary = withContext(Dispatchers.IO) {
+        val pending = if (targetIds == null) {
+            mediaDao.pendingTagging(retryFailed)
+        } else {
+            // 只在目标 id 里取未打标项，绝不退化成全库扫描。
+            targetIds.chunked(SQL_ID_CHUNK)
+                .flatMap { chunk -> mediaDao.pendingTaggingByIds(chunk, retryFailed) }
+                .distinctBy { it.id }
+                .sortedWith(compareBy({ it.importedAt }, { it.id }))
+        }
+        if (pending.isEmpty()) {
+            return@withContext TaggingSummary(0, 0, emptyList())
+        }
+        onProgress(
+            TaggingProgress(
+                processed = 0,
+                total = pending.size,
+                fileName = "正在准备本地模型…",
+                fraction = 0f,
+                phase = "prepare",
+            ),
+        )
+        autoTagger.configure(options)
+        autoTagger.ensureLoaded { status ->
+            onProgress(
+                TaggingProgress(
+                    processed = 0,
+                    total = pending.size,
+                    fileName = status,
+                    fraction = 0f,
+                    phase = "prepare",
+                ),
+            )
+        }
+        if (options.mode == TaggingMode.HIGH) {
+            autoTagger.ensureHighLoaded { status ->
+                onProgress(
+                    TaggingProgress(
+                        processed = 0,
+                        total = pending.size,
+                        fileName = status,
+                        fraction = 0f,
+                        phase = "prepare",
+                    ),
+                )
+            }
+        }
+
+        val hasBackfill = autoTagger.supportsAiBackfill()
+        val extraSiglipBackfill = if (hasBackfill && targetIds == null && includeBackfill) {
+            mediaDao.mediaMissingFeatureStage(STAGE_SIGLIP, STAGE_SIGLIP_ATTEMPTED)
+        } else {
+            emptyList()
+        }
+        val extraJtpBackfill = if (hasBackfill && options.enableFurryJtp && targetIds == null && includeBackfill) {
+            mediaDao.mediaMissingFeatureStage(STAGE_JTP, STAGE_JTP_ATTEMPTED)
+                .filter { it.mediaType == "image" }
+        } else {
+            emptyList()
+        }
+
+        val totalItems = pending.size
+        // #27 唯一进度口径：(已完成张数 + 当前张内阶段权重) / 总张数。
+        val tracker = TaggingProgressTracker(totalItems)
+
+        var tagged = 0
+        var failed = 0
+        var memoryDowngraded = false
+        var stoppedByUser = false
+        val errors = mutableListOf<String>()
+        val failureItems = mutableListOf<TaggingFailureItem>()
+        val lightProcessedEntities = mutableListOf<MediaEntity>()
+        val preserveRatingIds = mutableSetOf<Long>()
+        val pendingVideoReps = HashMap<Long, ByteArray>()
+        var processedCount = 0
+        var lastEtaMs: Long? = null
+        // 图片与视频耗时差一整档，混在一起取平均会让 ETA 严重偏差。
+        var imageCostMs = 0L
+        var videoDurationSum = 0L
+        var imageDone = 0
+        var videoCostMs = 0L
+        var videoDone = 0
+        try {
+            for ((index, entity) in pending.withIndex()) {
+                if (!awaitTaggingUnpaused()) {
+                    stoppedByUser = true
+                    break
+                }
+                val itemStartedAt = SystemClock.elapsedRealtime()
+                fun report(stage: String, itemFraction: Float) {
+                    onProgress(
+                        TaggingProgress(
+                            processed = tracker.completed,
+                            total = totalItems,
+                            fileName = entity.displayName,
+                            fraction = tracker.onItemProgress(itemFraction),
+                            etaMs = lastEtaMs,
+                            stage = stage,
+                        ),
+                    )
+                }
+                report("正在解密…", 0f)
+                var itemOutcome = TaggingItemOutcome.TAGGED
+                try {
+                    val result = tagEntityWithWatchdog(entity) { stage, itemFraction ->
+                        report(stage, itemFraction)
+                    }
+                    if (!awaitTaggingUnpaused()) {
+                        stoppedByUser = true
+                        break
+                    }
+                    if (result.memoryDowngraded) memoryDowngraded = true
+                    val hasFeatures = result.wdRawProbs != null ||
+                        result.blockHash != null ||
+                        result.faceCount > 0 ||
+                        result.aestheticScore > 0f
+                    val committed = database.withTransaction {
+                        val latest = mediaDao.get(entity.id)?.takeIf { it.trashedAt == 0L }
+                            ?: return@withTransaction false
+                        val now = System.currentTimeMillis()
+                        val preserveRating = latest.tagStatus.startsWith("retag_") ||
+                            latest.tagsUpdatedAt != entity.tagsUpdatedAt
+                        applyAutomaticTags(
+                            latest = latest,
+                            tags = result.tags,
+                            confidences = result.tagConfidences,
+                            rating = if (preserveRating) latest.isR18 else result.isR18,
+                            now = now,
+                        )
+                        if (hasFeatures) {
+                            val sparse = result.wdRawProbs?.let { probs ->
+                                AiFeatureCodec.encodeSparseTags(
+                                    wdProbs = probs,
+                                    jtpProbs = null,
+                                    wdCategories = result.wdCategories,
+                                )
+                            }
+                            val prevFeature = mediaDao.getAiFeature(entity.id)
+                            var stageMask = (prevFeature?.stageMask ?: 0) or STAGE_LIGHT
+                            if (preserveRating) {
+                                stageMask = stageMask and (STAGE_JTP or STAGE_JTP_ATTEMPTED).inv()
+                            }
+                            mediaDao.upsertAiFeature(
+                                MediaAiFeatureEntity(
+                                    mediaId = entity.id,
+                                    siglipVec = prevFeature?.siglipVec,
+                                    wdJtpSparse = sparse ?: prevFeature?.wdJtpSparse,
+                                    blockHash = result.blockHash ?: prevFeature?.blockHash,
+                                    faceCenterX = result.faceCenterX,
+                                    faceCenterY = result.faceCenterY,
+                                    faceBoxNorm = result.faceBoxNorm,
+                                    faceCount = result.faceCount,
+                                    aestheticScore = result.aestheticScore,
+                                    textRatio = result.textRatio,
+                                    stageMask = stageMask,
+                                    updatedAt = now,
+                                ),
+                            )
+                        }
+                        if (preserveRating) preserveRatingIds += entity.id
+                        true
+                    }
+                    if (!committed) {
+                        // 打标期间被删除 / 移入回收站：也要计入“已完成”，否则进度条会停在原地。
+                        itemOutcome = TaggingItemOutcome.SKIPPED
+                    } else {
+                        if (hasFeatures) {
+                            lightProcessedEntities += entity
+                            result.videoRepJpeg?.let { bytes ->
+                                if (pendingVideoReps.size < 80) pendingVideoReps[entity.id] = bytes
+                            }
+                        }
+                        tagged++
+                    }
+                } catch (e: TaggingTimeoutException) {
+                    runCatching { mediaDao.markTaggingFailed(entity.id) }
+                    throw e
+                } catch (e: Throwable) {
+                    // 单张失败必须彻底隔离。这里刻意用 Throwable：
+                    //  · 损坏 .webp / 超大图解码会抛 OutOfMemoryError（Error，不是 Exception）
+                    //  · ONNX 原生层异常偶尔以 Error 形式冒出来
+                    // 只有"取消"才向上传播，其余一律就地吞掉并继续下一张。
+                    if (!TaggingGates.shouldIsolateFailure(e)) throw e
+                    if (taggingCancelled) {
+                        stoppedByUser = true
+                        break
+                    }
+                    val cleanReason = humanizeTaggingError(e)
+                    failed++
+                    itemOutcome = TaggingItemOutcome.FAILED
+                    errors += "${entity.displayName}: $cleanReason"
+                    failureItems += TaggingFailureItem(entity.displayName, cleanReason)
+                    // 记录足够定位的信息：文件名、MIME、是否视频、完整异常栈。
+                    AppLogger.import(
+                        "tag_failed",
+                        "name=${entity.displayName} mime=${entity.mimeType} " +
+                            "video=${entity.mediaType == "video"} reason=$cleanReason",
+                        e as? Throwable,
+                    )
+                    runCatching { mediaDao.markTaggingFailed(entity.id) }
+                }
+                processedCount = index + 1
+                val itemFractionAfter = tracker.onItemFinished(itemOutcome)
+                val itemCostMs = (SystemClock.elapsedRealtime() - itemStartedAt).coerceAtLeast(1L)
+                if (entity.mediaType == "video") {
+                    videoCostMs += itemCostMs
+                    videoDurationSum += (entity.durationMs ?: 0L).coerceAtLeast(1L)
+                    videoDone++
+                } else {
+                    imageCostMs += itemCostMs
+                    imageDone++
+                }
+                val rest = pending.subList(processedCount, pending.size)
+                val perImage = if (imageDone > 0) imageCostMs.toDouble() / imageDone else 900.0
+                val perVideo = if (videoDone > 0) videoCostMs.toDouble() / videoDone else perImage * 10.0
+                val avgVideoDuration = if (videoDone > 0) videoDurationSum.toDouble() / videoDone else 0.0
+                val remainingMs = rest.sumOf {
+                    if (it.mediaType == "video") {
+                        if (avgVideoDuration > 0.0) {
+                            perVideo * ((it.durationMs ?: 0L).coerceAtLeast(1L) / avgVideoDuration)
+                                .coerceIn(0.3, 4.0)
+                        } else {
+                            perVideo
+                        }
+                    } else {
+                        perImage
+                    }
+                }
+                lastEtaMs = if (rest.isNotEmpty()) (remainingMs * 1.08).toLong() + 2_000L else 0L
+                onProgress(
+                    TaggingProgress(
+                        processed = tracker.completed,
+                        total = totalItems,
+                        fileName = entity.displayName,
+                        fraction = itemFractionAfter,
+                        etaMs = lastEtaMs,
+                        stage = "已完成第一阶段识别",
+                    ),
+                )
+                // 温控自适应节流：机身过热时在图间插入 80~250ms 喘息，
+                // 避免持续满载撞温控墙被系统降频甚至杀后台。
+                thermalGapMs()?.let { gap -> delay(gap) }
+            }
+
+            // 第一阶段全部收尾后，进度精确落在 1.0；阶段二/三只是特征补全，不再推动主进度条。
+            if (!stoppedByUser && !taggingCancelled) {
+                onProgress(
+                    TaggingProgress(
+                        processed = tracker.completed,
+                        total = totalItems,
+                        fileName = "",
+                        fraction = tracker.finish(),
+                        etaMs = 0L,
+                        stage = "识别完成",
+                    ),
+                )
+            }
+
+            // Stage 2 & Stage 3 execute strictly serially after Stage 1 sessions unload so RAM stays bounded.
+            if (!stoppedByUser && !taggingCancelled && autoTagger.supportsAiBackfill()) {
+                // 特征补全沿用主进度条的 100%，但把子批次计数放进阶段文案，
+                // 避免“x/y 从 N/N 跳回 0/M”这种看起来像重置的假进度。
+                val enrichProgress: (TaggingProgress) -> Unit = { p ->
+                    onProgress(
+                        p.copy(
+                            processed = totalItems,
+                            total = totalItems,
+                            fraction = 1f,
+                            etaMs = null,
+                            stage = if (p.total > 0 && p.processed > 0) {
+                                "${p.stage}（${p.processed}/${p.total}）"
+                            } else {
+                                p.stage
+                            },
+                        ),
+                    )
+                }
+                val needSiglip = (lightProcessedEntities + extraSiglipBackfill)
+                    .distinctBy { it.id }
+                if (needSiglip.isNotEmpty()) {
+                    autoTagger.ensureDinoVisionOnly { msg ->
+                        onProgress(
+                            TaggingProgress(
+                                processed = totalItems,
+                                total = totalItems,
+                                fileName = msg,
+                                fraction = 1f,
+                                phase = "stage2",
+                                stage = msg.ifBlank { "正在加载视觉/差分特征模型…" },
+                            ),
+                        )
+                    }
+                }
+                if (needSiglip.isNotEmpty() && autoTagger.ensureSiglipVisionOnly { msg ->
+                        onProgress(
+                            TaggingProgress(
+                                processed = totalItems,
+                                total = totalItems,
+                                fileName = msg,
+                                fraction = 1f,
+                                phase = "stage2",
+                                stage = msg.ifBlank { "正在加载语义搜图模型…" },
+                            ),
+                        )
+                    }
+                ) {
+                    runCatching {
+                        runStage2SiglipBatch(
+                            items = needSiglip,
+                            onProgress = enrichProgress,
+                            cachedVideoReps = pendingVideoReps,
+                            fractionStart = 1f,
+                            fractionEnd = 1f,
+                        )
+                    }
+                }
+                autoTagger.releaseSiglipVisionSession()
+
+                if (!taggingCancelled && options.enableFurryJtp) {
+                    val needJtp = (lightProcessedEntities + extraJtpBackfill)
+                        .filter { it.mediaType == "image" }
+                        .distinctBy { it.id }
+                    if (needJtp.isNotEmpty() && autoTagger.ensureJtp3Only { msg ->
+                            onProgress(
+                                TaggingProgress(
+                                    processed = totalItems,
+                                    total = totalItems,
+                                    fileName = msg,
+                                    fraction = 1f,
+                                    phase = "stage3",
+                                    stage = msg.ifBlank { "正在加载兽人增强模型…" },
+                                ),
+                            )
+                        }
+                    ) {
+                        runCatching {
+                            runStage3JtpBatch(
+                                items = needJtp,
+                                onProgress = enrichProgress,
+                                fractionStart = 1f,
+                                fractionEnd = 1f,
+                                maxTags = options.clampedMaxTags,
+                                preserveRatingIds = preserveRatingIds,
+                            )
+                        }
+                    }
+                    autoTagger.releaseJtp3Session()
+                }
+            }
+        } finally {
+            pendingVideoReps.clear()
+            autoTagger.releaseHighSession()
+            autoTagger.releaseAllSessions()
+        }
+        TaggingSummary(
+            tagged = tagged,
+            failed = failed,
+            errors = errors,
+            memoryDowngraded = memoryDowngraded,
+            cancelled = stoppedByUser || taggingCancelled,
+            failures = failureItems,
+            enqueuedIds = pending.map { it.id },
+        )
+    }
+
+    suspend fun queueRetagging(ids: List<Long>? = null) = withContext(Dispatchers.IO) {
+        database.withTransaction {
+            if (ids == null) {
+                mediaDao.queueAllRetagging()
+            } else {
+                ids.distinct().chunked(500).forEach { mediaDao.queueRetagging(it) }
+            }
+        }
+    }
+
+    private suspend fun applyAutomaticTags(
+        latest: MediaEntity,
+        tags: List<String>,
+        confidences: Map<String, Float>,
+        rating: Boolean,
+        now: Long,
+    ) {
+        val suppressed = latest.suppressedTagList().toSet()
+        val previous = mediaDao.getMediaTags(latest.id)
+        val indexed = previous.mapTo(HashSet()) { it.tag }
+        val manual = previous.filter { it.source == "manual" }.map { it.tag } +
+            latest.tagList().filterNot { it in indexed }
+        val manualSet = manual.toSet()
+        val merged = (manual + tags).distinct().filterNot { it in suppressed }
+        mediaDao.applyTagResult(
+            id = latest.id,
+            isR18 = rating,
+            tagsJson = tagsToJson(merged),
+            updatedAt = now,
+            tagEntities = merged.map { tag ->
+                if (tag in manualSet) {
+                    MediaTagEntity(latest.id, tag, confidence = 1f, source = "manual")
+                } else {
+                    MediaTagEntity(latest.id, tag, confidence = confidences[tag] ?: 1f, source = "auto")
+                }
+            },
+        )
+    }
+
+    private suspend fun runStage2SiglipBatch(
+        items: List<MediaEntity>,
+        onProgress: (TaggingProgress) -> Unit,
+        cachedVideoReps: Map<Long, ByteArray> = emptyMap(),
+        fractionStart: Float = 0f,
+        fractionEnd: Float = 1f,
+    ) {
+        val span = (fractionEnd - fractionStart).coerceAtLeast(0f)
+        val totalItems = items.size.coerceAtLeast(1)
+        for ((idx, entity) in items.withIndex()) {
+            if (!awaitTaggingUnpaused()) break
+            val current = mediaDao.getAiFeature(entity.id)
+            val cached = current != null &&
+                (current.stageMask and STAGE_SIGLIP) != 0 &&
+                current.siglipVec != null
+            val preFrac = (fractionStart + (idx.toFloat() / totalItems) * span)
+                .coerceIn(fractionStart, fractionEnd)
+            onProgress(
+                TaggingProgress(
+                    processed = idx,
+                    total = items.size,
+                    fileName = entity.displayName,
+                    fraction = preFrac,
+                    phase = "stage2",
+                    stage = if (cached) "已缓存中文搜图特征" else "构建中文搜图特征",
+                ),
+            )
+            if (cached) {
+                // 已缓存也算“已完成”，否则子进度会卡在这一张上。
+                onProgress(
+                    TaggingProgress(
+                        processed = idx + 1,
+                        total = items.size,
+                        fileName = entity.displayName,
+                        fraction = (fractionStart + ((idx + 1).toFloat() / totalItems) * span)
+                            .coerceIn(fractionStart, fractionEnd),
+                        phase = "stage2",
+                        stage = "已缓存中文搜图特征",
+                    ),
+                )
+                continue
+            }
+            var temp: File? = null
+            var dinoVec: ByteArray? = null
+            val vec = try {
+                val cachedBytes = cachedVideoReps[entity.id]
+                if (cachedBytes != null) {
+                    autoTagger.extractSiglipForEncodedFrame(cachedBytes)
+                } else if (entity.mediaType == "video") {
+                    if (entity.isExternalLink) {
+                        autoTagger.extractSiglipForVideoUri(Uri.parse(entity.sourceUri), entity.durationMs)
+                    } else {
+                        val source = File(mediaDir, entity.encryptedName)
+                        if (source.exists() && !crypto.isLegacy(source)) {
+                            crypto.openMediaDataSource(source).use { ds ->
+                                autoTagger.extractSiglipForVideoDataSource(ds, entity.durationMs)
+                            }
+                        } else {
+                            temp = decryptToTemp(entity)
+                            autoTagger.extractSiglipForVideo(temp, entity.durationMs)
+                        }
+                    }
+                } else {
+                    temp = copyOrDecryptToTemp(entity)
+                    // B2：同一张图一次解出两路向量 —— 512 维语义（检索）+ 384 维视觉（差分/套图）
+                    autoTagger.extractSiglipForImage(temp).also {
+                        dinoVec = runCatching { autoTagger.extractDinoForImage(temp) }.getOrNull()
+                    }
+                }
+            } catch (_: Exception) {
+                null
+            } finally {
+                temp?.delete()
+            }
+            val base = current ?: MediaAiFeatureEntity(mediaId = entity.id)
+            mediaDao.upsertAiFeature(
+                base.copy(
+                    siglipVec = vec ?: base.siglipVec,
+                    dinov2Vec = dinoVec ?: base.dinov2Vec,
+                    stageMask = base.stageMask or STAGE_SIGLIP_ATTEMPTED or (if (vec != null) STAGE_SIGLIP else 0),
+                    updatedAt = System.currentTimeMillis(),
+                ),
+            )
+            invalidateAiCaches()
+            val postFrac = (fractionStart + ((idx + 1).toFloat() / totalItems) * span)
+                .coerceIn(fractionStart, fractionEnd)
+            onProgress(
+                TaggingProgress(
+                    processed = idx + 1,
+                    total = items.size,
+                    fileName = entity.displayName,
+                    fraction = postFrac,
+                    phase = "stage2",
+                    stage = "构建中文搜图特征",
+                ),
+            )
+        }
+    }
+
+    private suspend fun runStage3JtpBatch(
+        items: List<MediaEntity>,
+        onProgress: (TaggingProgress) -> Unit,
+        fractionStart: Float = 0f,
+        fractionEnd: Float = 1f,
+        maxTags: Int = 34,
+        preserveRatingIds: Set<Long> = emptySet(),
+    ) {
+        val clampedMax = maxTags.coerceIn(1, 34)
+        val span = (fractionEnd - fractionStart).coerceAtLeast(0f)
+        val totalItems = items.size.coerceAtLeast(1)
+        for ((idx, entity) in items.withIndex()) {
+            if (!awaitTaggingUnpaused()) break
+            val latest = if (entity.mediaType == "image") mediaDao.get(entity.id) else null
+            val current = latest?.let { mediaDao.getAiFeature(it.id) }
+            val cached = current != null && (current.stageMask and STAGE_JTP) != 0
+            val skipReason = when {
+                latest == null -> "已跳过（非图片或已删除）"
+                cached -> "已缓存兽人细节标签"
+                else -> null
+            }
+            val preFrac = (fractionStart + (idx.toFloat() / totalItems) * span)
+                .coerceIn(fractionStart, fractionEnd)
+            onProgress(
+                TaggingProgress(
+                    processed = idx,
+                    total = items.size,
+                    fileName = entity.displayName,
+                    fraction = preFrac,
+                    phase = "stage3",
+                    stage = skipReason ?: "融合兽人细节标签",
+                ),
+            )
+            if (latest == null || cached) {
+                // 跳过 / 已缓存同样计入“已完成”，避免子进度卡住。
+                onProgress(
+                    TaggingProgress(
+                        processed = idx + 1,
+                        total = items.size,
+                        fileName = entity.displayName,
+                        fraction = (fractionStart + ((idx + 1).toFloat() / totalItems) * span)
+                            .coerceIn(fractionStart, fractionEnd),
+                        phase = "stage3",
+                        stage = skipReason ?: "融合兽人细节标签",
+                    ),
+                )
+                continue
+            }
+            var temp: File? = null
+            val output = try {
+                temp = copyOrDecryptToTemp(latest)
+                autoTagger.runJtp3ForImage(temp, latest.displayName, current, latest.isR18)
+            } catch (_: Exception) {
+                null
+            } finally {
+                temp?.delete()
+            }
+            if (output == null) {
+                val base = current ?: MediaAiFeatureEntity(mediaId = latest.id)
+                mediaDao.upsertAiFeature(
+                    base.copy(
+                        stageMask = base.stageMask or STAGE_JTP_ATTEMPTED,
+                        updatedAt = System.currentTimeMillis(),
+                    ),
+                )
+                val skipFrac = (fractionStart + ((idx + 1).toFloat() / totalItems) * span)
+                    .coerceIn(fractionStart, fractionEnd)
+                onProgress(
+                    TaggingProgress(
+                        processed = idx + 1,
+                        total = items.size,
+                        fileName = entity.displayName,
+                        fraction = skipFrac,
+                        phase = "stage3",
+                        stage = "融合兽人细节标签",
+                    ),
+                )
+                continue
+            }
+
+            if (!awaitTaggingUnpaused()) break
+            database.withTransaction {
+                val currentMedia = mediaDao.get(latest.id)?.takeIf { it.trashedAt == 0L }
+                    ?: return@withTransaction
+                val suppressed = currentMedia.suppressedTagList().toSet()
+                val manual = mediaDao.getMediaTags(latest.id).filter { it.source == "manual" }.mapTo(HashSet()) { it.tag }
+                val preservedAux = currentMedia.tagList().filter { it in STAGE1_AUX_TAGS }
+                val autoTags = (output.fusedTags + preservedAux).distinct()
+                    .filterNot { it in manual || it in suppressed }
+                    .take(clampedMax)
+                val now = System.currentTimeMillis()
+                val keepRating = latest.id in preserveRatingIds || currentMedia.tagsUpdatedAt != latest.tagsUpdatedAt
+                applyAutomaticTags(
+                    latest = currentMedia,
+                    tags = autoTags,
+                    confidences = output.fusedConfidences,
+                    rating = if (keepRating) currentMedia.isR18 else output.isR18,
+                    now = now,
+                )
+                val base = current ?: MediaAiFeatureEntity(mediaId = latest.id)
+                mediaDao.upsertAiFeature(
+                    base.copy(
+                        wdJtpSparse = output.wdJtpSparse,
+                        stageMask = base.stageMask or STAGE_JTP or STAGE_JTP_ATTEMPTED,
+                        updatedAt = now,
+                    ),
+                )
+            }
+            invalidateSeriesCache()
+            val postFrac = (fractionStart + ((idx + 1).toFloat() / totalItems) * span)
+                .coerceIn(fractionStart, fractionEnd)
+            onProgress(
+                TaggingProgress(
+                    processed = idx + 1,
+                    total = items.size,
+                    fileName = entity.displayName,
+                    fraction = postFrac,
+                    phase = "stage3",
+                    stage = "融合兽人细节标签",
+                ),
+            )
+        }
+    }
+
+    /**
+     * Migrates pre-v1.2.1 mixed-English/awkward tag names in Room & smart albums to v3 pure Chinese,
+     * and preloads TagCatalog so UI e621 color coding is warm immediately.
+     */
+    suspend fun migrateLegacyTagTranslationsIfNeeded(force: Boolean = false) = withContext(Dispatchers.IO) {
+        migrationMutex.withLock {
+            runCatching { TagCatalog.load(appContext) }
+            val prefs = appContext.getSharedPreferences("pictag_migrations", Context.MODE_PRIVATE)
+            if (!force && prefs.getBoolean("tag_renames_v121_done", false)) {
+                return@withLock
+            }
+            val renamesText = runCatching {
+                appContext.assets.open("tag_renames_v121.json").bufferedReader().use { it.readText() }
+            }.getOrNull() ?: return@withLock
+            val obj = runCatching { JSONObject(renamesText.trimStart('\uFEFF')) }.getOrNull()
+                ?: return@withLock
+            val renames = HashMap<String, String>(obj.length())
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val oldZh = keys.next()
+                val newZh = obj.optString(oldZh)
+                if (oldZh.isNotBlank() && newZh.isNotBlank() && oldZh != newZh) {
+                    renames[oldZh] = newZh
+                }
+            }
+            if (renames.isEmpty()) {
+                prefs.edit().putBoolean("tag_renames_v121_done", true).apply()
+                return@withLock
+            }
+
+            val allEntities = mediaDao.allIncludingTrashOnce()
+            val fallbackNow = System.currentTimeMillis()
+            for (entity in allEntities) {
+                val oldTags = entity.tagList()
+                val newTags = oldTags.map { renames[it] ?: it }.distinct()
+                val oldSupp = entity.suppressedTagList()
+                val newSupp = oldSupp.map { renames[it] ?: it }.distinct()
+                val oldLow = entity.lowConfidenceTagList()
+                val newLow = oldLow.map { item ->
+                    val mapped = renames[item.tag] ?: item.tag
+                    if (mapped == item.tag) item else item.copy(tag = mapped)
+                }.distinctBy { it.tag }
+                val existingRows = mediaDao.getMediaTags(entity.id)
+                val rowsNeedRename = existingRows.any { it.tag in renames }
+                if (newTags != oldTags || newSupp != oldSupp || newLow != oldLow || rowsNeedRename) {
+                    val mergedByTag = LinkedHashMap<String, MediaTagEntity>()
+                    for (row in existingRows) {
+                        val mappedTag = renames[row.tag] ?: row.tag
+                        val prev = mergedByTag[mappedTag]
+                        if (prev == null) {
+                            mergedByTag[mappedTag] = row.copy(tag = mappedTag)
+                        } else {
+                            val mergedSource = if (prev.source == "manual" || row.source == "manual") {
+                                "manual"
+                            } else {
+                                prev.source
+                            }
+                            mergedByTag[mappedTag] = MediaTagEntity(
+                                mediaId = entity.id,
+                                tag = mappedTag,
+                                confidence = maxOf(prev.confidence, row.confidence),
+                                source = mergedSource,
+                            )
+                        }
+                    }
+                    for (tag in newTags) {
+                        mergedByTag.putIfAbsent(
+                            tag,
+                            MediaTagEntity(
+                                mediaId = entity.id,
+                                tag = tag,
+                                confidence = 1.0f,
+                                source = "auto",
+                            ),
+                        )
+                    }
+                    mediaDao.updateManualTags(
+                        id = entity.id,
+                        tagsJson = tagsToJson(newTags),
+                        updatedAt = entity.tagsUpdatedAt.takeIf { it > 0L } ?: fallbackNow,
+                        tagEntities = mergedByTag.values.toList(),
+                        needsReview = entity.needsReview,
+                        lowConfidenceTagsJson = lowConfidenceTagsToJson(newLow),
+                        suppressedTagsJson = tagsToJson(newSupp),
+                    )
+                }
+            }
+
+            for (sa in albumDao.allSmartAlbumsOnce()) {
+                val filter = MediaFilterState.fromJson(sa.filterJson)
+                val newSel = filter.selectedTags.map { renames[it] ?: it }.distinct()
+                val newExc = filter.excludedTags.map { renames[it] ?: it }.distinct()
+                if (newSel != filter.selectedTags || newExc != filter.excludedTags) {
+                    val updated = filter.copy(selectedTags = newSel, excludedTags = newExc)
+                    albumDao.updateSmart(sa.id, sa.name, updated.toJson())
+                }
+            }
+
+            val favPrefs = appContext.getSharedPreferences("pictag_favorite_tags", Context.MODE_PRIVATE)
+            val oldFavs = favPrefs.getStringSet("tags", null)
+            if (!oldFavs.isNullOrEmpty() && oldFavs.any { it in renames }) {
+                val newFavs = oldFavs.map { renames[it] ?: it }.toHashSet()
+                favPrefs.edit().putStringSet("tags", newFavs).apply()
+            }
+
+            prefs.edit().putBoolean("tag_renames_v121_done", true).apply()
+        }
+    }
+
+    /** Backfills Stage 2 (SigLIP2) and Stage 3 (JTP-3) AI features for legacy v1.1 items. */
+    suspend fun backfillAiFeaturesIfNeeded(
+        options: TaggingOptions = TaggingOptions(),
+        onProgress: (TaggingProgress) -> Unit = {},
+    ) = withContext(Dispatchers.IO) {
+        autoTagger.configure(options)
+        val missingSiglip = mediaDao.mediaMissingFeatureStage(STAGE_SIGLIP, STAGE_SIGLIP_ATTEMPTED)
+        val missingJtp = if (options.enableFurryJtp) {
+            mediaDao.mediaMissingFeatureStage(STAGE_JTP, STAGE_JTP_ATTEMPTED).filter { it.mediaType == "image" }
+        } else {
+            emptyList()
+        }
+        if (missingSiglip.isEmpty() && missingJtp.isEmpty()) return@withContext
+        try {
+            if (missingSiglip.isNotEmpty() && autoTagger.ensureSiglipVisionOnly {}) {
+                runStage2SiglipBatch(
+                    items = missingSiglip,
+                    onProgress = onProgress,
+                    fractionStart = 0f,
+                    fractionEnd = if (missingJtp.isNotEmpty()) 0.5f else 1f,
+                )
+                autoTagger.releaseSiglipVisionSession()
+            }
+            if (missingJtp.isNotEmpty() && autoTagger.ensureJtp3Only {}) {
+                runStage3JtpBatch(
+                    items = missingJtp,
+                    onProgress = onProgress,
+                    fractionStart = if (missingSiglip.isNotEmpty()) 0.5f else 0f,
+                    fractionEnd = 1f,
+                    maxTags = options.clampedMaxTags,
+                )
+                autoTagger.releaseJtp3Session()
+            }
+        } finally {
+            autoTagger.releaseAllSessions()
+        }
+    }
+
+    /**
+     * Runs one item on a dedicated thread so a blocked codec/Keystore call can be
+     * abandoned without freezing the rest of the batch. If no decrypt/frame stage
+     * arrives for two minutes, the item is marked failed and the batch stops with
+     * a visible error instead of sitting at 0/N forever.
+     */
+    private fun tagEntityWithWatchdog(
+        entity: MediaEntity,
+        onStage: (stage: String, itemFraction: Float) -> Unit,
+    ): TaggingResult {
+        val lastProgressAt = AtomicLong(SystemClock.elapsedRealtime())
+        val abandoned = AtomicBoolean(false)
+        val executor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "pictag-tag-${entity.id}").apply { isDaemon = true }
+        }
+        val future = executor.submit<TaggingResult> {
+            var temp: File? = null
+            try {
+                if (entity.mediaType == "video") {
+                    if (entity.isExternalLink) {
+                        val uri = Uri.parse(entity.sourceUri)
+                        lastProgressAt.set(SystemClock.elapsedRealtime())
+                        autoTagger.tagVideoUri(
+                            uri,
+                            entity.displayName,
+                            entity.durationMs,
+                        ) { stage, fraction ->
+                            if (!abandoned.get()) {
+                                lastProgressAt.set(SystemClock.elapsedRealtime())
+                                onStage(stage, 0.05f + fraction * 0.93f)
+                            }
+                        }
+                    } else {
+                        val source = File(mediaDir, entity.encryptedName)
+                        if (source.exists() && !crypto.isLegacy(source)) {
+                            lastProgressAt.set(SystemClock.elapsedRealtime())
+                            crypto.openMediaDataSource(source).use { ds ->
+                                autoTagger.tagVideoDataSource(
+                                    ds,
+                                    entity.displayName,
+                                    entity.durationMs,
+                                ) { stage, fraction ->
+                                    if (!abandoned.get()) {
+                                        lastProgressAt.set(SystemClock.elapsedRealtime())
+                                        onStage(stage, 0.05f + fraction * 0.93f)
+                                    }
+                                }
+                            }
+                        } else {
+                            temp = decryptToTemp(entity) { fraction ->
+                                if (!abandoned.get()) {
+                                    lastProgressAt.set(SystemClock.elapsedRealtime())
+                                    onStage("正在解密 ${(fraction * 100).toInt()}%", fraction * 0.30f)
+                                }
+                            }
+                            if (abandoned.get()) throw InterruptedException("打标已取消")
+                            lastProgressAt.set(SystemClock.elapsedRealtime())
+                            autoTagger.tagVideo(
+                                temp,
+                                entity.displayName,
+                                entity.durationMs,
+                            ) { stage, fraction ->
+                                if (!abandoned.get()) {
+                                    lastProgressAt.set(SystemClock.elapsedRealtime())
+                                    onStage(stage, 0.30f + fraction * 0.68f)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    temp = copyOrDecryptToTemp(entity) { fraction ->
+                        if (!abandoned.get()) {
+                            lastProgressAt.set(SystemClock.elapsedRealtime())
+                            onStage(
+                                if (entity.isExternalLink) "正在读取原图…" else "正在解密 ${(fraction * 100).toInt()}%",
+                                fraction * 0.30f,
+                            )
+                        }
+                    }
+                    if (abandoned.get()) throw InterruptedException("打标已取消")
+                    lastProgressAt.set(SystemClock.elapsedRealtime())
+                    autoTagger.tagImage(temp, entity.displayName) { stage, fraction ->
+                        if (!abandoned.get()) {
+                            lastProgressAt.set(SystemClock.elapsedRealtime())
+                            onStage(stage, 0.30f + fraction * 0.68f)
+                        }
+                    }
+                }
+            } finally {
+                temp?.delete()
+            }
+        }
+        var startedAt = SystemClock.elapsedRealtime()
+        try {
+            while (true) {
+                try {
+                    return future.get(400, TimeUnit.MILLISECONDS)
+                } catch (_: TimeoutException) {
+                    val now = SystemClock.elapsedRealtime()
+                    if (taggingCancelled) {
+                        abandoned.set(true)
+                        future.cancel(true)
+                        throw InterruptedException("用户已停止打标")
+                    }
+                    if (taggingPaused) {
+                        lastProgressAt.set(now)
+                        startedAt += 400L
+                        continue
+                    }
+                    val idle = now - lastProgressAt.get()
+                    val total = now - startedAt
+                    if (idle >= TAG_INACTIVITY_TIMEOUT_MS ||
+                        total >= TAG_MAX_ITEM_TIMEOUT_MS
+                    ) {
+                        abandoned.set(true)
+                        future.cancel(true)
+                        throw TaggingTimeoutException(
+                            entity.displayName,
+                            if (idle >= TAG_INACTIVITY_TIMEOUT_MS) idle else total,
+                        )
+                    }
+                }
+            }
+        } catch (e: InterruptedException) {
+            abandoned.set(true)
+            future.cancel(true)
+            throw e
+        } catch (e: ExecutionException) {
+            val cause = e.cause
+            if (cause is Exception) throw cause
+            throw RuntimeException(cause)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    private fun copyOrDecryptToTemp(
+        entity: MediaEntity,
+        onProgress: (Float) -> Unit = {},
+    ): File {
+        if (!entity.isExternalLink) return decryptToTemp(entity, onProgress)
+        val uri = runCatching { Uri.parse(entity.sourceUri) }.getOrNull()
+            ?: throw IllegalStateException("原文件链接无效")
+        val isGif = entity.mimeType.equals("image/gif", ignoreCase = true) ||
+            entity.displayName.endsWith(".gif", ignoreCase = true)
+        val temp = File(appContext.cacheDir, "tag_${entity.id}.${if (isGif) "gif" else "img"}")
+        resolver.openInputStream(uri)?.use { input ->
+            temp.outputStream().use { out -> input.copyTo(out, 64 * 1024) }
+        } ?: throw IllegalStateException("无法读取外链原图（可能已被移动或删除）")
+        onProgress(1f)
+        return temp
+    }
+
+    private fun decryptToTemp(
+        entity: MediaEntity,
+        onProgress: (Float) -> Unit = {},
+    ): File {
+        val source = File(mediaDir, entity.encryptedName)
+        if (!source.exists()) throw IllegalStateException("加密媒体文件不存在")
+        val extension = if (entity.mediaType == "video") {
+            MimeTypeMap.getSingleton()
+                .getExtensionFromMimeType(entity.mimeType)
+                ?.takeIf { it.isNotBlank() }
+                ?: "mp4"
+        } else if (entity.mimeType.equals("image/gif", ignoreCase = true) ||
+            entity.displayName.endsWith(".gif", ignoreCase = true)
+        ) {
+            "gif"
+        } else {
+            "img"
+        }
+        val temp = File(appContext.cacheDir, "tag_${entity.id}.$extension")
+        decryptFile(source, temp, onProgress)
+        return temp
+    }
+
+    private fun decryptFile(
+        source: File,
+        temp: File,
+        onProgress: (Float) -> Unit = {},
+    ) {
+        val total = source.length().coerceAtLeast(1L)
+        var lastUpdate = 0L
+        source.inputStream().use { input ->
+            temp.outputStream().use { output ->
+                crypto.decrypt(input, output) { read ->
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastUpdate >= 200L || read >= total) {
+                        lastUpdate = now
+                        onProgress((read.toFloat() / total).coerceIn(0f, 1f))
+                    }
+                }
+            }
+        }
+        onProgress(1f)
+    }
+
+    /**
+     * Imports a plaintext file received from the PC sync endpoint. The caller owns
+     * [file] and may delete it after this returns.
+     */
+    suspend fun importPlainFile(
+        file: File,
+        displayName: String,
+        mimeType: String,
+        takenAt: Long,
+    ): String? = withContext(Dispatchers.IO) {
+        if (!file.exists() || file.length() == 0L) return@withContext null
+        val mediaType = if (mimeType.startsWith("video/")) "video" else "image"
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        val hash = digest.digest().toHex()
+        mediaDao.findByHash(hash)?.let { return@withContext it.contentHash ?: hash }
+
+        val uuid = UUID.randomUUID().toString()
+        val encryptedName = "$uuid.bin"
+        val thumbName = "$uuid.thumb.bin"
+        val encryptedFile = File(mediaDir, encryptedName)
+        val thumbFile = File(thumbDir, thumbName)
+        var width = 0
+        var height = 0
+        var durationMs: Long? = null
+        try {
+            file.inputStream().use { input ->
+                encryptedFile.outputStream().use { output ->
+                    crypto.encrypt(input, output)
+                }
+            }
+            var perceptualHash: String? = null
+            val thumbBytes: ByteArray?
+            if (mediaType == "image") {
+                val image = decodeImageThumbnail(file)
+                thumbBytes = image?.let { result ->
+                    width = result.width
+                    height = result.height
+                    perceptualHash = runCatching {
+                        PerceptualHash.computeFromBitmap(result.bitmap)
+                    }.getOrNull()
+                    compressThumbWebp(result.bitmap)
+                }
+            } else {
+                val video = decodeVideoThumbnail(file)
+                thumbBytes = video?.let { result ->
+                    width = result.width
+                    height = result.height
+                    durationMs = result.durationMs
+                    perceptualHash = runCatching {
+                        PerceptualHash.computeFromBitmap(result.bitmap)
+                    }.getOrNull()
+                    compressThumbWebp(result.bitmap)
+                }
+            }
+            val encryptedThumbName = if (thumbBytes != null) {
+                thumbFile.writeBytes(crypto.encryptBytes(thumbBytes))
+                thumbName
+            } else {
+                thumbFile.delete()
+                null
+            }
+            mediaDao.insert(
+                MediaEntity(
+                    displayName = displayName,
+                    mimeType = mimeType,
+                    mediaType = mediaType,
+                    encryptedName = encryptedName,
+                    encryptedThumbName = encryptedThumbName,
+                    sizeBytes = file.length(),
+                    width = width,
+                    height = height,
+                    durationMs = durationMs,
+                    takenAt = takenAt,
+                    importedAt = System.currentTimeMillis(),
+                    isR18 = false,
+                    favorite = false,
+                    tagsJson = "[]",
+                    tagStatus = "pending",
+                    contentHash = hash,
+                    tagsUpdatedAt = 0,
+                    perceptualHash = perceptualHash,
+                ),
+            )
+            hash
+        } catch (e: Exception) {
+            encryptedFile.delete()
+            thumbFile.delete()
+            throw e
+        }
+    }
+
+    private fun computeContentHash(entity: MediaEntity): String {
+        val source = File(mediaDir, entity.encryptedName)
+        if (!source.exists()) throw IllegalStateException("加密媒体文件不存在")
+        val digest = MessageDigest.getInstance("SHA-256")
+        val sink = object : OutputStream() {
+            override fun write(b: Int) = Unit
+            override fun write(b: ByteArray, off: Int, len: Int) = Unit
+        }
+        source.inputStream().use { input ->
+            crypto.decrypt(input, DigestOutputStream(sink, digest))
+        }
+        return digest.digest().toHex()
+    }
+
+    private fun ByteArray.toHex(): String =
+        joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+
+    suspend fun createAlbum(name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return
+        if (albumDao.findByName(trimmed) != null) return
+        albumDao.insert(AlbumEntity(name = trimmed, createdAt = System.currentTimeMillis()))
+        invalidateSeriesCache()
+    }
+
+    suspend fun renameAlbum(albumId: Long, newName: String): Boolean = withContext(Dispatchers.IO) {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) return@withContext false
+        val existing = albumDao.findByName(trimmed)
+        if (existing != null && existing.id != albumId) return@withContext false
+        albumDao.renameAlbum(albumId, trimmed)
+        val mediaIds = albumDao.mediaIdsForAlbum(albumId)
+        if (mediaIds.isNotEmpty()) {
+            mediaDao.touchCollectionsUpdatedAt(mediaIds, System.currentTimeMillis())
+        }
+        invalidateSeriesCache()
+        true
+    }
+
+    suspend fun deleteAlbum(albumId: Long) {
+        val mediaIds = albumDao.mediaIdsForAlbum(albumId)
+        albumDao.deleteAlbum(albumId)
+        if (mediaIds.isNotEmpty()) {
+            mediaDao.touchCollectionsUpdatedAt(mediaIds, System.currentTimeMillis())
+        }
+        invalidateSeriesCache()
+    }
+
+    suspend fun createSmartAlbum(name: String, filter: MediaFilterState): Boolean = withContext(Dispatchers.IO) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return@withContext false
+        val existing = albumDao.findSmartByName(trimmed)
+        if (existing != null) {
+            albumDao.updateSmart(existing.id, trimmed, filter.toJson())
+        } else {
+            albumDao.insertSmart(
+                SmartAlbumEntity(
+                    name = trimmed,
+                    filterJson = filter.toJson(),
+                    createdAt = System.currentTimeMillis(),
+                ),
+            )
+        }
+        true
+    }
+
+    suspend fun renameSmartAlbum(id: Long, newName: String): Boolean = withContext(Dispatchers.IO) {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) return@withContext false
+        val conflict = albumDao.findSmartByName(trimmed)
+        if (conflict != null && conflict.id != id) return@withContext false
+        albumDao.renameSmart(id, trimmed)
+        true
+    }
+
+    suspend fun deleteSmartAlbum(id: Long) = withContext(Dispatchers.IO) {
+        albumDao.deleteSmart(id)
+    }
+
+    suspend fun exportVaultArchive(
+        output: OutputStream,
+        password: String,
+        favoriteTags: Set<String>,
+        tagThresholds: Map<String, Float>,
+        pbkdf2Iterations: Int = 210_000,
+        onProgress: (done: Int, total: Int, label: String) -> Unit = { _, _, _ -> },
+    ): VaultArchiveExportSummary = withContext(Dispatchers.IO) {
+        VaultArchiveManager.exportArchive(
+            output = output,
+            password = password,
+            mediaDir = mediaDir,
+            thumbDir = thumbDir,
+            crypto = crypto,
+            mediaDao = mediaDao,
+            albumDao = albumDao,
+            favoriteTags = favoriteTags,
+            tagThresholds = tagThresholds,
+            contentResolver = resolver,
+            pbkdf2Iterations = pbkdf2Iterations,
+            onProgress = onProgress,
+        )
+    }
+
+    suspend fun restoreVaultArchive(
+        input: InputStream,
+        password: String,
+        onProgress: (done: Int, total: Int, label: String) -> Unit = { _, _, _ -> },
+    ): VaultArchiveRestoreSummary = withContext(Dispatchers.IO) {
+        VaultArchiveManager.restoreArchive(
+            input = input,
+            password = password,
+            mediaDir = mediaDir,
+            thumbDir = thumbDir,
+            crypto = crypto,
+            database = database,
+            onProgress = onProgress,
+        ).also {
+            invalidateAiCaches()
+        }
+    }
+
+    suspend fun toggleAlbumItem(albumId: Long, mediaId: Long) {
+        val now = System.currentTimeMillis()
+        if (albumDao.isLinked(albumId, mediaId)) {
+            albumDao.unlink(albumId, mediaId)
+            val album = albumDao.allAlbumsOnce().firstOrNull { it.id == albumId }
+            if (album?.coverMediaId == mediaId) {
+                albumDao.setAlbumCover(albumId, null)
+            }
+        } else {
+            albumDao.link(AlbumMediaCrossRef(albumId, mediaId, addedAt = now))
+        }
+        mediaDao.touchCollectionsUpdatedAt(listOf(mediaId), now)
+        invalidateSeriesCache()
+    }
+
+    suspend fun findExactDuplicates(hash: String): List<MediaEntity> = withContext(Dispatchers.IO) {
+        if (hash.isBlank()) emptyList() else mediaDao.findAllByHash(hash)
+    }
+
+    suspend fun findSimilarMedia(
+        entity: MediaEntity,
+        maxDistance: Int = PerceptualHash.DEFAULT_SIMILAR_MAX_DISTANCE,
+    ): List<SimilarMediaMatch> = withContext(Dispatchers.IO) {
+        val targetHash = entity.perceptualHash ?: return@withContext emptyList()
+        mediaDao.withPerceptualHashes()
+            .asSequence()
+            .filter { other ->
+                other.id != entity.id &&
+                    (entity.contentHash.isNullOrBlank() || other.contentHash != entity.contentHash)
+            }
+            .mapNotNull { other ->
+                val dist = PerceptualHash.hammingDistance(targetHash, other.perceptualHash)
+                if (dist <= maxDistance) {
+                    SimilarMediaMatch(
+                        entity = other,
+                        distance = dist,
+                        similarityPercent = PerceptualHash.similarityPercent(dist),
+                    )
+                } else {
+                    null
+                }
+            }
+            .sortedBy { it.distance }
+            .toList()
+    }
+
+    suspend fun scanAllDuplicateGroups(
+        maxDistance: Int = PerceptualHash.DEFAULT_SIMILAR_MAX_DISTANCE,
+    ): List<DuplicateScanGroup> = withContext(Dispatchers.IO) {
+        val all = mediaDao.allOnce()
+        val featuresById = mediaDao.allActiveAiFeatures().associateBy { it.mediaId }
+        val groups = mutableListOf<DuplicateScanGroup>()
+
+        // 1. Exact SHA-256 duplicates.
+        val exactGroups = all
+            .filter { !it.contentHash.isNullOrBlank() }
+            .groupBy { it.contentHash!! }
+            .values
+            .filter { it.size > 1 }
+            .map { list ->
+                DuplicateScanGroup(
+                    isExact = true,
+                    similarityPercent = 100,
+                    items = list.sortedBy { it.takenAt },
+                )
+            }
+        groups += exactGroups
+
+        // 2. Strict lossless / re-encoded exact-content matches only (#4):
+        // Never use loose perceptual clustering (which conflated diffs); require aspect <= 1.5%,
+        // pHash dist <= 1, AND unmasked 16-cell 4x4 blockHash + dHash strict match when available.
+        val images = all.filter { it.mediaType == "image" && !it.perceptualHash.isNullOrBlank() }
+        val n = images.size
+        if (n >= 2) {
+            val pHashes = Array(n) { i -> PerceptualHash.parseHex(images[i].perceptualHash) }
+            val parent = IntArray(n) { it }
+            fun find(x: Int): Int {
+                var c = x
+                while (parent[c] != c) {
+                    parent[c] = parent[parent[c]]
+                    c = parent[c]
+                }
+                return c
+            }
+            fun union(a: Int, b: Int) {
+                val ra = find(a)
+                val rb = find(b)
+                if (ra != rb) parent[rb] = ra
+            }
+
+            val strictMaxPHash = minOf(maxDistance, 1)
+            for (i in 0 until n) {
+                val a = images[i]
+                val ha = pHashes[i] ?: continue
+                val ba = featuresById[a.id]?.blockHash
+                for (j in i + 1 until n) {
+                    val b = images[j]
+                    if (!a.contentHash.isNullOrBlank() && a.contentHash == b.contentHash) {
+                        union(i, j)
+                        continue
+                    }
+                    val hb = pHashes[j] ?: continue
+                    if (a.width > 0 && a.height > 0 && b.width > 0 && b.height > 0) {
+                        val ra = a.width.toDouble() / a.height.toDouble()
+                        val rb = b.width.toDouble() / b.height.toDouble()
+                        if (abs(ln(ra / rb)) > 0.015) continue
+                    } else if ((a.width > 0) != (b.width > 0) || (a.height > 0) != (b.height > 0)) {
+                        continue
+                    }
+                    val dist = java.lang.Long.bitCount(ha xor hb)
+                    if (dist > strictMaxPHash) continue
+                    val bb = featuresById[b.id]?.blockHash
+                    val match = if (ba != null && bb != null) {
+                        AiFeatureCodec.strictBlockExactMatch(ba, bb)
+                    } else {
+                        dist == 0
+                    }
+                    if (match) union(i, j)
+                }
+            }
+
+            val clustered = LinkedHashMap<Int, MutableList<MediaEntity>>()
+            for (i in 0 until n) {
+                clustered.getOrPut(find(i)) { mutableListOf() }.add(images[i])
+            }
+            clustered.values.forEach { rawList ->
+                if (rawList.size <= 1) return@forEach
+                val members = rawList.sortedBy { it.takenAt }
+                val distinctHashes = members.mapNotNull { it.contentHash }.toSet()
+                val alreadyExactOnly = distinctHashes.size == 1 &&
+                    members.all { it.contentHash == distinctHashes.first() }
+                if (!alreadyExactOnly) {
+                    var maxDist = 0
+                    for (i in members.indices) {
+                        for (j in i + 1 until members.size) {
+                            val d = PerceptualHash.hammingDistance(
+                                members[i].perceptualHash,
+                                members[j].perceptualHash,
+                            )
+                            if (d in 0..64 && d > maxDist) maxDist = d
+                        }
+                    }
+                    groups += DuplicateScanGroup(
+                        isExact = false,
+                        similarityPercent = PerceptualHash.similarityPercent(maxDist),
+                        items = members,
+                    )
+                }
+            }
+        }
+        groups
+    }
+
+    suspend fun backfillPerceptualHashesIfNeeded(): Int = withContext(Dispatchers.IO) {
+        val missing = mediaDao.missingPerceptualHash()
+        var updated = 0
+        missing.forEach { entity ->
+            val name = entity.encryptedThumbName ?: return@forEach
+            val file = File(thumbDir, name)
+            if (!file.exists()) return@forEach
+            val bitmap = runCatching {
+                val bytes = crypto.decryptBytes(file.readBytes())
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            }.getOrNull() ?: return@forEach
+            try {
+                val hash = PerceptualHash.computeFromBitmap(bitmap)
+                mediaDao.setPerceptualHash(entity.id, hash)
+                updated++
+            } finally {
+                bitmap.recycle()
+            }
+        }
+        updated
+    }
+
+    fun cleanupTempFiles() {
+        appContext.cacheDir.listFiles()?.forEach { file ->
+            if (file.name.startsWith("full_") ||
+                file.name.startsWith("video_") ||
+                file.name.startsWith("tag_")
+            ) {
+                file.delete()
+            }
+        }
+    }
+
+    private fun computeSampleSize(outWidth: Int, outHeight: Int, maxSize: Int): Int {
+        val ratio = maxOf(outWidth, outHeight).toFloat() / minOf(outWidth, outHeight).coerceAtLeast(1)
+        val effectiveMax = if (ratio >= 2.4f) maxOf(maxSize, 4096) else maxSize
+        var sample = 1
+        while (outWidth / sample > effectiveMax || outHeight / sample > effectiveMax) {
+            sample *= 2
+        }
+        // Guard against extreme ultra-tall webtoon bitmaps overflowing GL texture limits (~16 MP)
+        while ((outWidth / sample).toLong() * (outHeight / sample).toLong() > 16_000_000L) {
+            sample *= 2
+        }
+        return sample
+    }
+
+    private fun decodeSampledBitmap(file: File, maxSize: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = computeSampleSize(bounds.outWidth, bounds.outHeight, maxSize)
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val bitmap = BitmapFactory.decodeFile(file.absolutePath, options) ?: return null
+        return applyExifRotation(file, bitmap)
+    }
+
+    private fun decodeSampledUri(uri: Uri, maxSize: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = computeSampleSize(bounds.outWidth, bounds.outHeight, maxSize)
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val bitmap = resolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, options)
+        } ?: return null
+        val orientation = try {
+            resolver.openInputStream(uri)?.use {
+                ExifInterface(it).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            } ?: ExifInterface.ORIENTATION_NORMAL
+        } catch (_: Exception) {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+        return rotate(bitmap, orientation)
+    }
+
+    private fun decodeImageThumbnail(uri: Uri): ImageThumb? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / sample > THUMB_MAX || bounds.outHeight / sample > THUMB_MAX) {
+            sample *= 2
+        }
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val decoded = resolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, options)
+        } ?: return null
+        val orientation = try {
+            resolver.openInputStream(uri)?.use { ExifInterface(it).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            ) } ?: ExifInterface.ORIENTATION_NORMAL
+        } catch (_: Exception) {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+        val bitmap = rotate(decoded, orientation)
+        val swapDims = orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+            orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+            orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+            orientation == ExifInterface.ORIENTATION_TRANSVERSE
+        val origWidth = if (swapDims) bounds.outHeight else bounds.outWidth
+        val origHeight = if (swapDims) bounds.outWidth else bounds.outHeight
+        return ImageThumb(bitmap, origWidth, origHeight)
+    }
+
+    private fun decodeVideoThumbnail(uri: Uri): VideoThumb? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(appContext, uri)
+            val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                ?.toIntOrNull() ?: 0
+            val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                ?.toIntOrNull() ?: 0
+            val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                ?.toIntOrNull() ?: 0
+            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()
+            val frame = retriever.getFrameAtTime(
+                1_000_000L,
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+            ) ?: retriever.getFrameAtTime() ?: return null
+            val scaled = scaleDown(frame, THUMB_MAX)
+            val rotated = rotate(scaled, orientationForDegrees(rotation))
+            val displayWidth = if (rotation == 90 || rotation == 270) height else width
+            val displayHeight = if (rotation == 90 || rotation == 270) width else height
+            VideoThumb(rotated, displayWidth, displayHeight, durationMs)
+        } catch (_: Exception) {
+            null
+        } finally {
+            retriever.release()
+        }
+    }
+
+    private fun decodeImageThumbnail(file: File): ImageThumb? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / sample > THUMB_MAX || bounds.outHeight / sample > THUMB_MAX) {
+            sample *= 2
+        }
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val decoded = BitmapFactory.decodeFile(file.absolutePath, options) ?: return null
+        val orientation = try {
+            ExifInterface(file.absolutePath).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            )
+        } catch (_: Exception) {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+        val bitmap = rotate(decoded, orientation)
+        val swapDims = orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+            orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+            orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+            orientation == ExifInterface.ORIENTATION_TRANSVERSE
+        val origWidth = if (swapDims) bounds.outHeight else bounds.outWidth
+        val origHeight = if (swapDims) bounds.outWidth else bounds.outHeight
+        return ImageThumb(bitmap, origWidth, origHeight)
+    }
+
+    private fun decodeVideoThumbnail(file: File): VideoThumb? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                ?.toIntOrNull() ?: 0
+            val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                ?.toIntOrNull() ?: 0
+            val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                ?.toIntOrNull() ?: 0
+            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()
+            val frame = retriever.getFrameAtTime(
+                1_000_000L,
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+            ) ?: retriever.getFrameAtTime() ?: return null
+            val scaled = scaleDown(frame, THUMB_MAX)
+            val rotated = rotate(scaled, orientationForDegrees(rotation))
+            val displayWidth = if (rotation == 90 || rotation == 270) height else width
+            val displayHeight = if (rotation == 90 || rotation == 270) width else height
+            VideoThumb(rotated, displayWidth, displayHeight, durationMs)
+        } catch (_: Exception) {
+            null
+        } finally {
+            retriever.release()
+        }
+    }
+
+    private fun readDurationMs(uri: Uri): Long? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(appContext, uri)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+        } catch (_: Exception) {
+            null
+        } finally {
+            retriever.release()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun webpLossyFormat(): Bitmap.CompressFormat =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Bitmap.CompressFormat.WEBP_LOSSY
+        } else {
+            Bitmap.CompressFormat.WEBP
+        }
+
+    private fun compressThumbWebp(bitmap: Bitmap, quality: Int = 80): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        bitmap.compress(webpLossyFormat(), quality, out)
+        bitmap.recycle()
+        return out.toByteArray()
+    }
+
+    private fun scaleDownCopy(bitmap: Bitmap, maxSize: Int): Bitmap {
+        val maxDimension = maxOf(bitmap.width, bitmap.height)
+        if (maxDimension <= maxSize) {
+            return bitmap.copy(Bitmap.Config.ARGB_8888, false)
+        }
+        val scale = maxSize.toFloat() / maxDimension
+        return Bitmap.createScaledBitmap(
+            bitmap,
+            (bitmap.width * scale).toInt().coerceAtLeast(1),
+            (bitmap.height * scale).toInt().coerceAtLeast(1),
+            true,
+        )
+    }
+
+    private fun scaleDown(bitmap: Bitmap, maxSize: Int): Bitmap {
+        val maxDimension = maxOf(bitmap.width, bitmap.height)
+        if (maxDimension <= maxSize) return bitmap
+        val scale = maxSize.toFloat() / maxDimension
+        val scaled = Bitmap.createScaledBitmap(
+            bitmap,
+            (bitmap.width * scale).toInt().coerceAtLeast(1),
+            (bitmap.height * scale).toInt().coerceAtLeast(1),
+            true,
+        )
+        if (scaled !== bitmap) bitmap.recycle()
+        return scaled
+    }
+
+    private fun applyExifRotation(file: File, bitmap: Bitmap): Bitmap {
+        val orientation = try {
+            ExifInterface(file.absolutePath).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            )
+        } catch (_: Exception) {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+        return rotate(bitmap, orientation)
+    }
+
+    private fun rotate(bitmap: Bitmap, orientation: Int): Bitmap {
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            else -> return bitmap
+        }
+        val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        if (rotated !== bitmap) bitmap.recycle()
+        return rotated
+    }
+
+    private fun orientationForDegrees(degrees: Int): Int = when (degrees) {
+        90 -> ExifInterface.ORIENTATION_ROTATE_90
+        180 -> ExifInterface.ORIENTATION_ROTATE_180
+        270 -> ExifInterface.ORIENTATION_ROTATE_270
+        else -> ExifInterface.ORIENTATION_NORMAL
+    }
+
+    private fun queryString(uri: Uri, column: String): String? {
+        return try {
+            resolver.query(uri, arrayOf(column), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getString(0) else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun queryLong(uri: Uri, column: String): Long? {
+        return try {
+            resolver.query(uri, arrayOf(column), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun mimeFromName(name: String): String {
+        val extension = name.substringAfterLast('.', "").lowercase()
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
+            ?: if (extension in setOf("mp4", "mkv", "webm", "mov", "avi", "m4v", "3gp", "flv")) {
+                "video/*"
+            } else {
+                "image/*"
+            }
+    }
+
+    private fun sniffMediaMagic(input: InputStream): Pair<ImportMediaCategory, String>? {
+        val header = ByteArray(16)
+        var totalRead = 0
+        while (totalRead < header.size) {
+            val r = input.read(header, totalRead, header.size - totalRead)
+            if (r <= 0) break
+            totalRead += r
+        }
+        if (totalRead < 4) return null
+        if (totalRead >= 6 &&
+            header[0] == 0x47.toByte() && header[1] == 0x49.toByte() && header[2] == 0x46.toByte() &&
+            header[3] == 0x38.toByte() && (header[4] == 0x37.toByte() || header[4] == 0x39.toByte()) &&
+            header[5] == 0x61.toByte()
+        ) {
+            return ImportMediaCategory.IMAGE_GIF to "image/gif"
+        }
+        if (header[0] == 0x89.toByte() && header[1] == 0x50.toByte() &&
+            header[2] == 0x4E.toByte() && header[3] == 0x47.toByte()
+        ) {
+            return ImportMediaCategory.IMAGE_STATIC to "image/png"
+        }
+        if (header[0] == 0xFF.toByte() && header[1] == 0xD8.toByte() && header[2] == 0xFF.toByte()) {
+            return ImportMediaCategory.IMAGE_STATIC to "image/jpeg"
+        }
+        if (header[0] == 0x42.toByte() && header[1] == 0x4D.toByte()) {
+            return ImportMediaCategory.IMAGE_STATIC to "image/bmp"
+        }
+        if (totalRead >= 12 &&
+            header[0] == 'R'.code.toByte() && header[1] == 'I'.code.toByte() &&
+            header[2] == 'F'.code.toByte() && header[3] == 'F'.code.toByte()
+        ) {
+            val tag = String(header, 8, 4, Charsets.US_ASCII)
+            if (tag == "WEBP") return ImportMediaCategory.IMAGE_STATIC to "image/webp"
+            if (tag == "AVI ") return ImportMediaCategory.VIDEO to "video/x-msvideo"
+        }
+        if (header[0] == 0x1A.toByte() && header[1] == 0x45.toByte() &&
+            header[2] == 0xDF.toByte() && header[3] == 0xA3.toByte()
+        ) {
+            return ImportMediaCategory.VIDEO to "video/webm"
+        }
+        if (totalRead >= 12 &&
+            header[4] == 'f'.code.toByte() && header[5] == 't'.code.toByte() &&
+            header[6] == 'y'.code.toByte() && header[7] == 'p'.code.toByte()
+        ) {
+            val brand = String(header, 8, 4, Charsets.US_ASCII).lowercase()
+            return if (brand in setOf("heic", "heix", "hevc", "hevx", "mif1", "msf1", "avif", "avis")) {
+                ImportMediaCategory.IMAGE_STATIC to if (brand.startsWith("avi")) "image/avif" else "image/heif"
+            } else {
+                ImportMediaCategory.VIDEO to "video/mp4"
+            }
+        }
+        return null
+    }
+
+    private data class ImageThumb(val bitmap: Bitmap, val width: Int, val height: Int)
+    private data class VideoThumb(
+        val bitmap: Bitmap,
+        val width: Int,
+        val height: Int,
+        val durationMs: Long?,
+    )
+
+    private class CountingOutputStream(
+        out: OutputStream,
+        private val total: Long,
+        private val onProgress: (Long) -> Unit,
+    ) : FilterOutputStream(out) {
+        private var written = 0L
+
+        override fun write(b: Int) {
+            out.write(b)
+            written++
+            report()
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            out.write(b, off, len)
+            written += len
+            report()
+        }
+
+        private fun report() {
+            if (total > 0) onProgress(written.coerceAtMost(total))
+        }
+    }
+
+    private class CountingInputStream(
+        input: InputStream,
+        private val total: Long,
+        private val onProgress: (Long) -> Unit,
+    ) : FilterInputStream(input) {
+        private var readTotal = 0L
+        val bytesRead: Long get() = readTotal
+
+        override fun read(): Int {
+            val value = super.read()
+            if (value >= 0) {
+                readTotal++
+                report()
+            }
+            return value
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val read = super.read(b, off, len)
+            if (read > 0) {
+                readTotal += read
+                report()
+            }
+            return read
+        }
+
+        private fun report() {
+            if (total > 0) onProgress(readTotal.coerceAtMost(total))
+        }
+    }
+
+    companion object {
+        private const val THUMB_MAX = 448
+        private const val STAGE_LIGHT = 1
+        private const val STAGE_SIGLIP = 2
+        private const val STAGE_JTP = 4
+        private const val STAGE_SIGLIP_ATTEMPTED = 8
+        private const val STAGE_JTP_ATTEMPTED = 16
+        private const val MIGRATION_SUFFIX = ".v3tmp"
+        private const val TAG_INACTIVITY_TIMEOUT_MS = 120_000L
+        private const val TAG_MAX_ITEM_TIMEOUT_MS = 15 * 60_000L
+
+        /** SQLite 单条语句的绑定变量上限是 999，按 500 分批查 id 集合。 */
+        private const val SQL_ID_CHUNK = 500
+        private val STAGE1_AUX_TAGS = setOf(
+            "高画质",
+            "精选画质",
+            "含对话/文字",
+            "双人特写",
+            "多人脸",
+            "动图/GIF",
+            "竖图",
+            "横图",
+        )
+        private val MAGIC_V3 = byteArrayOf(0x50, 0x54, 0x47, 0x33) // PTG3
+        private val SEMANTIC_PARTICLE_RE = Regex(
+            "(戴着|穿着|拿着|有着|背着|骑着|抱着|牵着|坐在|躺在|站在|里面|上面的|下面的|" +
+                "戴|穿|拿|有|背|骑|抱|牵|坐|的|地|得|着|了|和|与|跟|及|" +
+                "一个|一只|一张|一名|几位|作品|图片|照片|插画|漫画|视频|[\\s,，。、!?！？/|+]+)",
+        )
+    }
+}

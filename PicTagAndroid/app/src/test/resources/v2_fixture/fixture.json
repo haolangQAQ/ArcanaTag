@@ -1,0 +1,146 @@
+{
+ "test_0": {
+  "size": [
+   640,
+   480
+  ],
+  "input_sum": 496357.6562,
+  "input_absmax": 1.0,
+  "top10": [
+   {
+    "name": "no_humans",
+    "index": 306,
+    "prob": 0.929178
+   },
+   {
+    "name": "simple_background",
+    "index": 14,
+    "prob": 0.775819
+   },
+   {
+    "name": "white_background",
+    "index": 24,
+    "prob": 0.702441
+   },
+   {
+    "name": "grey_background",
+    "index": 172,
+    "prob": 0.478286
+   },
+   {
+    "name": "flat_color",
+    "index": 2432,
+    "prob": 0.472902
+   },
+   {
+    "name": "transparent_background",
+    "index": 468,
+    "prob": 0.439604
+   },
+   {
+    "name": "still_life",
+    "index": 3217,
+    "prob": 0.41941
+   },
+   {
+    "name": "ball",
+    "index": 853,
+    "prob": 0.365588
+   },
+   {
+    "name": "colored_skin",
+    "index": 345,
+    "prob": 0.353849
+   },
+   {
+    "name": "solo",
+    "index": 5,
+    "prob": 0.341594
+   }
+  ],
+  "jtp": {
+   "male_only": 0.000572,
+   "male": 0.143601,
+   "female": 0.293871,
+   "pokemon": 0.0,
+   "pokemon_(species)": 0.018507
+  },
+  "aesthetic": 1.629835,
+  "gate0": 0.289573,
+  "camie_input_sum": 827837.75,
+  "camie_refined_sum": -22163.4863,
+  "camie_prob_max": 0.856007
+ },
+ "test_1": {
+  "size": [
+   480,
+   640
+  ],
+  "input_sum": 509072.375,
+  "input_absmax": 1.0,
+  "top10": [
+   {
+    "name": "simple_background",
+    "index": 14,
+    "prob": 0.815495
+   },
+   {
+    "name": "white_background",
+    "index": 24,
+    "prob": 0.76791
+   },
+   {
+    "name": "no_humans",
+    "index": 306,
+    "prob": 0.746497
+   },
+   {
+    "name": "solo",
+    "index": 5,
+    "prob": 0.653346
+   },
+   {
+    "name": "transparent_background",
+    "index": 468,
+    "prob": 0.544733
+   },
+   {
+    "name": "colored_skin",
+    "index": 345,
+    "prob": 0.496872
+   },
+   {
+    "name": "flat_color",
+    "index": 2432,
+    "prob": 0.490591
+   },
+   {
+    "name": "full_body",
+    "index": 58,
+    "prob": 0.469189
+   },
+   {
+    "name": "looking_at_viewer",
+    "index": 8,
+    "prob": 0.463913
+   },
+   {
+    "name": "grey_background",
+    "index": 172,
+    "prob": 0.440749
+   }
+  ],
+  "jtp": {
+   "male_only": 0.001943,
+   "male": 0.346243,
+   "female": 0.196306,
+   "pokemon": 0.0,
+   "pokemon_(species)": 0.017597
+  },
+  "aesthetic": 1.735084,
+  "gate0": 0.34085,
+  "camie_input_sum": 902093.625,
+  "camie_refined_sum": -23420.5859,
+  "camie_prob_max": 0.949198
+ }
+}
