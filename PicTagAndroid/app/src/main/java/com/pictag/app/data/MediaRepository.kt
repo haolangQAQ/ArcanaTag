@@ -105,6 +105,7 @@ data class TaggingProgress(
     val phase: String = "tagging",
     val etaMs: Long? = null,
     val stage: String = "",
+    val failedCount: Int = 0,
 )
 
 data class TaggingFailureItem(
@@ -124,6 +125,13 @@ data class TaggingSummary(
      * 导入链路用它自证“只打了新图”，单测也断言这个集合。
      */
     val enqueuedIds: List<Long> = emptyList(),
+    val timedOut: Int = 0,
+    val abortedByConsecutiveFailures: Boolean = false,
+    val consecutiveFailures: Int = 0,
+    val consecutiveFailureLimit: Int = MediaRepository.MAX_CONSECUTIVE_FAILURES,
+    val suspectFreeze: Boolean = false,
+    val totalFrozenGapMs: Long = 0L,
+    val errorReportLogged: Boolean = false,
 )
 
 data class EncryptionOptimizationResult(
@@ -151,7 +159,20 @@ data class SemanticSearchHit(
 class TaggingTimeoutException(
     val itemName: String,
     val idleMs: Long,
-) : Exception("「$itemName」处理超过 ${idleMs / 1000} 秒仍未完成，已中断")
+    val activeElapsedMs: Long = idleMs,
+    val wallElapsedMs: Long = idleMs,
+    val frozenGapMs: Long = 0L,
+    val freezeCount: Int = 0,
+    val mediaId: Long = -1L,
+    val suspectFreeze: Boolean = frozenGapMs > 0L,
+    val cpuElapsedMs: Long = -1L,
+) : RuntimeException(
+    if (suspectFreeze || frozenGapMs > 0L) {
+        "「$itemName」处理超时（活跃 ${activeElapsedMs / 1000}s，挂钟 ${wallElapsedMs / 1000}s，冻结约 ${frozenGapMs / 1000}s）"
+    } else {
+        "「$itemName」处理超过 ${idleMs / 1000} 秒仍未完成，已中断"
+    },
+)
 
 data class SimilarMediaMatch(
     val entity: MediaEntity,
@@ -288,25 +309,33 @@ class MediaRepository(
         gap.takeIf { it > 0L }
     }.getOrNull()
 
-    private fun humanizeTaggingError(error: Throwable): String {        val raw = error.message.orEmpty()
+    private fun humanizeTaggingError(error: Throwable): String {
+        val effective = if (error is RuntimeException && error !is TaggingTimeoutException && error.cause != null) {
+            error.cause!!
+        } else {
+            error
+        }
+        val raw = effective.message ?: error.message.orEmpty()
         val lower = raw.lowercase()
         return when {
-            error is SecurityException ||
+            effective is SecurityException ||
                 "could not access" in lower ||
                 "enoent" in lower ||
                 "permission denial" in lower ||
-                error is java.io.FileNotFoundException ->
+                effective is java.io.FileNotFoundException ->
                 "无法读取外部原文件（文件已被移动、删除，或系统临时访问权限已失效）"
-            error is OutOfMemoryError ->
-                "处理该文件时手机可用内存不足，建议先关闭后台大型应用后重试"
+            effective is OutOfMemoryError ->
+                "处理该文件时手机可用内存不足，已自动跳过"
             "无法解码" in raw || "decode" in lower || "codec" in lower || "extractor" in lower ->
                 "文件格式损坏或当前设备不支持该编码"
-            "timeout" in lower || error is TaggingTimeoutException ->
+            effective is TaggingTimeoutException && (effective.suspectFreeze || effective.frozenGapMs > 0L) ->
+                "检测到系统后台冻结导致超时，已自动跳过"
+            "timeout" in lower || effective is TaggingTimeoutException ->
                 "单项处理耗时过长，已自动跳过"
             raw.contains("content://") ->
                 "无法读取所选媒体文件，请重新导入后重试"
             raw.isNotBlank() -> raw.take(120)
-            else -> "处理失败（${error.javaClass.simpleName}）"
+            else -> "处理失败（${effective.javaClass.simpleName}）"
         }
     }
 
@@ -2932,17 +2961,24 @@ class MediaRepository(
                 ),
             )
         }
+        var memoryDowngraded = false
         if (options.mode == TaggingMode.HIGH) {
-            autoTagger.ensureHighLoaded { status ->
-                onProgress(
-                    TaggingProgress(
-                        processed = 0,
-                        total = pending.size,
-                        fileName = status,
-                        fraction = 0f,
-                        phase = "prepare",
-                    ),
-                )
+            runCatching {
+                autoTagger.ensureHighLoaded { status ->
+                    onProgress(
+                        TaggingProgress(
+                            processed = 0,
+                            total = pending.size,
+                            fileName = status,
+                            fraction = 0f,
+                            phase = "prepare",
+                        ),
+                    )
+                }
+            }.onFailure { e ->
+                if (!TaggingGates.shouldIsolateFailure(e)) throw e
+                memoryDowngraded = true
+                AppLogger.w("Tagging", "精细模型加载异常，降级继续执行: ${e.message ?: e.javaClass.simpleName}", e)
             }
         }
 
@@ -2968,10 +3004,17 @@ class MediaRepository(
 
         var tagged = 0
         var failed = 0
-        var memoryDowngraded = false
+        var timedOut = 0
+        var consecutiveFailures = 0
+        var abortedByConsecutiveFailures = false
+        var abortedConsecutiveCount = 0
+        var abortSuspectFreeze = false
+        var abortTotalFrozenGapMs = 0L
         var stoppedByUser = false
         val errors = mutableListOf<String>()
         val failureItems = mutableListOf<TaggingFailureItem>()
+        val recentConsecutiveDetails = ArrayDeque<String>()
+        var lastConsecutiveError: Throwable? = null
         val lightProcessedEntities = mutableListOf<MediaEntity>()
         val preserveRatingIds = mutableSetOf<Long>()
         val pendingVideoReps = HashMap<Long, ByteArray>()
@@ -2999,6 +3042,7 @@ class MediaRepository(
                             fraction = tracker.onItemProgress(itemFraction),
                             etaMs = lastEtaMs,
                             stage = stage,
+                            failedCount = failed,
                         ),
                     )
                 }
@@ -3067,7 +3111,7 @@ class MediaRepository(
                         true
                     }
                     if (!committed) {
-                        // 打标期间被删除 / 移入回收站：也要计入“已完成”，否则进度条会停在原地。
+                        // 打标期间被删除 / 移入回收站：也要计入“已完成”，否则进度条会停在原地；不增加失败计数。
                         itemOutcome = TaggingItemOutcome.SKIPPED
                     } else {
                         if (hasFeatures) {
@@ -3077,15 +3121,48 @@ class MediaRepository(
                             }
                         }
                         tagged++
+                        consecutiveFailures = 0
+                        recentConsecutiveDetails.clear()
+                        lastConsecutiveError = null
+                        abortSuspectFreeze = false
+                        abortTotalFrozenGapMs = 0L
                     }
                 } catch (e: TaggingTimeoutException) {
                     runCatching { mediaDao.markTaggingFailed(entity.id) }
-                    throw e
+                    timedOut++
+                    failed++
+                    consecutiveFailures++
+                    itemOutcome = TaggingItemOutcome.FAILED
+                    val cleanReason = humanizeTaggingError(e)
+                    errors += "${entity.displayName}: $cleanReason"
+                    failureItems += TaggingFailureItem(entity.displayName, cleanReason)
+                    if (e.suspectFreeze || e.frozenGapMs > 0L) {
+                        abortSuspectFreeze = true
+                        abortTotalFrozenGapMs += e.frozenGapMs.coerceAtLeast(0L)
+                    }
+                    if (recentConsecutiveDetails.size >= MAX_CONSECUTIVE_FAILURES) {
+                        recentConsecutiveDetails.removeFirst()
+                    }
+                    recentConsecutiveDetails.addLast(
+                        "#${consecutiveFailures} [TIMEOUT] mediaId=${entity.id} type=${entity.mediaType} " +
+                            "mime=${entity.mimeType} activeMs=${e.activeElapsedMs} wallMs=${e.wallElapsedMs} " +
+                            "frozenMs=${e.frozenGapMs} freezeCount=${e.freezeCount} cpuMs=${e.cpuElapsedMs} reason=$cleanReason",
+                    )
+                    lastConsecutiveError = e
+                    AppLogger.e(
+                        "Tagging",
+                        "phase=tag_timeout mediaId=${entity.id} type=${entity.mediaType} " +
+                            "activeMs=${e.activeElapsedMs} idleMs=${e.idleMs} wallMs=${e.wallElapsedMs} " +
+                            "frozenMs=${e.frozenGapMs} freezeCount=${e.freezeCount} " +
+                            "suspectFreeze=${e.suspectFreeze} cpuMs=${e.cpuElapsedMs} " +
+                            "consecutiveFailures=$consecutiveFailures/$MAX_CONSECUTIVE_FAILURES",
+                        e,
+                    )
                 } catch (e: Throwable) {
                     // 单张失败必须彻底隔离。这里刻意用 Throwable：
                     //  · 损坏 .webp / 超大图解码会抛 OutOfMemoryError（Error，不是 Exception）
                     //  · ONNX 原生层异常偶尔以 Error 形式冒出来
-                    // 只有"取消"才向上传播，其余一律就地吞掉并继续下一张。
+                    // 只有"取消"才向上传播，其余一律就地记录并继续下一张；连续达到上限才整批熔断。
                     if (!TaggingGates.shouldIsolateFailure(e)) throw e
                     if (taggingCancelled) {
                         stoppedByUser = true
@@ -3093,17 +3170,31 @@ class MediaRepository(
                     }
                     val cleanReason = humanizeTaggingError(e)
                     failed++
+                    consecutiveFailures++
                     itemOutcome = TaggingItemOutcome.FAILED
                     errors += "${entity.displayName}: $cleanReason"
                     failureItems += TaggingFailureItem(entity.displayName, cleanReason)
-                    // 记录足够定位的信息：文件名、MIME、是否视频、完整异常栈。
+                    if (recentConsecutiveDetails.size >= MAX_CONSECUTIVE_FAILURES) {
+                        recentConsecutiveDetails.removeFirst()
+                    }
+                    recentConsecutiveDetails.addLast(
+                        "#${consecutiveFailures} [${e.javaClass.simpleName}] mediaId=${entity.id} " +
+                            "type=${entity.mediaType} mime=${entity.mimeType} reason=$cleanReason",
+                    )
+                    lastConsecutiveError = e
                     AppLogger.import(
                         "tag_failed",
-                        "name=${entity.displayName} mime=${entity.mimeType} " +
-                            "video=${entity.mediaType == "video"} reason=$cleanReason",
-                        e as? Throwable,
+                        "mediaId=${entity.id} name=${entity.displayName} mime=${entity.mimeType} " +
+                            "video=${entity.mediaType == "video"} " +
+                            "consecutiveFailures=$consecutiveFailures/$MAX_CONSECUTIVE_FAILURES reason=$cleanReason",
+                        e,
                     )
                     runCatching { mediaDao.markTaggingFailed(entity.id) }
+                    if (e is OutOfMemoryError || e.cause is OutOfMemoryError) {
+                        runCatching { retireTaggingWorkerExecutor(awaitMs = 200L) }
+                        runCatching { autoTagger.releaseHighSession() }
+                        runCatching { trimImageCaches(evictAll = false) }
+                    }
                 }
                 processedCount = index + 1
                 val itemFractionAfter = tracker.onItemFinished(itemOutcome)
@@ -3133,6 +3224,11 @@ class MediaRepository(
                     }
                 }
                 lastEtaMs = if (rest.isNotEmpty()) (remainingMs * 1.08).toLong() + 2_000L else 0L
+                val progressStage = if (itemOutcome == TaggingItemOutcome.FAILED) {
+                    "已跳过失败项（累计失败 $failed 项），继续下一项…"
+                } else {
+                    "已完成第一阶段识别"
+                }
                 onProgress(
                     TaggingProgress(
                         processed = tracker.completed,
@@ -3140,16 +3236,35 @@ class MediaRepository(
                         fileName = entity.displayName,
                         fraction = itemFractionAfter,
                         etaMs = lastEtaMs,
-                        stage = "已完成第一阶段识别",
+                        stage = progressStage,
+                        failedCount = failed,
                     ),
                 )
+                if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+                    abortedByConsecutiveFailures = true
+                    abortedConsecutiveCount = consecutiveFailures
+                    writeTaggingErrorReport(
+                        consecutiveFailures = consecutiveFailures,
+                        limit = MAX_CONSECUTIVE_FAILURES,
+                        processed = processedCount,
+                        total = totalItems,
+                        tagged = tagged,
+                        failed = failed,
+                        timedOut = timedOut,
+                        memoryDowngraded = memoryDowngraded,
+                        options = options,
+                        recentDetails = recentConsecutiveDetails.toList(),
+                        lastError = lastConsecutiveError,
+                    )
+                    break
+                }
                 // 温控自适应节流：机身过热时在图间插入 80~250ms 喘息，
                 // 避免持续满载撞温控墙被系统降频甚至杀后台。
                 thermalGapMs()?.let { gap -> delay(gap) }
             }
 
             // 第一阶段全部收尾后，进度精确落在 1.0；阶段二/三只是特征补全，不再推动主进度条。
-            if (!stoppedByUser && !taggingCancelled) {
+            if (!stoppedByUser && !taggingCancelled && !abortedByConsecutiveFailures) {
                 onProgress(
                     TaggingProgress(
                         processed = tracker.completed,
@@ -3158,12 +3273,13 @@ class MediaRepository(
                         fraction = tracker.finish(),
                         etaMs = 0L,
                         stage = "识别完成",
+                        failedCount = failed,
                     ),
                 )
             }
 
             // Stage 2 & Stage 3 execute strictly serially after Stage 1 sessions unload so RAM stays bounded.
-            if (!stoppedByUser && !taggingCancelled && autoTagger.supportsAiBackfill()) {
+            if (!stoppedByUser && !taggingCancelled && !abortedByConsecutiveFailures && autoTagger.supportsAiBackfill()) {
                 // 特征补全沿用主进度条的 100%，但把子批次计数放进阶段文案，
                 // 避免“x/y 从 N/N 跳回 0/M”这种看起来像重置的假进度。
                 val enrichProgress: (TaggingProgress) -> Unit = { p ->
@@ -3178,6 +3294,7 @@ class MediaRepository(
                             } else {
                                 p.stage
                             },
+                            failedCount = failed,
                         ),
                     )
                 }
@@ -3193,6 +3310,7 @@ class MediaRepository(
                                 fraction = 1f,
                                 phase = "stage2",
                                 stage = msg.ifBlank { "正在加载视觉/差分特征模型…" },
+                                failedCount = failed,
                             ),
                         )
                     }
@@ -3206,6 +3324,7 @@ class MediaRepository(
                                 fraction = 1f,
                                 phase = "stage2",
                                 stage = msg.ifBlank { "正在加载语义搜图模型…" },
+                                failedCount = failed,
                             ),
                         )
                     }
@@ -3236,6 +3355,7 @@ class MediaRepository(
                                     fraction = 1f,
                                     phase = "stage3",
                                     stage = msg.ifBlank { "正在加载兽人增强模型…" },
+                                    failedCount = failed,
                                 ),
                             )
                         }
@@ -3255,10 +3375,13 @@ class MediaRepository(
                 }
             }
         } finally {
-            pendingVideoReps.clear()
-            retireTaggingWorkerExecutor()
-            autoTagger.releaseHighSession()
-            autoTagger.releaseAllSessions()
+            runCatching { pendingVideoReps.clear() }
+            runCatching { retireTaggingWorkerExecutor() }
+                .onFailure { AppLogger.w("Tagging", "retireTaggingWorkerExecutor failed: ${it.message}") }
+            runCatching { autoTagger.releaseHighSession() }
+                .onFailure { AppLogger.w("Tagging", "releaseHighSession failed: ${it.message}") }
+            runCatching { autoTagger.releaseAllSessions() }
+                .onFailure { AppLogger.w("Tagging", "releaseAllSessions failed: ${it.message}") }
         }
         TaggingSummary(
             tagged = tagged,
@@ -3268,7 +3391,41 @@ class MediaRepository(
             cancelled = stoppedByUser || taggingCancelled,
             failures = failureItems,
             enqueuedIds = pending.map { it.id },
+            timedOut = timedOut,
+            abortedByConsecutiveFailures = abortedByConsecutiveFailures,
+            consecutiveFailures = abortedConsecutiveCount,
+            consecutiveFailureLimit = MAX_CONSECUTIVE_FAILURES,
+            suspectFreeze = abortSuspectFreeze,
+            totalFrozenGapMs = abortTotalFrozenGapMs,
+            errorReportLogged = abortedByConsecutiveFailures,
         )
+    }
+
+    private fun writeTaggingErrorReport(
+        consecutiveFailures: Int,
+        limit: Int,
+        processed: Int,
+        total: Int,
+        tagged: Int,
+        failed: Int,
+        timedOut: Int,
+        memoryDowngraded: Boolean,
+        options: TaggingOptions,
+        recentDetails: List<String>,
+        lastError: Throwable?,
+    ) {
+        val report = buildString {
+            appendLine("=== TAGGING ERROR REPORT (CONSECUTIVE_FAILURE_ABORT) ===")
+            appendLine(
+                "consecutive=$consecutiveFailures/$limit processed=$processed/$total " +
+                    "tagged=$tagged failed=$failed timedOut=$timedOut " +
+                    "mode=${options.mode} profile=${options.profile} memoryDowngraded=$memoryDowngraded",
+            )
+            recentDetails.forEach { detail -> appendLine(detail) }
+            append("=== END TAGGING ERROR REPORT ===")
+        }
+        AppLogger.e("TaggingErrorReport", report, lastError)
+        AppLogger.flush()
     }
 
     suspend fun queueRetagging(ids: List<Long>? = null) = withContext(Dispatchers.IO) {
@@ -3398,7 +3555,7 @@ class MediaRepository(
             } catch (_: Exception) {
                 null
             } finally {
-                temp?.delete()
+                runCatching { temp?.delete() }
             }
             val base = current ?: MediaAiFeatureEntity(mediaId = entity.id)
             val siglipOut = vec ?: base.siglipVec
@@ -3490,7 +3647,7 @@ class MediaRepository(
             } catch (_: Exception) {
                 null
             } finally {
-                temp?.delete()
+                runCatching { temp?.delete() }
             }
             if (output == null) {
                 val base = current ?: MediaAiFeatureEntity(mediaId = latest.id)
@@ -3836,51 +3993,41 @@ class MediaRepository(
                     }
                 }
             } finally {
-                temp?.delete()
+                runCatching { temp?.delete() }
             }
         }
-        var startedAt = SystemClock.elapsedRealtime()
+        val startedWallMs = SystemClock.elapsedRealtime()
+        val startedCpuMs = runCatching { android.os.Process.getElapsedCpuTime() }.getOrDefault(-1L)
+        val clock = TaggingWatchdogClock(
+            startedWallMs = startedWallMs,
+            inactivityLimitMs = TAG_INACTIVITY_TIMEOUT_MS,
+            maxItemLimitMs = TAG_MAX_ITEM_TIMEOUT_MS,
+        )
         try {
-            while (true) {
-                try {
-                    return future.get(400, TimeUnit.MILLISECONDS)
-                } catch (_: TimeoutException) {
-                    val now = SystemClock.elapsedRealtime()
-                    if (taggingCancelled) {
-                        abandoned.set(true)
-                        future.cancel(true)
-                        throw InterruptedException("用户已停止打标")
+            return awaitFutureWithWatchdog(
+                future = future,
+                itemName = entity.displayName,
+                mediaId = entity.id,
+                clock = clock,
+                nowWallMs = { SystemClock.elapsedRealtime() },
+                lastProgressWallMs = { lastProgressAt.get() },
+                onResetProgressForPause = { now -> lastProgressAt.set(now) },
+                isCancelled = { taggingCancelled },
+                isPaused = { taggingPaused },
+                onAbandon = { abandoned.set(true) },
+                cpuElapsedMs = {
+                    if (startedCpuMs < 0L) {
+                        -1L
+                    } else {
+                        runCatching {
+                            (android.os.Process.getElapsedCpuTime() - startedCpuMs).coerceAtLeast(0L)
+                        }.getOrDefault(-1L)
                     }
-                    if (taggingPaused) {
-                        lastProgressAt.set(now)
-                        startedAt += 400L
-                        continue
-                    }
-                    val idle = now - lastProgressAt.get()
-                    val total = now - startedAt
-                    if (idle >= TAG_INACTIVITY_TIMEOUT_MS ||
-                        total >= TAG_MAX_ITEM_TIMEOUT_MS
-                    ) {
-                        abandoned.set(true)
-                        future.cancel(true)
-                        throw TaggingTimeoutException(
-                            entity.displayName,
-                            if (idle >= TAG_INACTIVITY_TIMEOUT_MS) idle else total,
-                        )
-                    }
-                }
-            }
-        } catch (e: InterruptedException) {
-            abandoned.set(true)
-            future.cancel(true)
-            throw e
-        } catch (e: ExecutionException) {
-            val cause = e.cause
-            if (cause is Exception) throw cause
-            throw RuntimeException(cause)
+                },
+            )
         } finally {
             if (abandoned.get()) {
-                retireTaggingWorkerExecutor(executor, awaitMs = 200L)
+                runCatching { retireTaggingWorkerExecutor(executor, awaitMs = 200L) }
             }
         }
     }
@@ -4771,6 +4918,7 @@ class MediaRepository(
         private const val MIGRATION_SUFFIX = ".v3tmp"
         private const val TAG_INACTIVITY_TIMEOUT_MS = 120_000L
         private const val TAG_MAX_ITEM_TIMEOUT_MS = 15 * 60_000L
+        internal const val MAX_CONSECUTIVE_FAILURES = 8
 
         /** SQLite 单条语句的绑定变量上限是 999，按 500 分批查 id 集合。 */
         private const val SQL_ID_CHUNK = 500

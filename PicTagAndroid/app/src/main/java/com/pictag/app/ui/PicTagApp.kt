@@ -54,6 +54,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
@@ -99,6 +100,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.paging.compose.collectAsLazyPagingItems
 import com.pictag.app.GalleryViewModel
 import com.pictag.app.PickerGuard
+import com.pictag.app.TaggingAlertKind
 import com.pictag.app.data.Album
 import com.pictag.app.data.AppSettings
 import com.pictag.app.data.MediaFilterState
@@ -1148,7 +1150,11 @@ fun PicTagApp(
                         },
                         label = when {
                             importState.running -> "导入中"
-                            taggingState.running -> "打标中"
+                            taggingState.running -> if (taggingState.failedCount > 0) {
+                                "打标中 · 失败${taggingState.failedCount}"
+                            } else {
+                                "打标中"
+                            }
                             maintenanceState.running -> "优化中"
                             exportState.running -> "导出中"
                             else -> "处理中"
@@ -1353,17 +1359,100 @@ fun PicTagApp(
         )
     }
 
-    if (!isDecoyMode && taggingAlert != null) {
+    var showDiagnosticLogFromAlert by remember { mutableStateOf(false) }
+
+    val activeTaggingAlert = taggingAlert
+    if (!isDecoyMode && activeTaggingAlert != null && !showDiagnosticLogFromAlert) {
+        val previewFailures = activeTaggingAlert.failures.take(15)
         AlertDialog(
             onDismissRequest = { viewModel.clearTaggingAlert() },
-            title = { Text("打标已中断") },
-            text = { Text(taggingAlert.orEmpty()) },
-            confirmButton = {
-                TextButton(onClick = { viewModel.clearTaggingAlert() }) {
-                    Text("知道了")
+            title = { Text(activeTaggingAlert.title) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(activeTaggingAlert.message)
+                    if (previewFailures.isNotEmpty()) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            previewFailures.forEach { failure ->
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Text(
+                                        failure.fileName,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        failure.reason,
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.padding(top = 1.dp),
+                                    )
+                                }
+                            }
+                            if (activeTaggingAlert.failures.size > previewFailures.size) {
+                                Text(
+                                    "…等共 ${activeTaggingAlert.failures.size} 项失败（已跳过并在列表保留失败标记）",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                    if (activeTaggingAlert.errorReportLogged) {
+                        OutlinedButton(
+                            onClick = { showDiagnosticLogFromAlert = true },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("查看错误日志")
+                        }
+                    }
                 }
             },
+            confirmButton = {
+                if (activeTaggingAlert.canRetryFailed && activeTaggingAlert.failedCount > 0) {
+                    TextButton(
+                        onClick = {
+                            viewModel.clearTaggingAlert()
+                            viewModel.tagPending(taggingDefaults, retryFailed = true)
+                        },
+                    ) {
+                        Text(
+                            if (activeTaggingAlert.kind == TaggingAlertKind.COMPLETED_WITH_FAILURES) {
+                                "重新打标 (${activeTaggingAlert.failedCount} 项)"
+                            } else {
+                                "重试失败项 (${activeTaggingAlert.failedCount} 项)"
+                            },
+                        )
+                    }
+                } else {
+                    TextButton(onClick = { viewModel.clearTaggingAlert() }) {
+                        Text("知道了")
+                    }
+                }
+            },
+            dismissButton = if (activeTaggingAlert.canRetryFailed && activeTaggingAlert.failedCount > 0) {
+                {
+                    TextButton(onClick = { viewModel.clearTaggingAlert() }) {
+                        Text("暂不重试")
+                    }
+                }
+            } else {
+                null
+            },
         )
+    }
+
+    if (!isDecoyMode && showDiagnosticLogFromAlert) {
+        DiagnosticLogSheet(onDismiss = { showDiagnosticLogFromAlert = false })
     }
 
     if (!isDecoyMode && (!settings.onboardingCompleted || showOnboardingReplay)) {

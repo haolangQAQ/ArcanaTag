@@ -183,6 +183,7 @@ class TaggingService : Service() {
             val percent: Int,
             val indeterminate: Boolean,
             val paused: Boolean,
+            val failedCount: Int = 0,
         )
 
         internal fun resetSessionState(nowMs: Long = System.currentTimeMillis()) {
@@ -225,6 +226,7 @@ class TaggingService : Service() {
             stage: String = "",
             paused: Boolean = false,
             phase: String = "",
+            failedCount: Int = 0,
         ) {
             runCatching {
                 ensureChannel(context)
@@ -247,6 +249,7 @@ class TaggingService : Service() {
                         stage = stage,
                         paused = paused,
                         phase = phase,
+                        failedCount = failedCount,
                     )
                     if (snapshot == lastSnapshot) {
                         return@runCatching
@@ -309,6 +312,7 @@ class TaggingService : Service() {
             stage: String,
             paused: Boolean,
             phase: String = "",
+            failedCount: Int = 0,
         ): NotificationSnapshot {
             if (!preparing && total > 0) {
                 hasEnteredDeterminate = true
@@ -321,22 +325,23 @@ class TaggingService : Service() {
             } else {
                 0
             }
+            val failSuffix = if (failedCount > 0) " · 失败${failedCount}项" else ""
             val title = when {
-                paused && total > 0 && phase != "stage2" && phase != "stage3" -> "打标已暂停 $processed/$total"
-                paused && hasEnteredDeterminate -> "打标已暂停 ($effectivePercent%)"
-                paused -> "打标已暂停"
+                paused && total > 0 && phase != "stage2" && phase != "stage3" -> "打标已暂停 $processed/$total$failSuffix"
+                paused && hasEnteredDeterminate -> "打标已暂停 ($effectivePercent%)$failSuffix"
+                paused -> "打标已暂停$failSuffix"
                 effectivePreparing -> "正在准备打标"
                 phase == "stage2" -> if (processed > 0 && total > 0) {
-                    "正在打标 · 语义索引 $processed/$total"
+                    "正在打标 · 语义索引 $processed/$total$failSuffix"
                 } else {
-                    "正在打标 · 准备语义索引"
+                    "正在打标 · 准备语义索引$failSuffix"
                 }
                 phase == "stage3" -> if (processed > 0 && total > 0) {
-                    "正在打标 · 细节增强 $processed/$total"
+                    "正在打标 · 细节增强 $processed/$total$failSuffix"
                 } else {
-                    "正在打标 · 准备细节增强"
+                    "正在打标 · 准备细节增强$failSuffix"
                 }
-                else -> "正在打标 $processed/$total"
+                else -> "正在打标 $processed/$total$failSuffix"
             }
             val content = when {
                 paused -> "点击「继续」恢复后台识别"
@@ -354,6 +359,7 @@ class TaggingService : Service() {
                 percent = effectivePercent,
                 indeterminate = indeterminate,
                 paused = paused,
+                failedCount = failedCount,
             )
         }
 
@@ -368,6 +374,7 @@ class TaggingService : Service() {
             stage: String = "",
             paused: Boolean = false,
             phase: String = "",
+            failedCount: Int = 0,
         ): Notification {
             val snapshot = synchronized(this) {
                 if (sessionWhenMs == 0L) {
@@ -382,6 +389,7 @@ class TaggingService : Service() {
                     stage = stage,
                     paused = paused,
                     phase = phase,
+                    failedCount = failedCount,
                 )
             }
             return buildNotificationFromSnapshot(context, snapshot)

@@ -1586,6 +1586,20 @@ internal fun TaggingProgressHudCard(
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                 }
+                if (state.failedCount > 0) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.errorContainer,
+                    ) {
+                        Text(
+                            text = "失败 ${state.failedCount} 项",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                        )
+                    }
+                }
                 Spacer(Modifier.weight(1f))
                 if (!state.paused && !state.etaText.isNullOrBlank()) {
                     Text(

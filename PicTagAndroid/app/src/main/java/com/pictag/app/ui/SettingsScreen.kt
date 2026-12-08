@@ -1,9 +1,11 @@
 package com.pictag.app.ui
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
@@ -566,7 +568,10 @@ internal fun SettingsScreen(
                     val activeTagging = taggingRunning || taggingState.running
                     val pct = (taggingState.fraction * 100f).roundToInt().coerceIn(0, 100)
                     val statusShort = when {
+                        activeTagging && taggingState.paused && taggingState.failedCount > 0 ->
+                            "已暂停 $pct% · 失败${taggingState.failedCount}"
                         activeTagging && taggingState.paused -> "已暂停 $pct%"
+                        activeTagging && taggingState.failedCount > 0 -> "打标中 $pct% · 失败${taggingState.failedCount}"
                         activeTagging -> "打标中 $pct%"
                         vaultStats.pendingCount > 0 -> "待处理 ${vaultStats.pendingCount}"
                         else -> "已就绪"
@@ -614,13 +619,18 @@ internal fun SettingsScreen(
                         enabled = serialAvailable,
                         onCheckedChange = onSerialHighPrecisionChange,
                     )
+                        val failSuffix = if (taggingState.failedCount > 0) {
+                            " · 失败 ${taggingState.failedCount} 项"
+                        } else {
+                            ""
+                        }
                         PrismaticActionButton(
                             text = when {
-                                activeTagging && taggingState.paused -> "打标已暂停 ($pct%)"
+                                activeTagging && taggingState.paused -> "打标已暂停 ($pct%)$failSuffix"
                                 activeTagging -> if (taggingState.total > 0) {
-                                    "正在打标 ${taggingState.processed}/${taggingState.total} ($pct%)"
+                                    "正在打标 ${taggingState.processed}/${taggingState.total} ($pct%)$failSuffix"
                                 } else {
-                                    "正在加载模型与识别…"
+                                    "正在加载模型与识别…$failSuffix"
                                 }
                                 vaultStats.pendingCount > 0 -> "开始打标（${vaultStats.pendingCount} 项待处理）"
                                 else -> "检查并打标未识别作品"
@@ -646,8 +656,14 @@ internal fun SettingsScreen(
                                 paused = taggingState.paused,
                                 height = 8.dp,
                             )
+                            val baseStage = taggingState.stage.ifBlank { taggingState.label.ifBlank { "正在离线处理…" } }
+                            val progressNote = if (taggingState.failedCount > 0 && "失败" !in baseStage) {
+                                "$baseStage · 失败 ${taggingState.failedCount} 项（已跳过，继续打标）"
+                            } else {
+                                baseStage
+                            }
                             Text(
-                                text = taggingState.stage.ifBlank { taggingState.label.ifBlank { "正在离线处理…" } },
+                                text = progressNote,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -671,6 +687,7 @@ internal fun SettingsScreen(
                             lifecycleOwner.lifecycle.addObserver(observer)
                             onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
                         }
+                        val isXiaomiDevice = remember(context) { isXiaomiFamilyDevice(context) }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -678,33 +695,44 @@ internal fun SettingsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Text(
-                                text = if (ignoringBatteryOpt) {
-                                    "后台打标权限：已开启无限制"
-                                } else {
-                                    "后台打标权限：当前受省电限制（锁屏可能中断）"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (ignoringBatteryOpt) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.error
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = when {
+                                        isXiaomiDevice && ignoringBatteryOpt ->
+                                            "HyperOS / MIUI 无限制防冻结设置（系统白名单已开，仍需手动放行省电策略）"
+                                        isXiaomiDevice ->
+                                            "HyperOS / MIUI 无限制防冻结设置（当前受省电限制，切后台将被冻结）"
+                                        ignoringBatteryOpt ->
+                                            "后台打标权限：已开启无限制"
+                                        else ->
+                                            "后台打标权限：当前受省电限制（锁屏可能中断）"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = when {
+                                        isXiaomiDevice -> MaterialTheme.colorScheme.tertiary
+                                        ignoringBatteryOpt -> MaterialTheme.colorScheme.primary
+                                        else -> MaterialTheme.colorScheme.error
+                                    },
+                                )
+                                if (isXiaomiDevice) {
+                                    Text(
+                                        text = "请设置「省电策略 → 无限制」，并在最近任务界面下拉锁定 PicTag 卡片。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(top = 2.dp),
+                                    )
+                                }
+                            }
                             TextButton(
-                                onClick = {
-                                    val batteryIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    val fallback = Intent(
-                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                        Uri.parse("package:${context.packageName}"),
-                                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    runCatching { context.startActivity(batteryIntent) }
-                                        .onFailure { runCatching { context.startActivity(fallback) } }
-                                },
+                                onClick = { openBatteryUnrestrictedSettings(context, isXiaomiDevice) },
                             ) {
-                                Text(if (ignoringBatteryOpt) "省电设置" else "去设置无限制")
+                                Text(
+                                    when {
+                                        isXiaomiDevice -> "去设无限制"
+                                        ignoringBatteryOpt -> "省电设置"
+                                        else -> "去设置无限制"
+                                    },
+                                )
                             }
                         }
                         Text(
@@ -2932,5 +2960,83 @@ internal fun DangerZone(description: String, content: @Composable () -> Unit) {
             modifier = Modifier.padding(top = 4.dp, bottom = 10.dp),
         )
         content()
+    }
+}
+
+private fun isXiaomiFamilyDevice(context: Context): Boolean {
+    val manufacturer = Build.MANUFACTURER.orEmpty().lowercase()
+    val brand = Build.BRAND.orEmpty().lowercase()
+    if ("xiaomi" in manufacturer || "redmi" in manufacturer || "poco" in manufacturer ||
+        "xiaomi" in brand || "redmi" in brand || "poco" in brand
+    ) {
+        return true
+    }
+    val miuiPowerIntent = Intent().setComponent(
+        ComponentName(
+            "com.miui.powerkeeper",
+            "com.miui.powerkeeper.ui.HiddenAppsConfigActivity",
+        ),
+    )
+    return runCatching {
+        context.packageManager.resolveActivity(miuiPowerIntent, 0) != null
+    }.getOrDefault(false)
+}
+
+private fun openBatteryUnrestrictedSettings(context: Context, isXiaomi: Boolean) {
+    val appLabel = runCatching {
+        context.applicationInfo.loadLabel(context.packageManager).toString()
+    }.getOrDefault("PicTag")
+    val candidates = buildList {
+        if (isXiaomi) {
+            add(
+                Intent()
+                    .setComponent(
+                        ComponentName(
+                            "com.miui.powerkeeper",
+                            "com.miui.powerkeeper.ui.HiddenAppsConfigActivity",
+                        ),
+                    )
+                    .putExtra("package_name", context.packageName)
+                    .putExtra("package_label", appLabel)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+            add(
+                Intent()
+                    .setComponent(
+                        ComponentName(
+                            "com.miui.securitycenter",
+                            "com.miui.permcenter.autostart.AutoStartManagementActivity",
+                        ),
+                    )
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        }
+        add(
+            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+        add(
+            Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:${context.packageName}"),
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+    }
+    for (intent in candidates) {
+        val resolvable = runCatching {
+            context.packageManager.resolveActivity(intent, 0) != null
+        }.getOrDefault(false)
+        if (!resolvable) continue
+        val launched = runCatching { context.startActivity(intent) }.isSuccess
+        if (launched) return
+    }
+    // 最终兜底：即使 resolveActivity 返回空，也安全尝试打开应用详情页，绝不抛未捕获异常。
+    runCatching {
+        context.startActivity(
+            Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:${context.packageName}"),
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
     }
 }

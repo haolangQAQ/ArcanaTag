@@ -39,6 +39,7 @@ import com.pictag.app.data.TaggingFailureItem
 import com.pictag.app.data.TaggingOptions
 import com.pictag.app.data.TaggingRuntime
 import com.pictag.app.data.TaggingProgress
+import com.pictag.app.data.TaggingSummary
 import com.pictag.app.data.TaggingTimeoutException
 import com.pictag.app.data.VaultStats
 import com.pictag.app.data.ViewedMediaEntry
@@ -86,6 +87,27 @@ data class TransferUiState(
     val total: Int = 0,
     val etaText: String? = null,
     val message: String? = null,
+    val failures: List<TaggingFailureItem> = emptyList(),
+    val failedCount: Int = 0,
+)
+
+enum class TaggingAlertKind {
+    COMPLETED_WITH_FAILURES,
+    CONSECUTIVE_FAILURE_ABORT,
+    FATAL_ERROR,
+}
+
+@Immutable
+data class TaggingAlertState(
+    val kind: TaggingAlertKind,
+    val title: String,
+    val message: String,
+    val taggedCount: Int = 0,
+    val failedCount: Int = 0,
+    val timedOutCount: Int = 0,
+    val consecutiveFailures: Int = 0,
+    val canRetryFailed: Boolean = false,
+    val errorReportLogged: Boolean = false,
     val failures: List<TaggingFailureItem> = emptyList(),
 )
 
@@ -220,8 +242,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     private val _maintenanceState = MutableStateFlow(TransferUiState())
     val maintenanceState: StateFlow<TransferUiState> = _maintenanceState.asStateFlow()
 
-    private val _taggingAlert = MutableStateFlow<String?>(null)
-    val taggingAlert: StateFlow<String?> = _taggingAlert.asStateFlow()
+    private val _taggingAlert = MutableStateFlow<TaggingAlertState?>(null)
+    val taggingAlert: StateFlow<TaggingAlertState?> = _taggingAlert.asStateFlow()
 
     private val _diagnostics = MutableStateFlow<String?>(null)
     val diagnostics: StateFlow<String?> = _diagnostics.asStateFlow()
@@ -253,9 +275,17 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         TaggingRuntime.latest()?.let { snapshot ->
             if (snapshot.running) _taggingState.value = snapshot
         }
+        TaggingRuntime.latestAlert()?.let { alert ->
+            _taggingAlert.value = alert
+        }
         viewModelScope.launch(Dispatchers.IO) {
             TaggingRuntime.state.collect { snapshot ->
                 if (snapshot != null) _taggingState.value = snapshot
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            TaggingRuntime.alert.collect { alert ->
+                _taggingAlert.value = alert
             }
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -734,7 +764,31 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         return TaggingRuntime.scope.launch {
             TaggingRuntime.mutex.withLock {
                 if (_decoyMode.value || generation != TaggingRuntime.queueGeneration()) return@withLock
-                runTagging(options, targetIds, includeBackfill, retryFailed, fromImport)
+                try {
+                    runTagging(options, targetIds, includeBackfill, retryFailed, fromImport)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    AppLogger.e("TaggingErrorReport", "tagPending 外层异常已拦截（应用保持运行）", e)
+                    AppLogger.flush()
+                    publishTaggingAlert(
+                        TaggingAlertState(
+                            kind = TaggingAlertKind.FATAL_ERROR,
+                            title = "自动打标遇到异常",
+                            message = "打标任务遇到异常已安全停止：${e.message ?: e.javaClass.simpleName}\n\n" +
+                                "详细错误报告已写入诊断日志，软件不会退出。你可以稍后重试。",
+                            canRetryFailed = false,
+                            errorReportLogged = true,
+                        ),
+                    )
+                    publishTaggingState(
+                        TransferUiState(
+                            running = false,
+                            paused = false,
+                            message = "自动打标遇到异常已安全停止（已写入错误日志）",
+                        ),
+                    )
+                }
             }
         }.also { TaggingRuntime.attach(it) }
     }
@@ -750,6 +804,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             "Tagging",
             "开始后台打标 targetIds=${targetIds?.size ?: -1} backfill=$includeBackfill retry=$retryFailed fromImport=$fromImport",
         )
+        publishTaggingAlert(null)
         repository.taggingPaused = false
         repository.taggingCancelled = false
         TaggingRuntime.updateNotifySnapshot(
@@ -758,6 +813,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             fraction = 0f,
             stage = "正在准备…",
             phase = "prepare",
+            failedCount = 0,
         )
         TaggingService.start(getApplication())
         try {
@@ -776,21 +832,26 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 phase = "prepare",
                 label = "正在加载本地模型…",
             ))
-            // 严格 >= 1500ms 节流刷新系统通知，但在阶段切换与完成瞬间立即刷新。
+            // 严格 >= 1500ms 节流刷新系统通知，但在阶段切换、失败数变化与完成瞬间立即刷新。
             var lastNotifyAt = 0L
             var prevPhase = "prepare"
+            var prevFailedCount = 0
             val progressSink: (TaggingProgress) -> Unit = { progress ->
                 val etaText = progress.etaMs?.let { formatEta(it) }
                 val stageText = progress.stage.ifBlank { "正在识别中…" }
                 val frac = progress.fraction.coerceIn(0f, 1f)
                 val phaseChanged = progress.phase != prevPhase
+                val failedChanged = progress.failedCount != prevFailedCount
                 prevPhase = progress.phase
+                prevFailedCount = progress.failedCount
+                val failNote = if (progress.failedCount > 0) " · 失败 ${progress.failedCount} 项" else ""
                 TaggingRuntime.updateNotifySnapshot(
                     processed = progress.processed,
                     total = progress.total,
                     fraction = frac,
                     stage = stageText,
                     phase = progress.phase,
+                    failedCount = progress.failedCount,
                 )
                 publishTaggingState(TransferUiState(
                     running = true,
@@ -802,12 +863,15 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                     processed = progress.processed,
                     total = progress.total,
                     etaText = etaText,
+                    failedCount = progress.failedCount,
                     label = when {
                         progress.phase == "prepare" -> progress.fileName
                         progress.processed == 0 && progress.total > 0 &&
-                            (progress.phase == "stage2" || progress.phase == "stage3") -> "自动打标 · $stageText"
+                            (progress.phase == "stage2" || progress.phase == "stage3") ->
+                            "自动打标$failNote · $stageText"
                         else -> buildString {
                             append("自动打标 ${progress.processed}/${progress.total}")
+                            append(failNote)
                             if (etaText != null) {
                                 append(" · 预计 $etaText 内完成")
                             }
@@ -819,7 +883,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 // 特征补全阶段 processed 恒等于 total，不能当成“最后一条”去绕过节流。
                 val isFinal = progress.phase != "stage2" && progress.phase != "stage3" &&
                     progress.total > 0 && progress.processed >= progress.total
-                val due = lastNotifyAt == 0L || phaseChanged || isFinal || (now - lastNotifyAt >= 1_500L)
+                val due = lastNotifyAt == 0L || phaseChanged || failedChanged || isFinal || (now - lastNotifyAt >= 1_500L)
                 if (due) {
                     lastNotifyAt = now
                     TaggingService.updateProgress(
@@ -833,6 +897,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                         stage = stageText,
                         paused = repository.taggingPaused,
                         phase = progress.phase,
+                        failedCount = progress.failedCount,
                     )
                 }
             }
@@ -851,31 +916,79 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             val downgradeNote = if (summary.memoryDowngraded) "（内存紧张，已自动切换快速模型）" else ""
             AppLogger.i(
                 "Tagging",
-                "打标结束 cancelled=${summary.cancelled} tagged=${summary.tagged} failed=${summary.failed}",
+                "打标结束 cancelled=${summary.cancelled} abortedConsecutive=${summary.abortedByConsecutiveFailures} " +
+                    "tagged=${summary.tagged} failed=${summary.failed} timedOut=${summary.timedOut}",
             )
-            publishTaggingState(TransferUiState(
-                running = false,
-                paused = false,
-                fraction = 1f,
-                message = when {
-                    summary.cancelled ->
-                        "打标已停止 · 成功 ${summary.tagged} 项" +
-                            (if (summary.failed > 0) "，失败 ${summary.failed} 项" else "") +
-                            downgradeNote
-                    summary.tagged == 0 && summary.failed == 0 -> "没有待打标项目"
-                    else -> "打标完成 · 成功 ${summary.tagged} 项，失败 ${summary.failed} 项$downgradeNote"
-                },
-                failures = summary.failures,
-            ))
+            when {
+                summary.abortedByConsecutiveFailures -> {
+                    publishTaggingAlert(buildConsecutiveFailureAlert(summary))
+                    publishTaggingState(
+                        TransferUiState(
+                            running = false,
+                            paused = false,
+                            fraction = _taggingState.value.fraction.coerceIn(0f, 1f),
+                            failedCount = summary.failed,
+                            message = "打标已停止：连续 ${summary.consecutiveFailures} 项打标失败（共失败 ${summary.failed} 项，已写入错误日志）",
+                            failures = summary.failures,
+                        ),
+                    )
+                }
+                !summary.cancelled && summary.failed > 0 -> {
+                    AppLogger.w(
+                        "Tagging",
+                        "打标已完成但存在失败项 tagged=${summary.tagged} failed=${summary.failed} timedOut=${summary.timedOut}",
+                    )
+                    publishTaggingAlert(buildCompletionWithFailuresAlert(summary, downgradeNote))
+                    publishTaggingState(
+                        TransferUiState(
+                            running = false,
+                            paused = false,
+                            fraction = 1f,
+                            failedCount = summary.failed,
+                            message = formatTaggingCompletionMessage(summary, downgradeNote),
+                            failures = summary.failures,
+                        ),
+                    )
+                }
+                else -> {
+                    publishTaggingState(
+                        TransferUiState(
+                            running = false,
+                            paused = false,
+                            fraction = 1f,
+                            failedCount = summary.failed,
+                            message = formatTaggingCompletionMessage(summary, downgradeNote),
+                            failures = summary.failures,
+                        ),
+                    )
+                }
+            }
         } catch (e: TaggingTimeoutException) {
-            val message = "「${e.itemName}」处理超过 ${e.idleMs / 1000} 秒仍未完成，" +
-                "已中断本次打标并把该项标记为失败。\n\n" +
-                "可以稍后重试；如果仍然卡住，建议先导出该文件检查是否损坏。"
-            _taggingAlert.value = message
+            AppLogger.e("TaggingErrorReport", "打标因连续超时中断（兜底捕获）", e)
+            AppLogger.flush()
+            val message = formatTaggingTimeoutAlert(e)
+            publishTaggingAlert(
+                TaggingAlertState(
+                    kind = TaggingAlertKind.CONSECUTIVE_FAILURE_ABORT,
+                    title = "连续失败已停止打标",
+                    message = message,
+                    failedCount = _taggingState.value.failedCount.coerceAtLeast(1),
+                    timedOutCount = 1,
+                    canRetryFailed = true,
+                    errorReportLogged = true,
+                    failures = _taggingState.value.failures,
+                ),
+            )
+            val statusMessage = if (e.suspectFreeze || e.frozenGapMs > 0L) {
+                "自动打标已停止：检测到后台冻结导致连续超时（已写入错误日志）"
+            } else {
+                "自动打标已中断：${e.itemName} 连续处理超时（已写入错误日志）"
+            }
             publishTaggingState(TransferUiState(
                 running = false,
                 paused = false,
-                message = "自动打标已中断：${e.itemName} 处理超时".take(120),
+                failedCount = _taggingState.value.failedCount,
+                message = statusMessage.take(120),
             ))
         } catch (e: CancellationException) {
             // 用户主动结束 / 进程级取消：不当作错误，但必须把 UI 与通知收干净。
@@ -889,12 +1002,23 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             throw e
         } catch (e: Throwable) {
             // OOM / 原生层 Error 也必须兜住：这里再崩就真的是"打标失败即退软件"。
-            AppLogger.e("Tagging", "打标链路致命异常", e)
+            AppLogger.e("TaggingErrorReport", "打标链路异常已安全拦截（应用保持运行）", e)
+            AppLogger.flush()
+            publishTaggingAlert(
+                TaggingAlertState(
+                    kind = TaggingAlertKind.FATAL_ERROR,
+                    title = "自动打标遇到异常",
+                    message = "打标过程遇到异常已安全停止：${e.message ?: e.javaClass.simpleName}\n\n" +
+                        "详细错误报告已写入诊断日志，软件不会退出。你可以稍后重试。",
+                    canRetryFailed = false,
+                    errorReportLogged = true,
+                ),
+            )
             publishTaggingState(
                 TransferUiState(
                     running = false,
                     paused = false,
-                    message = "自动打标失败：${e.message ?: e.javaClass.simpleName}".take(120),
+                    message = "自动打标遇到异常已安全停止（已写入错误日志）",
                 )
             )
         } finally {
@@ -915,6 +1039,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     private fun publishTaggingState(state: TransferUiState) {
         _taggingState.value = state
         TaggingRuntime.publish(state)
+    }
+
+    private fun publishTaggingAlert(alert: TaggingAlertState?) {
+        _taggingAlert.value = alert
+        TaggingRuntime.publishAlert(alert)
     }
 
     private suspend fun ensureEncryptionOptimized(notify: Boolean = false) {
@@ -985,7 +1114,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun clearTaggingMessage() {
-        if (!_taggingState.value.running) _taggingState.value = TransferUiState()
+        if (!_taggingState.value.running) {
+            _taggingState.value = TransferUiState()
+            TaggingRuntime.clearState()
+        }
     }
 
     fun clearMaintenanceMessage() {
@@ -993,7 +1125,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun clearTaggingAlert() {
-        _taggingAlert.value = null
+        publishTaggingAlert(null)
     }
 
     fun retagAll(options: TaggingOptions = lastTaggingOptions) = enqueueRetag(null, options)
@@ -1567,8 +1699,18 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 repository.queueRetagging(ids)
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
-                _taggingAlert.value = "无法加入重打标队列：${e.message ?: e.javaClass.simpleName}"
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
+                AppLogger.e("Tagging", "加入重打标队列失败", e)
+                publishTaggingAlert(
+                    TaggingAlertState(
+                        kind = TaggingAlertKind.FATAL_ERROR,
+                        title = "无法加入重打标队列",
+                        message = "无法加入重打标队列：${e.message ?: e.javaClass.simpleName}",
+                        canRetryFailed = false,
+                        errorReportLogged = true,
+                    ),
+                )
                 return@launch
             }
             tagPending(options, targetIds = ids?.toSet())
@@ -1731,5 +1873,84 @@ private fun formatEta(ms: Long): String {
         "${totalSeconds / 60}分${totalSeconds % 60}秒"
     } else {
         "${totalSeconds}秒"
+    }
+}
+
+internal fun formatTaggingCompletionMessage(
+    summary: TaggingSummary,
+    downgradeNote: String = "",
+): String {
+    val timeoutNote = if (summary.timedOut > 0) "（其中 ${summary.timedOut} 项超时跳过）" else ""
+    return when {
+        summary.abortedByConsecutiveFailures ->
+            "打标已停止（连续 ${summary.consecutiveFailures} 项失败） · " +
+                "成功 ${summary.tagged} 项，失败 ${summary.failed} 项$timeoutNote$downgradeNote"
+        summary.cancelled ->
+            "打标已停止 · 成功 ${summary.tagged} 项" +
+                (if (summary.failed > 0) "，失败 ${summary.failed} 项$timeoutNote" else "") +
+                downgradeNote
+        summary.tagged == 0 && summary.failed == 0 -> "没有待打标项目"
+        summary.timedOut > 0 ->
+            "已完成其余项目 · 成功 ${summary.tagged} 项，失败 ${summary.failed} 项$timeoutNote$downgradeNote"
+        else -> "打标完成 · 成功 ${summary.tagged} 项，失败 ${summary.failed} 项$downgradeNote"
+    }
+}
+
+internal fun buildCompletionWithFailuresAlert(
+    summary: TaggingSummary,
+    downgradeNote: String = "",
+): TaggingAlertState {
+    val timeoutNote = if (summary.timedOut > 0) "（其中 ${summary.timedOut} 项超时跳过）" else ""
+    return TaggingAlertState(
+        kind = TaggingAlertKind.COMPLETED_WITH_FAILURES,
+        title = "打标完成（失败 ${summary.failed} 项）",
+        message = "本次打标已全部完成：成功 ${summary.tagged} 项，失败 ${summary.failed} 项$timeoutNote$downgradeNote。\n\n" +
+            "打标过程中已自动跳过失败项并继续完成后续项目，是否立即重新打标这 ${summary.failed} 个失败项目？",
+        taggedCount = summary.tagged,
+        failedCount = summary.failed,
+        timedOutCount = summary.timedOut,
+        canRetryFailed = true,
+        errorReportLogged = false,
+        failures = summary.failures,
+    )
+}
+
+internal fun buildConsecutiveFailureAlert(summary: TaggingSummary): TaggingAlertState {
+    val freezeTip = if (summary.suspectFreeze || summary.totalFrozenGapMs > 0L) {
+        val frozenSec = (summary.totalFrozenGapMs / 1000L).coerceAtLeast(1L)
+        "\n\n检测到系统后台冻结约 ${frozenSec} 秒。建议在系统电池设置中将 PicTag 设为「无限制」，" +
+            "并在最近任务界面下拉锁定 PicTag 卡片后再重试。"
+    } else {
+        ""
+    }
+    val remainingUnfinishedHint = "\n\n系统已自动生成详细错误报告并写入诊断日志（软件保持正常运行未退出），" +
+        "你可以点击「查看错误日志」排查具体报错，或稍后尝试重新打标失败项目。"
+    return TaggingAlertState(
+        kind = TaggingAlertKind.CONSECUTIVE_FAILURE_ABORT,
+        title = "连续失败已停止打标",
+        message = "连续 ${summary.consecutiveFailures} 项打标失败，已自动停止本次打标（累计成功 ${summary.tagged} 项，失败 ${summary.failed} 项）。" +
+            freezeTip +
+            remainingUnfinishedHint,
+        taggedCount = summary.tagged,
+        failedCount = summary.failed,
+        timedOutCount = summary.timedOut,
+        consecutiveFailures = summary.consecutiveFailures,
+        canRetryFailed = summary.failed > 0,
+        errorReportLogged = summary.errorReportLogged,
+        failures = summary.failures,
+    )
+}
+
+internal fun formatTaggingTimeoutAlert(e: TaggingTimeoutException): String {
+    val activeSec = (e.activeElapsedMs / 1000L).coerceAtLeast(1L)
+    return if (e.suspectFreeze || e.frozenGapMs > 0L) {
+        val frozenSec = (e.frozenGapMs / 1000L).coerceAtLeast(1L)
+        val wallSec = (e.wallElapsedMs / 1000L).coerceAtLeast(1L)
+        "连续多项处理超时，已暂停本次打标（最后一项「${e.itemName}」）。\n\n" +
+            "检测到系统后台冻结/休眠约 ${frozenSec} 秒（累计挂钟 ${wallSec} 秒，活跃超时 ${activeSec} 秒）。\n" +
+            "建议在系统电池设置中将 PicTag 设为「无限制」，并在最近任务界面下拉锁定 PicTag 卡片后再重试。"
+    } else {
+        "「${e.itemName}」活跃处理超过 ${activeSec} 秒仍未完成，连续超时已中断本次打标并把该项标记为失败。\n\n" +
+            "可以稍后重试；如果仍然卡住，建议先导出该文件检查是否损坏。"
     }
 }
