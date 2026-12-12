@@ -1,8 +1,19 @@
 # 图库整理 Android（PicTag）
 
-当前源码：`versionName 1.2.9` / `versionCode 129`（`compileSdk 35` / `minSdk 29` / `targetSdk 35`，仅 `arm64-v8a`，Room **v13**，视觉主干 `student_v3_2_2_q8`）
+当前源码：`versionName 1.3.0` / `versionCode 130`（`compileSdk 35` / `minSdk 29` / `targetSdk 35`，仅 `arm64-v8a`，Room **v13**，视觉主干 `student_v3_2_2_q8`）
 
-> 版本号策略：v1.3.0 修复轮**不递增** `versionCode/versionName`（终版修复提纲 13.4），待 Wave2 新模型（Arcana-Matto v2.1 / Arcana-Mago / PP-OCRv4 / Marqo NSFW）接入并完成质量验收后统一升版发版。
+> 版本号策略：v1.3.0 为 **Wave2 接入 + 漫画翻译 GGUF 收尾**版本，`versionCode 129 → 130`。
+> 签名沿用 debug 证书（与 1.2.9 正式包同一 SHA-256：`ea902a88…7f7f`），可直接覆盖安装，Room 迁移链与加密图库数据不受影响。
+
+## v1.3.0 漫画翻译收尾（外置 GGUF 接线、引擎面板、R8 保护）
+
+- **翻译链路**：`ImageTranslator` 日→中改为「**外置 GGUF（Qwen3 0.6b 默认 / 1.7b 可选）优先 → 缺失或推理失败返回 null 时静默回落旧 ONNX Marian**」。
+  GGUF 命中时不再跑 ONNX；任一侧抛异常都被吃掉，整图翻译不会因模型问题崩溃。同图内最近 2 条日文原文作为「前文」喂给 GGUF（契约 `takeLast(2)`）。
+- **档位解析**：`files/models/` 下按体积校验（0.6b ≥ 100 MB / 1.7b ≥ 300 MB），`adb push` 中断留下的半截文件判为「未安装」而不是硬加载。
+- **设置页引擎面板**：`TRANSLATE` 角色不再探 `assets`（GGUF 不进 APK），改探外部目录，可区分「未安装 / 已就绪 / 加载中 / 已加载」并显示真实文件体积；面板每 2 s 重探一次，USB 推完模型无需重启。
+- **R8/Release**：新增 `dev.ffmpegkit.llama.**`（JNI 桥接）、契约与模型配置序列化类的 `-keep`，避免 Release 包 `UnsatisfiedLinkError` / 反序列化丢字段（Debug 不复现代码收缩，这类问题只在发版炸）。
+- **测试**：新增 `MangaGgufChainTest`（19 例）覆盖档位解析、GGUF→ONNX 回落矩阵、prompt 契约、面板状态与缓存 v2 失效；`testDebugUnitTest` 共 **332 例全绿**，`assembleDebug` / `assembleRelease` 均通过。
+
 
 ## v1.2.9 基线加固（打标会话、查重证据、套图分层、schema v13）
 
@@ -129,23 +140,27 @@
 
 ## 构建与单元测试
 
-> **路径含中文时必须加两个参数**，否则测试进程 classpath 会因编码不匹配而全部 `ClassNotFoundException`。原因与排查过程见 `docs/测试与环境说明.md`。
+> **路径含中文时必须加 `-Pandroid.overridePathCheck=true`**，否则 Gradle 直接拒绝该路径。
+> **不要**再用 `-Dorg.gradle.jvmargs="-Dfile.encoding=GBK …"`：GBK 下测试类会批量 `ClassNotFoundException`。
+> 现在统一只覆盖堆参数，编码沿用 `gradle.properties` 的 UTF-8。原因与排查过程见 `docs/测试与环境说明.md`。
 
 ```bash
 export JAVA_HOME="C:/Users/chx27/WorkBuddy AI/2026-12-10-20-03-25/tools/jdk/jdk-17.0.21.1+2"
 GRADLE="C:/Users/chx27/WorkBuddy AI/2026-12-10-20-03-25/tools/gradle/gradle-8.10.2/bin/gradle"
+JVMARGS="-Xmx6g -XX:MaxMetaspaceSize=1g"
 
-# 单元测试（284 例）
+# 单元测试（332 例）
 "$GRADLE" testDebugUnitTest \
   -Pandroid.overridePathCheck=true \
-  -Dorg.gradle.jvmargs="-Dfile.encoding=GBK -Xmx2g"
+  -Dorg.gradle.jvmargs="$JVMARGS"
 
-# 打包
-"$GRADLE" assembleDebug \
+# 打包（Debug / Release；Release 走 R8，需额外几分钟）
+"$GRADLE" assembleDebug assembleRelease \
   -Pandroid.overridePathCheck=true \
-  -Dorg.gradle.jvmargs="-Dfile.encoding=GBK -Xmx2g"
+  -Dorg.gradle.jvmargs="$JVMARGS"
 ```
 
-- 产物：`app/build/outputs/apk/debug/app-debug.apk`（仅 `arm64-v8a`）。
+- 产物：`app/build/outputs/apk/debug/app-debug.apk`、`app/build/outputs/apk/release/app-release.apk`（仅 `arm64-v8a`）。
+- Release 目前仍用 `signingConfigs.debug` 签名（与历史正式包同一证书，可覆盖安装）；换正式 keystore 属发布轮事项。
 - 真机验收见 `docs/真机验收清单.md`；**不要**在没有明确授权时运行 `connectedDebugAndroidTest`（会触碰真机用户数据）。
 - 自 v1.0.4 起为纯单机零联网架构，不包含 Wi-Fi 同步服务或网络权限。

@@ -56,7 +56,17 @@ object ImageTranslator {
     private const val TAG = "Translate"
     const val CACHE_DIR_NAME = "translations"
     const val CACHE_MAX_BYTES = 50L * 1024 * 1024
-    const val CACHE_VERSION = 1
+
+    /**
+     * 缓存结构版本。
+     *
+     * v2：日→中从「只用 ONNX Marian」改为「外置 GGUF 优先 + ONNX 兜底」，
+     * 译文会变好，因此让 v1 缓存自然失效重算（缓存目录可随时重建，不动数据库）。
+     */
+    const val CACHE_VERSION = 2
+
+    /** 送进 GGUF 的上下文最多几条（与 p3b 契约 `takeLast(2)` 对齐）。 */
+    private const val CONTEXT_LINES = 2
 
     // ── 语种分流 ───────────────────────────────────────────────────────
 
@@ -207,6 +217,36 @@ object ImageTranslator {
     // ── 主流程 ─────────────────────────────────────────────────────────
 
     /**
+     * 单句日→中：**优先外置 GGUF（Qwen3）→ 失败/未安装静默回落 ONNX Marian**。
+     *
+     * 两个后端都用可注入参数，便于单测覆盖「GGUF 命中」「GGUF 抛异常回落」「两侧全挂返回 null」
+     * 而不需要真机与 378 MB 模型。任何一层抛异常都在这里被吃掉，绝不向上冒泡。
+     */
+    internal suspend fun translateJaLine(
+        context: Context,
+        japaneseLine: String,
+        tags: List<String> = emptyList(),
+        previousLines: List<String> = emptyList(),
+        preferHighQuality: Boolean = false,
+        gguf: suspend () -> String? = {
+            MangaGgufTranslator.translate(
+                context = context,
+                japaneseLine = japaneseLine,
+                tags = tags,
+                previousLines = previousLines,
+                preferHighQuality = preferHighQuality,
+            )
+        },
+        onnx: () -> String? = { MarianTranslator.translateJaToZh(japaneseLine)?.text },
+    ): String? {
+        val fromGguf = runCatching { gguf() }
+            .onFailure { AppLogger.w(TAG, "GGUF 翻译异常，回落 ONNX: ${it.message}") }
+            .getOrNull()
+        if (!fromGguf.isNullOrBlank()) return fromGguf
+        return runCatching { onnx() }.getOrNull()?.takeIf { it.isNotBlank() }
+    }
+
+    /**
      * 对一张图执行「OCR → 合并 → 分流 → 翻译」。**只应在用户主动点「翻译」时调用。**
      */
     suspend fun translate(
@@ -229,15 +269,25 @@ object ImageTranslator {
         }
         val merged = mergeBubbles(lines)
         val blocks = ArrayList<TranslatedBlock>(merged.size)
+        // 同一张图内的前文（日文原文），最多 2 条，喂给 GGUF 解代词省略/指代
+        val recentJa = ArrayDeque<String>(CONTEXT_LINES + 1)
         for (line in merged) {
             val lang = detectLang(line.text)
             if (lang == Lang.SKIP) continue
             val translated = when (lang) {
-                Lang.JA -> MarianTranslator.translateJaToZh(line.text)?.text
+                Lang.JA -> translateJaLine(
+                    context = context,
+                    japaneseLine = line.text,
+                    previousLines = recentJa.toList(),
+                )
                 // 英→中：本批模型在 ORT 上质量不达标，暂不外发（详见批次汇报）
                 Lang.EN -> null
                 Lang.SKIP -> null
             } ?: continue
+            if (lang == Lang.JA) {
+                recentJa.addLast(line.text)
+                while (recentJa.size > CONTEXT_LINES) recentJa.removeFirst()
+            }
             val bg = sampleBackground(bitmap, line.box)
             blocks += TranslatedBlock(
                 left = line.box.left,

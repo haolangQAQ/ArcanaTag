@@ -30,6 +30,18 @@ object MangaGgufTranslator {
     const val FILE_LIGHT = "arcana_manga_qwen3_0.6b_q4_k_m.gguf"
     const val FILE_HQ = "arcana_manga_qwen3_1.7b_q4_k_m.gguf"
 
+    /** 小于该体积视为「没推完/推坏了」，面板显示未安装而不是假装可用。 */
+    const val MIN_LIGHT_BYTES = 100L * 1024 * 1024
+    const val MIN_HQ_BYTES = 300L * 1024 * 1024
+
+    /** 外置 GGUF 的安装/加载状态，设置页与诊断页共用同一套措辞。 */
+    enum class State(val label: String) {
+        MISSING("未安装"),
+        READY("已就绪"),
+        LOADING("加载中"),
+        LOADED("已加载"),
+    }
+
     private const val MAX_NEW_TOKENS = 96
     private const val MAX_CONTEXT_TOKENS = 256
     private const val MAX_TAGS = 6
@@ -54,6 +66,10 @@ object MangaGgufTranslator {
     @Volatile
     private var releaseJob: kotlinx.coroutines.Job? = null
 
+    /** 正在 loadModel（首次推理预热，几百 MB 需要几秒）。设置页据此显示「加载中」。 */
+    @Volatile
+    private var loading: Boolean = false
+
     /** 模型目录：App 私有外部目录，卸载即清。 */
     fun modelDir(context: Context): File =
         File(context.getExternalFilesDir(null) ?: context.filesDir, "models")
@@ -61,18 +77,38 @@ object MangaGgufTranslator {
     fun modelFile(context: Context, preferHighQuality: Boolean): File =
         File(modelDir(context), if (preferHighQuality) FILE_HQ else FILE_LIGHT)
 
-    /** 已安装的档位（文件存在且大小合理）。 */
-    fun installedVariants(context: Context): List<String> = buildList {
-        if (modelFile(context, false).let { it.exists() && it.length() > 100L * 1024 * 1024 }) {
-            add(FILE_LIGHT)
-        }
-        if (modelFile(context, true).let { it.exists() && it.length() > 300L * 1024 * 1024 }) {
-            add(FILE_HQ)
-        }
+    private fun isValid(file: File, minBytes: Long): Boolean =
+        file.isFile && file.length() >= minBytes
+
+    /**
+     * 选定实际要加载的档位：0.6b 默认，缺失时用 1.7b；
+     * [preferHighQuality] 为 true 时反过来优先 1.7b，但任一侧缺失都会自动退到另一侧。
+     * 两侧都不可用返回 null（调用方回落到 ONNX）。
+     */
+    fun resolveVariant(context: Context, preferHighQuality: Boolean = false): File? {
+        val light = modelFile(context, false).takeIf { isValid(it, MIN_LIGHT_BYTES) }
+        val hq = modelFile(context, true).takeIf { isValid(it, MIN_HQ_BYTES) }
+        return if (preferHighQuality) hq ?: light else light ?: hq
     }
 
+    /** 已安装的档位（文件存在且大小合理）。 */
+    fun installedVariants(context: Context): List<String> = buildList {
+        if (isValid(modelFile(context, false), MIN_LIGHT_BYTES)) add(FILE_LIGHT)
+        if (isValid(modelFile(context, true), MIN_HQ_BYTES)) add(FILE_HQ)
+    }
+
+    /** 是否至少装了一个可用档位（设置页「未安装 / 已就绪」的唯一判据）。 */
+    fun isInstalled(context: Context): Boolean = resolveVariant(context) != null
+
     fun isReady(context: Context, preferHighQuality: Boolean = false): Boolean =
-        modelFile(context, preferHighQuality).exists()
+        resolveVariant(context, preferHighQuality) != null
+
+    fun state(context: Context, preferHighQuality: Boolean = false): State = when {
+        loadedFile != null -> State.LOADED
+        loading -> State.LOADING
+        isReady(context, preferHighQuality) -> State.READY
+        else -> State.MISSING
+    }
 
     /**
      * 翻译一句台词。返回 null 表示「不可用或失败」，调用方应回落到旧 ONNX 翻译链路。
@@ -88,8 +124,7 @@ object MangaGgufTranslator {
     ): String? {
         val line = japaneseLine.trim()
         if (line.isEmpty()) return null
-        val file = modelFile(context, preferHighQuality)
-        if (!file.exists()) return null
+        val file = resolveVariant(context, preferHighQuality) ?: return null
 
         return withContext(Dispatchers.IO) {
             runCatching {
@@ -164,7 +199,12 @@ object MangaGgufTranslator {
             /* topK = */ 1,
             /* seed = */ 42,
         )
-        val loaded = Llama.loadModel(file.absolutePath, config)
+        loading = true
+        val loaded = try {
+            Llama.loadModel(file.absolutePath, config)
+        } finally {
+            loading = false
+        }
         model = loaded
         loadedFile = file.name
         AppLogger.i("MangaGguf", "已加载 ${file.name} (${file.length() / 1048576}MB)")
@@ -188,9 +228,11 @@ object MangaGgufTranslator {
         AppLogger.i("MangaGguf", "空闲释放完成")
     }
 
-    fun statusLabel(context: Context, preferHighQuality: Boolean = false): String = when {
-        loadedFile != null -> "已加载 · ${loadedFile}"
-        isReady(context, preferHighQuality) -> "已就绪（待首次调用）"
-        else -> "未安装（请推送 GGUF）"
-    }
+    fun statusLabel(context: Context, preferHighQuality: Boolean = false): String =
+        when (state(context, preferHighQuality)) {
+            State.LOADED -> "已加载 · $loadedFile"
+            State.LOADING -> "加载中（首次推理预热，请稍候）"
+            State.READY -> "已就绪（待首次调用）"
+            State.MISSING -> "未安装（请推送 GGUF）"
+        }
 }

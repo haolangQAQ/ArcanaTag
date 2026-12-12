@@ -5,6 +5,23 @@
 -keep class ai.onnxruntime.** { *; }
 -dontwarn ai.onnxruntime.**
 
+# llama.cpp JNI 桥接（dev.ffmpegkit-maintained:llama-android:0.1.1，AAR 不带 consumer rules）
+# 被裁掉任一类都会在 Release 包首次翻译时 UnsatisfiedLinkError / NoSuchMethodError，
+# 而 Debug 包不复现代码收缩，这个坑只有发版才炸，必须显式 keep。
+-keep class dev.ffmpegkit.llama.** { *; }
+-keepclasseswithmembernames class dev.ffmpegkit.llama.** {
+    native <methods>;
+}
+-dontwarn dev.ffmpegkit.**
+
+# 契约 / 模型配置序列化：字段名即对外契约（manga_prompt_contract.json、model_io_contract.json），
+# 一旦被收缩或改写成短名，JSON 反序列化会静默丢字段。
+-keep class com.pictag.app.data.AiEngine { *; }
+-keep class com.pictag.app.data.AiEngineRegistry { *; }
+-keep class com.pictag.app.data.AiEngineStatus { *; }
+-keep class com.pictag.app.data.MangaGgufTranslator { *; }
+-keep class com.pictag.app.data.MangaGgufTranslator$* { *; }
+
 # SQLCipher JNI
 -keep class net.zetetic.** { *; }
 

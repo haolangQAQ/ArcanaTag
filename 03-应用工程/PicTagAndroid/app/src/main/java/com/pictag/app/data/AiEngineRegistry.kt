@@ -342,6 +342,9 @@ object AiEngineRegistry {
      * 探测资产是否真的在包内。
      *
      * 只做一次 `open` 探测，不读内容；缺失的引擎在面板显示「未安装」。
+     *
+     * 例外：`TRANSLATE` 角色的模型**不进 APK**（GGUF 放 `files/models/`），
+     * 资产列表本就是空的，必须改探外部目录，否则面板永远显示「未安装」。
      */
     fun installedIds(context: Context): Set<String> {
         val assets = context.assets
@@ -356,8 +359,17 @@ object AiEngineRegistry {
             val name = if (slash >= 0) path.substring(slash + 1) else path
             return name in entriesOf(dir)
         }
-        return all().filter { engine ->
+        val bundled = all().filter { engine ->
             engine.assets.isNotEmpty() && engine.assets.all { exists(it.assetPath) }
         }.mapTo(HashSet()) { it.id }
+        val externalReady = all()
+            .filter { it.role == AiEngineRole.TRANSLATE && it.assets.isEmpty() }
+            .any { MangaGgufTranslator.isInstalled(context) }
+        if (externalReady) {
+            bundled += all()
+                .filter { it.role == AiEngineRole.TRANSLATE && it.assets.isEmpty() }
+                .map { it.id }
+        }
+        return bundled
     }
 }

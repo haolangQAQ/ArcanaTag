@@ -126,6 +126,7 @@ import com.pictag.app.TransferUiState
 import com.pictag.app.data.AiEngine
 import com.pictag.app.data.AiEngineRegistry
 import com.pictag.app.data.AiEngineRole
+import com.pictag.app.data.AiEngineStatus
 import com.pictag.app.data.AppSettings
 import com.pictag.app.data.PerformanceTier
 import com.pictag.app.data.SettingsRepository
@@ -3061,16 +3062,27 @@ private fun LocalAiEngineCard(
     onVisualEngineChange: (String) -> Unit,
 ) {
     val context = LocalContext.current
-    val installed = remember { AiEngineRegistry.installedIds(context) }
     val all = remember { AiEngineRegistry.all() }
     val visualEngines = remember { AiEngineRegistry.forRole(AiEngineRole.VISUAL) }
+    // 每 2s 重探一次：外置 GGUF 可能在设置页开着的时候才被 USB 推完（未安装 → 已就绪），
+    // 首次推理预热又会短暂进入「加载中」。只在面板可见时轮询，开销是几次 stat。
+    val installed by produceState(
+        initialValue = AiEngineRegistry.installedIds(context),
+        context,
+    ) {
+        while (true) {
+            value = AiEngineRegistry.installedIds(context)
+            delay(2_000)
+        }
+    }
     val activeVisual = AiEngineRegistry.resolve(AiEngineRole.VISUAL, selectedVisualId, installed)
     val others = all.filter { it.role != AiEngineRole.VISUAL }
+    val readyCount = all.count { AiEngineStatus.isReady(context, it, it.id in installed) }
 
     CollapsibleSettingsCard(
         icon = Icons.Default.Storage,
         title = "本地 AI 引擎",
-        summary = "${activeVisual?.displayName ?: "未安装"} · ${installed.size}/${all.size} 已就绪",
+        summary = "${activeVisual?.displayName ?: "未安装"} · $readyCount/${all.size} 已就绪",
     ) {
         Text(
             "视觉引擎",
@@ -3082,7 +3094,9 @@ private fun LocalAiEngineCard(
             EngineRow(
                 engine = engine,
                 selected = engine.id == activeVisual?.id,
-                installed = engine.id in installed,
+                statusText = AiEngineStatus.label(context, engine, engine.id in installed),
+                sizeText = AiEngineStatus.sizeLabel(context, engine),
+                ready = AiEngineStatus.isReady(context, engine, engine.id in installed),
                 onSelect = { onVisualEngineChange(engine.id) },
             )
         }
@@ -3099,7 +3113,9 @@ private fun LocalAiEngineCard(
             EngineRow(
                 engine = engine,
                 selected = false,
-                installed = engine.id in installed,
+                statusText = AiEngineStatus.label(context, engine, engine.id in installed),
+                sizeText = AiEngineStatus.sizeLabel(context, engine),
+                ready = AiEngineStatus.isReady(context, engine, engine.id in installed),
                 onSelect = null,
             )
         }
@@ -3117,10 +3133,12 @@ private fun LocalAiEngineCard(
 private fun EngineRow(
     engine: AiEngine,
     selected: Boolean,
-    installed: Boolean,
+    statusText: String,
+    sizeText: String,
+    ready: Boolean,
     onSelect: (() -> Unit)?,
 ) {
-    val canSelect = onSelect != null && engine.selectable && installed
+    val canSelect = onSelect != null && engine.selectable && ready
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -3141,14 +3159,14 @@ private fun EngineRow(
             Text(
                 text = engine.displayName,
                 style = MaterialTheme.typography.bodyMedium,
-                color = if (installed) {
+                color = if (ready) {
                     MaterialTheme.colorScheme.onSurface
                 } else {
                     MaterialTheme.colorScheme.onSurfaceVariant
                 },
             )
             Text(
-                text = "${engine.role.label} · ${engine.version} · ${engine.sizeLabel} · ${if (installed) "已就绪" else "未安装"}",
+                text = "${engine.role.label} · ${engine.version} · $sizeText · $statusText",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
