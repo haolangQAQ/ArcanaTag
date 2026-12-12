@@ -157,6 +157,8 @@ private data class C4FaceResult(
 private data class C2TextResult(
     val textRatio: Float = 0f,
     val cellBoxes: List<RectF> = emptyList(),
+    /** PP-OCRv4 识别出的文本行（当前仅用于诊断与后续漫画翻译，不参与打标打分）。 */
+    val lines: List<String> = emptyList(),
 )
 
 private data class JtpTagEntry(
@@ -293,6 +295,10 @@ open class AutoTagger(private val context: Context) {
     @Volatile private var siglipTextSlot: ManagedOrtSession? = null
 
     @Volatile private var magoTokenizer: MagoTokenizer.Model? = null
+
+    @Volatile private var ppOcrDetSlot: ManagedOrtSession? = null
+    @Volatile private var ppOcrRecSlot: ManagedOrtSession? = null
+    @Volatile private var ppOcrKeys: List<String>? = null
     private var tokenizer: BertWordPieceTokenizer? = null
     private val textQueryCache = LruCache<String, FloatArray>(64)
     private val textReleaseLock = Any()
@@ -497,6 +503,34 @@ open class AutoTagger(private val context: Context) {
             AppLogger.e("AutoTagger", "C2 文字检测加载失败", it)
             releaseC2Session()
         }.getOrNull()
+    }
+
+    /** PP-OCRv4 det 会话（懒加载；资产缺失时返回 null，链路按无文本处理）。 */
+    private fun ensurePpOcrDetLoaded(): ManagedOrtSession? {
+        ppOcrDetSlot?.takeIf { it.isActive }?.let { return it }
+        return runCatching {
+            val mapped = mapAssetBuffer(ASSET_PPOCR_DET, PPOCR_DET_SHA256) ?: return null
+            val created = createPlainSessionFromBuffer(mapped, lastThreads)
+            ManagedOrtSession(created, mapped, created.inputNames.first()).also { ppOcrDetSlot = it }
+        }.onFailure { AppLogger.e("AutoTagger", "PP-OCR det 加载失败", it) }.getOrNull()
+    }
+
+    /** PP-OCRv4 rec 会话 + 词表（两者都就绪才返回）。 */
+    private fun ensurePpOcrRecLoaded(): ManagedOrtSession? {
+        if (ppOcrKeys == null) {
+            ppOcrKeys = runCatching {
+                context.assets.open(ASSET_PPOCR_KEYS).bufferedReader(Charsets.UTF_8).use {
+                    PpOcr.parseKeys(it.readText())
+                }
+            }.getOrNull()
+        }
+        if (ppOcrKeys.isNullOrEmpty()) return null
+        ppOcrRecSlot?.takeIf { it.isActive }?.let { return it }
+        return runCatching {
+            val mapped = mapAssetBuffer(ASSET_PPOCR_REC, PPOCR_REC_SHA256) ?: return null
+            val created = createPlainSessionFromBuffer(mapped, lastThreads)
+            ManagedOrtSession(created, mapped, created.inputNames.first()).also { ppOcrRecSlot = it }
+        }.onFailure { AppLogger.e("AutoTagger", "PP-OCR rec 加载失败", it) }.getOrNull()
     }
 
     private fun releaseNudeSession() {
@@ -2182,32 +2216,23 @@ open class AutoTagger(private val context: Context) {
     }
 
     /** C2: DBNet ResNet18 text/bubble probability map -> global text ratio + 4x4 bubble cell boxes. */
+    /**
+     * 文字检测 + 识别（PP-OCRv4，替换原 C2 单阶段检测）。
+     *
+     * det：DB 后处理出框 → textRatio 取框覆盖面积比、cellBoxes 取 4×4 网格命中，
+     * 与原 C2 的消费语义保持一致（漫画分镜与 blockSignature 不受影响）。
+     * rec：对前若干框做 CTC 解码得到文本行，仅用于诊断与后续翻译链路。
+     */
     private fun runC2TextDetector(bitmap: Bitmap): C2TextResult {
-        val slot = ensureC2Loaded() ?: return C2TextResult()
+        val det = ensurePpOcrDetLoaded() ?: return C2TextResult()
         return runCatching {
-            bitmap.density = Bitmap.DENSITY_NONE
-            val size = 640
-            val scaled = Bitmap.createScaledBitmap(bitmap, size, size, true)
-            val pixels = IntArray(size * size)
-            scaled.getPixels(pixels, 0, size, 0, 0, size, size)
-            if (scaled !== bitmap) scaled.recycle()
-
-            val plane = size * size
-            val data = FloatArray(plane * 3)
-            for (i in pixels.indices) {
-                val px = pixels[i]
-                val r = ((px ushr 16) and 0xFF).toFloat()
-                val g = ((px ushr 8) and 0xFF).toFloat()
-                val b = (px and 0xFF).toFloat()
-                data[i] = (r - 123.675f) / 58.395f
-                data[plane + i] = (g - 116.28f) / 57.12f
-                data[plane * 2 + i] = (b - 103.53f) / 57.375f
-            }
-            val map = slot.useSession { session, inputName ->
+            val (rw, rh) = PpOcr.detInputSize(bitmap.width, bitmap.height)
+            val input = PpOcr.detPreprocess(bitmap, rw, rh)
+            val prob = det.useSession { session, inputName ->
                 val tensor = OnnxTensor.createTensor(
                     env,
-                    FloatBuffer.wrap(data),
-                    longArrayOf(1, 3, size.toLong(), size.toLong()),
+                    FloatBuffer.wrap(input),
+                    longArrayOf(1, 3, rh.toLong(), rw.toLong()),
                 )
                 try {
                     session.run(mapOf(inputName to tensor)).use { res ->
@@ -2220,34 +2245,64 @@ open class AutoTagger(private val context: Context) {
                     tensor.close()
                 }
             } ?: return@runCatching C2TextResult()
-            if (map.size < plane) return@runCatching C2TextResult()
-            var hitTotal = 0
-            val cellHits = IntArray(16)
-            val cellSize = size / 4 // 160
-            for (y in 0 until size) {
-                val by = y / cellSize
-                val row = y * size
-                for (x in 0 until size) {
-                    if (map[row + x] > 0.30f) {
-                        hitTotal++
-                        cellHits[by * 4 + (x / cellSize)]++
-                    }
-                }
-            }
-            val cellPixels = (cellSize * cellSize).toFloat()
-            val boxes = ArrayList<RectF>()
-            for (c in 0 until 16) {
-                if (cellHits[c] / cellPixels >= 0.16f) {
-                    val bx = c % 4
-                    val by = c / 4
-                    boxes += RectF(bx * 0.25f, by * 0.25f, (bx + 1) * 0.25f, (by + 1) * 0.25f)
-                }
+            if (prob.size < rw * rh) return@runCatching C2TextResult()
+
+            val boxes = PpOcr.dbPostprocess(prob, rw, rh, bitmap.width, bitmap.height)
+            val cells = PpOcr.gridCells(boxes, bitmap.width, bitmap.height).map { cell ->
+                val bx = cell % 4
+                val by = cell / 4
+                RectF(bx * 0.25f, by * 0.25f, (bx + 1) * 0.25f, (by + 1) * 0.25f)
             }
             C2TextResult(
-                textRatio = (hitTotal.toFloat() / plane).coerceIn(0f, 1f),
-                cellBoxes = boxes,
+                textRatio = PpOcr.coverage(boxes, bitmap.width, bitmap.height),
+                cellBoxes = cells,
+                lines = recognizeLines(bitmap, boxes),
             )
+        }.onFailure {
+            AppLogger.w("AutoTagger", "PP-OCR 文字链路失败，按无文本处理: ${it.message}")
         }.getOrDefault(C2TextResult())
+    }
+
+    /** 对检测框做识别；失败或未装 rec 模型时返回空列表，不影响 textRatio。 */
+    private fun recognizeLines(bitmap: Bitmap, boxes: List<PpOcr.Box>): List<String> {
+        if (boxes.isEmpty()) return emptyList()
+        val rec = ensurePpOcrRecLoaded() ?: return emptyList()
+        val keys = ppOcrKeys ?: return emptyList()
+        val out = ArrayList<String>(boxes.size.coerceAtMost(MAX_OCR_LINES))
+        boxes.take(MAX_OCR_LINES).forEach { box ->
+            runCatching {
+                val w = box.right - box.left
+                val h = box.bottom - box.top
+                if (w < 4 || h < 4) return@runCatching
+                val crop = Bitmap.createBitmap(bitmap, box.left, box.top, w, h)
+                val (input, contentWidth) = PpOcr.recPreprocess(crop)
+                if (crop !== bitmap) crop.recycle()
+                val logits = rec.useSession { session, inputName ->
+                    val tensor = OnnxTensor.createTensor(
+                        env,
+                        FloatBuffer.wrap(input),
+                        longArrayOf(1, 3, PpOcr.REC_HEIGHT.toLong(), PpOcr.REC_MAX_WIDTH.toLong()),
+                    )
+                    try {
+                        session.run(mapOf(inputName to tensor)).use { res ->
+                            val t = res.get(0) as OnnxTensor
+                            val buf = t.floatBuffer
+                            buf.rewind()
+                            FloatArray(buf.remaining()).also { buf.get(it) }
+                        }
+                    } finally {
+                        tensor.close()
+                    }
+                } ?: return@runCatching
+                val classes = keys.size + 1
+                val steps = if (classes > 0) logits.size / classes else 0
+                if (steps <= 0) return@runCatching
+                val ids = PpOcr.argmaxPerStep(logits, steps, classes)
+                val text = PpOcr.ctcDecode(ids, keys).trim()
+                if (text.isNotEmpty() && contentWidth > 0) out += text
+            }
+        }
+        return out
     }
 
     /** C4: YOLOv8n anime face detection with NMS and normalized focal center/box output. */
@@ -2715,6 +2770,16 @@ open class AutoTagger(private val context: Context) {
         private const val CAMIE_SIZE = 512
 
         private const val ASSET_SIGLIP_TEXT = "models/semantic_text_q8.onnx"
+        // Wave2：PP-OCRv4（Apache-2.0），替换原 C2 单阶段文字检测
+        private const val ASSET_PPOCR_DET = "models/ocr/det_infer.onnx"
+        private const val ASSET_PPOCR_REC = "models/ocr/rec_infer.onnx"
+        private const val ASSET_PPOCR_KEYS = "models/ocr/ppocr_keys_v1.txt"
+        private const val PPOCR_DET_SHA256 =
+            "d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9"
+        private const val PPOCR_REC_SHA256 =
+            "48fc40f24f6d2a207a2b1091d3437eb3cc3eb6b676dc3ef9c37384005483683b"
+        private const val MAX_OCR_LINES = 8
+
         // Wave2：魔术师文本塔（768 维，与图像 emb_sem 同空间）
         private const val ASSET_MAGO_TEXT = "models/arcana_mago_v1_q8.onnx"
         private const val MAGO_TEXT_SHA256 =

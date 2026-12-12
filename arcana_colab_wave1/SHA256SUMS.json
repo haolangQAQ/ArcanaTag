@@ -1,0 +1,61 @@
+{
+  "manifest_version": 1,
+  "generated_at": "2026-12-12T21:17:37+08:00",
+  "root": "C:\\PicTagArchive\\arcana_colab_wave1",
+  "algorithm": "sha256",
+  "summary": {
+    "expected_files": 6,
+    "present_files": 0,
+    "total_bytes": 0,
+    "total_human": "0 B",
+    "all_ok": false,
+    "missing": [
+      "exports/arcana_p0/arcana_binary_512_proj.onnx",
+      "exports/arcana_p0/idf_weights_22k.npy",
+      "exports/arcana_aux/marqo_nsfw_384_q8.onnx",
+      "exports/arcana_fortuna/fortuna_side_adapter_q8.onnx",
+      "exports/arcana_fortuna/W_char_128x128_fp16.npy",
+      "exports/arcana_fortuna/fortuna_compose_head.onnx"
+    ],
+    "size_mismatch": [],
+    "excluded_files_found": []
+  },
+  "files": [
+    {
+      "path": "exports/arcana_p0/arcana_binary_512_proj.onnx",
+      "status": "MISSING",
+      "expected_size": 3670016,
+      "description": "P0 二值投影头"
+    },
+    {
+      "path": "exports/arcana_p0/idf_weights_22k.npy",
+      "status": "MISSING",
+      "expected_size": 83886,
+      "description": "P0 IDF 权重 (22k)"
+    },
+    {
+      "path": "exports/arcana_aux/marqo_nsfw_384_q8.onnx",
+      "status": "MISSING",
+      "expected_size": 6826230,
+      "description": "AUX NSFW 分类器 (q8)"
+    },
+    {
+      "path": "exports/arcana_fortuna/fortuna_side_adapter_q8.onnx",
+      "status": "MISSING",
+      "expected_size": 13988004,
+      "description": "Fortuna side adapter (q8)"
+    },
+    {
+      "path": "exports/arcana_fortuna/W_char_128x128_fp16.npy",
+      "status": "MISSING",
+      "expected_size": 32768,
+      "description": "Fortuna char embedding (fp16)"
+    },
+    {
+      "path": "exports/arcana_fortuna/fortuna_compose_head.onnx",
+      "status": "MISSING",
+      "expected_size": 5924864,
+      "description": "Fortuna compose head"
+    }
+  ]
+}
