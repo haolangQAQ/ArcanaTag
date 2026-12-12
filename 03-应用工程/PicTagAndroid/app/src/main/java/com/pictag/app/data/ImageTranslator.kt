@@ -88,7 +88,7 @@ object ImageTranslator {
      */
     const val CHUNK_MAX_CHARS = 70
 
-    /** 超过该字数才切分；短句整句送进去语义更完整。 */
+    /** 超过该字数才进入切分流程；短句整句送进去语义更完整。 */
     const val CHUNK_TRIGGER_CHARS = 60
 
     /** 日文句界：右引号、句号、感叹号、问号、换行（含全角/半角）。 */
@@ -108,7 +108,8 @@ object ImageTranslator {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return emptyList()
         val limit = maxChars.coerceAtLeast(16)
-        if (trimmed.length <= limit) return listOf(trimmed)
+        // 60 字以内且未超过单块上限 → 整句直送（语义最完整）；否则进入句界切分。
+        if (trimmed.length <= limit && trimmed.length <= CHUNK_TRIGGER_CHARS) return listOf(trimmed)
 
         // 1) 先按句界切成「句子」，标点跟在前一句尾部
         val sentences = ArrayList<String>()
