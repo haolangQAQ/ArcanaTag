@@ -115,6 +115,8 @@ dependencies {
     implementation("com.google.mlkit:text-recognition-japanese:16.0.1")
     implementation("net.zetetic:sqlcipher-android:4.6.1")
     implementation(files("libs/onnxruntime-android-1.23.2.aar"))
+    // MIT 协议预编译 llama.cpp（arm64-v8a，内置 b9878），用于外置 GGUF 漫画翻译
+    implementation(files("libs/llama-android-0.1.1.aar"))
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")

@@ -1,0 +1,196 @@
+package com.pictag.app.data
+
+import android.content.Context
+import com.pictag.app.AppLogger
+import dev.ffmpegkit.llama.Llama
+import dev.ffmpegkit.llama.LlamaConfig
+import dev.ffmpegkit.llama.LlamaModel
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
+
+/**
+ * Qwen3 漫画翻译（外置 GGUF + llama.cpp，MIT）。
+ *
+ * 模型不进 APK（0.6b 378 MB / 1.7b 1.03 GB），放 App 私有外部目录
+ * `/sdcard/Android/data/<pkg>/files/models/`，由 `scripts/push_manga_gguf.*` 推送。
+ *
+ * Prompt 契约来自 P3b 训练侧 `manga_prompt_contract.json`（v=p3b-chat-v1），
+ * 不是猜的：system 固定、user 分「有前文/无前文」两种布局、thinking 关闭、
+ * max_new_tokens=96、stop=["<|im_end|>","<|endoftext|>"]、temperature=0/top_k=1。
+ */
+object MangaGgufTranslator {
+
+    const val FILE_LIGHT = "arcana_manga_qwen3_0.6b_q4_k_m.gguf"
+    const val FILE_HQ = "arcana_manga_qwen3_1.7b_q4_k_m.gguf"
+
+    private const val MAX_NEW_TOKENS = 96
+    private const val MAX_CONTEXT_TOKENS = 256
+    private const val MAX_TAGS = 6
+    private const val IDLE_RELEASE_MS = 30_000L
+
+    /** P3b 契约：system 提示词，逐字对齐训练侧。 */
+    private const val SYSTEM_PROMPT =
+        "你是专业日漫汉化翻译。结合画面标签与前文语境，将当前日文气泡台词翻译为自然、符合角色语气的简体中文。仅输出译文，不要解释。"
+
+    /** 与 `stop_tokens` 一致；llama.cpp 只接受单个 stop 串，优先用对话终止符。 */
+    private const val STOP_SEQUENCE = "<|im_end|>"
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mutex = Mutex()
+
+    @Volatile
+    private var model: LlamaModel? = null
+
+    @Volatile
+    private var loadedFile: String? = null
+
+    @Volatile
+    private var releaseJob: kotlinx.coroutines.Job? = null
+
+    /** 模型目录：App 私有外部目录，卸载即清。 */
+    fun modelDir(context: Context): File =
+        File(context.getExternalFilesDir(null) ?: context.filesDir, "models")
+
+    fun modelFile(context: Context, preferHighQuality: Boolean): File =
+        File(modelDir(context), if (preferHighQuality) FILE_HQ else FILE_LIGHT)
+
+    /** 已安装的档位（文件存在且大小合理）。 */
+    fun installedVariants(context: Context): List<String> = buildList {
+        if (modelFile(context, false).let { it.exists() && it.length() > 100L * 1024 * 1024 }) {
+            add(FILE_LIGHT)
+        }
+        if (modelFile(context, true).let { it.exists() && it.length() > 300L * 1024 * 1024 }) {
+            add(FILE_HQ)
+        }
+    }
+
+    fun isReady(context: Context, preferHighQuality: Boolean = false): Boolean =
+        modelFile(context, preferHighQuality).exists()
+
+    /**
+     * 翻译一句台词。返回 null 表示「不可用或失败」，调用方应回落到旧 ONNX 翻译链路。
+     *
+     * 绝不抛异常：模型缺失、加载失败、推理失败都只记日志并返回 null。
+     */
+    suspend fun translate(
+        context: Context,
+        japaneseLine: String,
+        tags: List<String> = emptyList(),
+        previousLines: List<String> = emptyList(),
+        preferHighQuality: Boolean = false,
+    ): String? {
+        val line = japaneseLine.trim()
+        if (line.isEmpty()) return null
+        val file = modelFile(context, preferHighQuality)
+        if (!file.exists()) return null
+
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val m = ensureModel(file)
+                val prompt = buildPrompt(line, tags, previousLines)
+                val result = Llama.complete(
+                    m,
+                    prompt,
+                    STOP_SEQUENCE,
+                    MAX_NEW_TOKENS,
+                )
+                val text = cleanOutput(result.text)
+                scheduleIdleRelease()
+                text.takeIf { it.isNotBlank() }
+            }.onFailure {
+                AppLogger.w("MangaGguf", "GGUF 翻译失败，回落 ONNX: ${it.message}")
+                scope.launch { release() }
+            }.getOrNull()
+        }
+    }
+
+    /** 按契约渲染 prompt：thinking 关闭、标签截断 6 个、先丢最旧前文。 */
+    internal fun buildPrompt(
+        japaneseLine: String,
+        tags: List<String>,
+        previousLines: List<String>,
+    ): String {
+        val tagText = tags.map { it.trim() }.filter { it.isNotEmpty() }
+            .take(MAX_TAGS)
+            .joinToString(", ")
+        val context = previousLines.map { it.trim() }.filter { it.isNotEmpty() }.takeLast(2)
+        val user = if (context.isEmpty()) {
+            "画面标签：${tagText.ifEmpty { "无" }}\n前文：无\n当前台词：$japaneseLine"
+        } else {
+            buildString {
+                append("画面标签：${tagText.ifEmpty { "无" }}\n前文：")
+                context.forEach { append("\n- ").append(it) }
+                append("\n当前台词：").append(japaneseLine)
+            }
+        }
+        // Qwen3 原生 chat template；enable_thinking=false 时 assistant 前缀是空的 think 块
+        return "<|im_start|>system\n$SYSTEM_PROMPT<|im_end|>\n" +
+            "<|im_start|>user\n$user<|im_end|>\n" +
+            "<|im_start|>assistant\n"
+    }
+
+    /** 去掉可能的 think 块残留、引号与首尾空白。 */
+    internal fun cleanOutput(raw: String): String {
+        var out = raw
+        out = out.substringAfter("</think>", out)
+        out = out.substringBefore(STOP_SEQUENCE)
+        out = out.substringBefore("<|endoftext|>")
+        out = out.trim().trim('"', '“', '”', '\'', ' ')
+        return out.trim()
+    }
+
+    private suspend fun ensureModel(file: File): LlamaModel = mutex.withLock {
+        releaseJob?.cancel()
+        val current = model
+        if (current != null && loadedFile == file.name) return@withLock current
+        if (current != null) {
+            runCatching { Llama.releaseModel(current) }
+            model = null
+            loadedFile = null
+        }
+        val config = LlamaConfig(
+            /* contextSize = */ MAX_CONTEXT_TOKENS,
+            /* threads = */ Runtime.getRuntime().availableProcessors().coerceIn(2, 4),
+            /* gpuLayers = */ 0,
+            /* temperature = */ 0.0f,
+            /* topP = */ 1.0f,
+            /* topK = */ 1,
+            /* seed = */ 42,
+        )
+        val loaded = Llama.loadModel(file.absolutePath, config)
+        model = loaded
+        loadedFile = file.name
+        AppLogger.i("MangaGguf", "已加载 ${file.name} (${file.length() / 1048576}MB)")
+        loaded
+    }
+
+    private fun scheduleIdleRelease() {
+        releaseJob?.cancel()
+        releaseJob = scope.launch {
+            delay(IDLE_RELEASE_MS)
+            release()
+        }
+    }
+
+    /** 主动释放（设置页「卸载模型」或进程退出前调用）。 */
+    suspend fun release() = mutex.withLock {
+        val current = model ?: return@withLock
+        runCatching { Llama.releaseModel(current) }
+        model = null
+        loadedFile = null
+        AppLogger.i("MangaGguf", "空闲释放完成")
+    }
+
+    fun statusLabel(context: Context, preferHighQuality: Boolean = false): String = when {
+        loadedFile != null -> "已加载 · ${loadedFile}"
+        isReady(context, preferHighQuality) -> "已就绪（待首次调用）"
+        else -> "未安装（请推送 GGUF）"
+    }
+}

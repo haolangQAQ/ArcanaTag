@@ -20,6 +20,7 @@ enum class AiEngineRole(val label: String) {
     NSFW("内容安全"),
     FACE("人脸焦点"),
     DEPTH("景深"),
+    TRANSLATE("漫画翻译"),
 }
 
 /**
@@ -83,6 +84,7 @@ object AiEngineRegistry {
     const val ID_NSFW_CURRENT = "marqo_nsfw_384_q8"
     const val ID_FACE_YV11S = "face_yv11s_q8"
     const val ID_DEPTH_V2 = "depth_v2_small_q8"
+    const val ID_MANGA_GGUF = "manga_qwen3_gguf"
 
     val mattoV1 = AiEngine(
         id = ID_MATTO_V1,
@@ -263,6 +265,27 @@ object AiEngineRegistry {
         isDefault = true,
     )
 
+    /**
+     * Qwen3 漫画翻译（MIT）。模型不进 APK，放 App 私有外部目录，
+     * 体积字段用 0 表示「不占包体」，安装状态由 [MangaGgufTranslator] 探测。
+     */
+    val mangaGguf = AiEngine(
+        id = ID_MANGA_GGUF,
+        tarotName = "—",
+        displayName = "漫画翻译 · Qwen3 GGUF（外置）",
+        role = AiEngineRole.TRANSLATE,
+        version = "qwen3-0.6b/1.7b q4_k_m",
+        license = "MIT（llama.cpp Android 封装 dev.ffmpegkit-maintained:llama-android 0.1.1）",
+        inputSpec = "P3b chat 模板：system + 画面标签/前文/当前台词，thinking 关闭，max_new_tokens 96",
+        outputSpec = "简体中文译文（stop: <|im_end|> / <|endoftext|>）",
+        assets = emptyList(),
+        isDefault = true,
+        limitations = listOf(
+            "模型不打进 APK：需用 scripts/push_manga_gguf 推到 files/models/",
+            "未安装或推理失败时自动回落旧 ONNX 翻译链路",
+        ),
+    )
+
     fun all(): List<AiEngine> = listOf(
         mattoV1,
         mattoV21,
@@ -272,6 +295,7 @@ object AiEngineRegistry {
         nsfwCurrent,
         faceYv11s,
         depthV2,
+        mangaGguf,
     )
 
     fun byId(id: String?): AiEngine? = all().firstOrNull { it.id == id }
