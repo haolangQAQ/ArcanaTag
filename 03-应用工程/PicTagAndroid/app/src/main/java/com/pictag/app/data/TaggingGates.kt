@@ -83,10 +83,10 @@ object ThermalThrottle {
 
     /**
      * 根据热状态给出「图间喘息间隔」毫秒数。
-     *  - < MODERATE：0（不拖慢）
-     *  - MODERATE：80ms
-     *  - SEVERE：150ms
-     *  - CRITICAL 及以上：250ms（继续降速但仍推进，不直接停）
+     * - < MODERATE：0（不拖慢）
+     * - MODERATE：80ms
+     * - SEVERE：150ms
+     * - CRITICAL 及以上：250ms（继续降速但仍推进，不直接停）
      */
     fun gapMsFor(thermalStatus: Int): Long = when {
         thermalStatus >= STATUS_CRITICAL -> 250L

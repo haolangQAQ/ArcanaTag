@@ -170,7 +170,7 @@ private data class JtpTagEntry(
  * memory-isolated scheduling:
  *
  * - Stage 1 (Light Group, ~205 MB total): WD ConvNeXt v3 INT8 + A3 NudeNet 640m INT8 +
- *   A6 NSFW MobileNetV2 + C2 DBNet Text INT8 + C4 Anime Face YOLOv8n INT8 + C6 CAFormer-S36 Aesthetic INT8.
+ * A6 NSFW MobileNetV2 + C2 DBNet Text INT8 + C4 Anime Face YOLOv8n INT8 + C6 CAFormer-S36 Aesthetic INT8.
  * - Stage 2 (~90 MB): S3 SigLIP2 Vision INT8 (only opens after Stage 1 closes).
  * - Stage 3 (~279 MB): B3 RedRocket JTP-3 Hydra INT4 (only opens after Stage 2 closes).
  * - Search (~93 MB, on-demand with 30s idle release): Chinese-CLIP Text Q8 + `BertWordPieceTokenizer`.
@@ -738,7 +738,7 @@ open class AutoTagger(private val context: Context) {
         }
     }
 
-    /** P0 #4：包一层耗时/异常日志，真正的识别逻辑在 [tagImageUnlogged]。 */
+    /** 包一层耗时/异常日志，真正的识别逻辑在 [tagImageUnlogged]。 */
     open fun tagImage(
         file: File,
         displayName: String,

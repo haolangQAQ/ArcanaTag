@@ -26,9 +26,9 @@ import java.util.concurrent.atomic.AtomicLong
  *
  * ```
  * Idle → Preparing → Running ↔ Paused
- *                        ├→ Cancelling → Draining → Cancelled
- *                        ├→ Completed
- *                        └→ Failed
+ * ├→ Cancelling → Draining → Cancelled
+ * ├→ Completed
+ * └→ Failed
  * ```
  *
  * [DRAINING] 只有在 worker 与 in-flight 推理都结束后才允许进入终态。

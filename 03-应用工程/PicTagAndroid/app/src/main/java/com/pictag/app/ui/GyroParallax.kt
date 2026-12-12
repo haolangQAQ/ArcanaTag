@@ -28,12 +28,12 @@ internal data class GyroTiltState(
  * 低延迟 3D 陀螺仪视差控制器（#26 / #9）。
  *
  * 手感调校要点（第 3 批要求）：
- *  - **优先 `TYPE_GAME_ROTATION_VECTOR`**：不含磁力计，无罗盘漂移，响应更顺滑；
- *    不可用时回退 `TYPE_ROTATION_VECTOR`。
- *  - **进入图片记录初始姿态作为零点**，并带**缓慢自动回中阻尼**：
- *    躺着看手机时不会歪到一边。
- *  - **低通平滑滤波**（一阶 IIR），抑制抖动。
- *  - **最大偏转角限幅 ±18°**，输出归一化 (tiltX, tiltY) 供 AGSL 着色器使用。
+ * - **优先 `TYPE_GAME_ROTATION_VECTOR`**：不含磁力计，无罗盘漂移，响应更顺滑；
+ * 不可用时回退 `TYPE_ROTATION_VECTOR`。
+ * - **进入图片记录初始姿态作为零点**，并带**缓慢自动回中阻尼**：
+ * 躺着看手机时不会歪到一边。
+ * - **低通平滑滤波**（一阶 IIR），抑制抖动。
+ * - **最大偏转角限幅 ±18°**，输出归一化 (tiltX, tiltY) 供 AGSL 着色器使用。
  */
 @Composable
 internal fun rememberGyroParallax(

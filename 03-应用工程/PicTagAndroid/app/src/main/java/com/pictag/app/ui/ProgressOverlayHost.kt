@@ -35,13 +35,13 @@ import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 
 /**
- * P0 #4 — 不遮挡页面的进度浮层容器。
+ * — 不遮挡页面的进度浮层容器。
  *
  * 三条硬规则：
- *  1. **限宽 + 贴右下角**：不再 `fillMaxWidth` 横跨整屏，绝不压住底部 FAB 和左侧按钮。
- *  2. **可收起**：收起后缩成一枚极小的进度胶囊，点一下再展开。
- *  3. **不拦空白区触摸**：容器只占自身测量尺寸，空白区不消费事件
- *     （Compose 只在本节点边界内命中触摸，这里不做任何全屏 overlay/pointerInput）。
+ * 1. **限宽 + 贴右下角**：不再 `fillMaxWidth` 横跨整屏，绝不压住底部 FAB 和左侧按钮。
+ * 2. **可收起**：收起后缩成一枚极小的进度胶囊，点一下再展开。
+ * 3. **不拦空白区触摸**：容器只占自身测量尺寸，空白区不消费事件
+ * （Compose 只在本节点边界内命中触摸，这里不做任何全屏 overlay/pointerInput）。
  */
 @Composable
 internal fun ProgressOverlayHost(

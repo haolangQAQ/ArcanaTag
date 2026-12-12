@@ -183,7 +183,7 @@ fun PicTagApp(
     val dbTagCounts by viewModel.tagCounts.collectAsStateWithLifecycle()
     val vaultStats by viewModel.vaultStats.collectAsStateWithLifecycle()
     val albumRows by viewModel.albums.collectAsStateWithLifecycle()
-    // P1 #17：新建文件夹默认置顶。首次加载不写排序；之后发现的新 id 插到自定义排序头部。
+    // 新建文件夹默认置顶。首次加载不写排序；之后发现的新 id 插到自定义排序头部。
     val knownAlbumIds = remember { mutableStateListOf<Long>() }
     LaunchedEffect(albumRows) {
         val fresh = albumRows.filter { it.album.id !in knownAlbumIds && it.album.createdAt > 0L }
@@ -282,7 +282,7 @@ fun PicTagApp(
             .associate { it.id to it.toUi() }
     }
     val collapseStacksEnabled = settings.autoStackAlbumsInGallery
-    // P1 #10：总开关开启时，≥2 张的多图相册自动堆叠；单夹显式关闭的除外。
+    // 总开关开启时，≥2 张的多图相册自动堆叠；单夹显式关闭的除外。
     val autoStackAlbumIds = remember(albumRows, settings.autoStackAlbumsInGallery, settings.albumStackDisabledIds) {
         if (!settings.autoStackAlbumsInGallery) {
             emptySet()
@@ -518,7 +518,7 @@ fun PicTagApp(
                 )
                 true
             }.getOrDefault(false)
-            // P0 #3/#7：点击后立刻给扫描反馈，真正的文件树遍历在 IO 线程分批进行。
+            // /#7：点击后立刻给扫描反馈，真正的文件树遍历在 IO 线程分批进行。
             viewModel.beginFolderScan()
             scope.launch {
                 val collected = withContext(Dispatchers.IO) {
@@ -705,7 +705,7 @@ fun PicTagApp(
             .background(MaterialTheme.colorScheme.background),
     ) {
         MechaAmbientBackdrop()
-        // P0 #3/#7：非阻塞扫描提示，点击导入后立即出现，不拦截触摸。
+        // /#7：非阻塞扫描提示，点击导入后立即出现，不拦截触摸。
         if (!isDecoyMode && importScanState.running) {
             Card(
                 modifier = Modifier
@@ -1748,7 +1748,7 @@ private fun collectDocumentTreeUris(
                 }
             } else if (child.isFile && child.canRead()) {
                 collected += child.uri
-                // P0 #7：每 25 个文件回报一次，UI 能显示「正在读取文件 (420)...」。
+                // 每 25 个文件回报一次，UI 能显示「正在读取文件 (420)...」。
                 if (collected.size % 25 == 0) onProgress(collected.size)
             }
         }

@@ -82,7 +82,7 @@ private val StaticMosaicShape = RoundedCornerShape(15.dp)
  */
 internal val LocalOptimisticFavorites = androidx.compose.runtime.compositionLocalOf<Map<Long, Boolean>> { emptyMap() }
 
-/** P1 #18：网格卡片快捷喜欢按钮，默认关闭以避免滑屏误触。 */
+/** 网格卡片快捷喜欢按钮，默认关闭以避免滑屏误触。 */
 internal val LocalGridQuickFavorite = androidx.compose.runtime.compositionLocalOf { false }
 
 @Composable

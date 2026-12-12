@@ -23,9 +23,9 @@ import kotlin.math.roundToInt
  * 端侧单目深度估计（Depth Anything V2 Small）。
  *
  * 设计约束（对应第 3 批硬性纪律）：
- *  - **只按需推理**：仅在用户主动开启「3D 空间」时调用，导入/批量打标链路绝不触发。
- *  - **缓存落 cacheDir**：`context.cacheDir/depth_maps/{mediaId}_d.png`，不写数据库。
- *  - **Session 懒加载 + 空闲释放**：60s 无调用自动 close，收到 onTrimMemory 也释放。
+ * - **只按需推理**：仅在用户主动开启「3D 空间」时调用，导入/批量打标链路绝不触发。
+ * - **缓存落 cacheDir**：`context.cacheDir/depth_maps/{mediaId}_d.png`，不写数据库。
+ * - **Session 懒加载 + 空闲释放**：60s 无调用自动 close，收到 onTrimMemory 也释放。
  *
  * 深度语义：模型输出为**相对逆深度**（近景数值大、远景数值小），
  * 已用合成探针实测确认，归一化到 [0,255] 后前景=亮、背景=暗。
@@ -305,7 +305,7 @@ object DepthEstimator {
      * 端侧推理入口。**只应在用户主动开启 3D 空间时调用。**
      *
      * @return 归一化+平滑后的单通道深度图字节（PNG 编码前的原始灰度），
-     *         或 null 表示失败。
+     * 或 null 表示失败。
      */
     suspend fun estimateDepth(
         context: Context,

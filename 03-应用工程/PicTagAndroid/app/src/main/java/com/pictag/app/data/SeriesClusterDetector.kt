@@ -46,9 +46,9 @@ data class SimilarRecommendation(
 /**
  * Offline multi-signal Series & Alt-Art Cluster Engine v2 + single-image similarity finder:
  * - Filename & social-media ID decoder (Pixiv `_pN`, Twitter 15-char snowflake prefixes,
- *   Telegram `photo_N@date`, Kemono/Fantia post IDs, chapter/diff suffixes).
+ * Telegram `photo_N@date`, Kemono/Fantia post IDs, chapter/diff suffixes).
  * - Multi-feature similarity graph fusing `SigLIP2` 768-d semantic cosine, `WD+JTP3` sparse IDF,
- *   C2 text-bubble-masked `4x4` visual block signature, 64-bit pHash, and unusual canvas dimensions.
+ * C2 text-bubble-masked `4x4` visual block signature, 64-bit pHash, and unusual canvas dimensions.
  * - Mutual k-NN (`k = 8`) + average-linkage cohesion pruning to prevent false mega-clusters.
  */
 object SeriesClusterDetector {
@@ -57,7 +57,7 @@ object SeriesClusterDetector {
     const val DETECTOR_VERSION = 2
 
     /**
-     * P1 #12/#16：视觉查重（完全重复）与差分查重（同构图局部变化）的硬规则。
+     * /#16：视觉查重（完全重复）与差分查重（同构图局部变化）的硬规则。
      * 纯函数，无 Android/Room 依赖，便于 JVM 单测逐条钉死阈值。
      */
     object P1Similarity {

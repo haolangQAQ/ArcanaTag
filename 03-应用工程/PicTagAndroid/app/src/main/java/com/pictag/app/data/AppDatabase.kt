@@ -212,11 +212,11 @@ abstract class AppDatabase : RoomDatabase() {
          *
          * 1. `albums.layoutMode` / `albums.gridColumns`：每个文件夹独立排版（互不影响）。
          * 2. `albums.collapseInGallery` 回填：老库里 `clusterKind` 有值（已确认为漫画/条漫/差分）
-         *    但 `collapseInGallery` 仍是 0 的夹子全部置 1 —— 这是"主页堆叠明明有分组却不折叠"的根因。
+         * 但 `collapseInGallery` 仍是 0 的夹子全部置 1 —— 这是"主页堆叠明明有分组却不折叠"的根因。
          * 3. `media_ai_features.dinov2Vec`：DINOv2-Small 384 维视觉/差分向量列。
          * 4. 清空旧 768 维 `siglipVec` 并清掉相关 stage 位，标记为"按需重建"：
-         *    新语义向量是 Chinese-CLIP 512 维，旧 768 维留在库里只会在点积时越界/降级，
-         *    严禁新旧维度混算。
+         * 新语义向量是 Chinese-CLIP 512 维，旧 768 维留在库里只会在点积时越界/降级，
+         * 严禁新旧维度混算。
          * 5. `series_groups`：漫画/条漫/差分识别结果持久化，解决"每次进去重复识别"。
          */
         val MIGRATION_10_11 = object : Migration(10, 11) {
@@ -383,7 +383,7 @@ abstract class AppDatabase : RoomDatabase() {
          * 只加两列 + 一个索引，**不动** v12→v13 已锁定的内容：
          * - `visualEngineId` / `textEngineId` 记录本行向量由哪个引擎产出；
          * - 旧行取 `''`（来源未知）；切换引擎后这些行会被判定为"需重算"，
-         *   不会把两个模型的向量混在同一空间里比较；
+         * 不会把两个模型的向量混在同一空间里比较；
          * - 不在这里清空任何向量：是否重算由用户切换动作触发，迁移只做标记。
          */
         val MIGRATION_13_14 = object : Migration(13, 14) {

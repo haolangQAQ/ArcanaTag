@@ -84,7 +84,7 @@ enum class TaggingItemOutcome {
  *
  * v1.3.0（WP1 4.3）增加「动态发现 → 冻结」两段式：
  * - 导入仍在发现成员时用 [discover] 累加 [totalKnown]，此时 [frozen] 为 false，
- *   界面应显示"已处理 N 项 · 已发现 M 项"，不得伪造全局百分比；
+ * 界面应显示"已处理 N 项 · 已发现 M 项"，不得伪造全局百分比；
  * - 生产者结束后调用 [freeze] 冻结分母，之后才切确定进度且百分比单调不回退。
  */
 class TaggingProgressTracker(totalItems: Int = 0) {

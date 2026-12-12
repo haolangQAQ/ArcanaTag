@@ -248,11 +248,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     private val _importState = MutableStateFlow(TransferUiState())
     val importState: StateFlow<TransferUiState> = _importState.asStateFlow()
 
-    /** P0 #3/#7：选图/文件夹扫描的即时反馈，点击后同一个调用栈内就会更新。 */
+    /** /#7：选图/文件夹扫描的即时反馈，点击后同一个调用栈内就会更新。 */
     private val _importScanState = MutableStateFlow(TransferUiState())
     val importScanState: StateFlow<TransferUiState> = _importScanState.asStateFlow()
 
-    /** P0 #1：导入唯一互斥锁，防止连续点击启动第二条导入协程。 */
+    /** 导入唯一互斥锁，防止连续点击启动第二条导入协程。 */
     private val importCoordinator = ImportCoordinator()
     private val importPaused = AtomicBoolean(false)
     private var importJob: Job? = null
@@ -308,7 +308,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     init {
         TaggingRuntime.bind(getApplication(), repository)
-        // P0 #3：打标跑在进程级 TaggingRuntime.scope 里，界面重建后这里恢复进度，
+        // 打标跑在进程级 TaggingRuntime.scope 里，界面重建后这里恢复进度，
         // 用户切回前台能立刻看到真实进度，而不是"任务消失/从 0 开始"。
         TaggingRuntime.latest()?.let { snapshot ->
             if (snapshot.running) _taggingState.value = snapshot
@@ -781,7 +781,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     /**
-     * P0 #1/#2/#6/#14：唯一互斥导入 + 生产者/消费者边导边打标。
+     * /#2/#6/#14：唯一互斥导入 + 生产者/消费者边导边打标。
      *
      * 文件加密写入在 MediaRepository 里固定串行（并发 1），这里只负责队列、去重预筛、
      * 暂停/取消与 200ms 节流的 UI 进度。
@@ -908,7 +908,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    /** P0 #6：暂停只在两张之间生效，当前这张写完才挂起；已导入的立即在图库可见。 */
+    /** 暂停只在两张之间生效，当前这张写完才挂起；已导入的立即在图库可见。 */
     fun togglePauseImport() {
         val next = !importPaused.get()
         importPaused.set(next)
@@ -920,7 +920,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         AppLogger.import(if (next) "pause" else "resume", "processed=${current.processed}/${current.total}")
     }
 
-    /** P0 #6：取消会安全收尾当前文件，其余未导入项直接丢弃。 */
+    /** 取消会安全收尾当前文件，其余未导入项直接丢弃。 */
     fun cancelImport() {
         if (!importCoordinator.isRunning()) return
         AppLogger.import("cancel", "processed=${_importState.value.processed}/${_importState.value.total}")

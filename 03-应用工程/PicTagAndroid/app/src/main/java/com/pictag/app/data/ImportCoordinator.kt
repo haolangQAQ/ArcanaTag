@@ -4,7 +4,7 @@ import android.net.Uri
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * P0 #1 — 导入唯一互斥锁。
+ * — 导入唯一互斥锁。
  *
  * 只保存“是否已有导入批次在跑”这一状态，不持有协程/Activity 引用，便于 JVM 单测。
  * 连续点击导入时第二个请求直接被拒绝（UI 提示“已有导入任务进行中”），不会启动

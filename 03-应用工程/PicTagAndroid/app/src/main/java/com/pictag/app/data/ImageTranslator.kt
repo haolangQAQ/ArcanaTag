@@ -47,9 +47,9 @@ data class ImageTranslation(
  * 第 6 批 · 离线图片翻译引擎（OCR + 气泡合并 + 语种分流 + 翻译 + 缓存）。
  *
  * 全链路离线：
- *  - OCR 用 ML Kit **Bundled**（模型随 APK，不依赖 GMS）。
- *  - 翻译用端侧 Marian ONNX（[MarianTranslator]）。
- *  - 结果缓存到 `cacheDir/translations/{mediaId}.json`，**不动数据库**。
+ * - OCR 用 ML Kit **Bundled**（模型随 APK，不依赖 GMS）。
+ * - 翻译用端侧 Marian ONNX（[MarianTranslator]）。
+ * - 结果缓存到 `cacheDir/translations/{mediaId}.json`，**不动数据库**。
  */
 object ImageTranslator {
 
@@ -101,9 +101,9 @@ object ImageTranslator {
      * 把同一气泡内的多行合并成整句。
      *
      * 规则：
-     *  - 竖排（行高远大于行宽、且相邻行水平间距小）→ 从**右到左**拼接；
-     *  - 横排（相邻行垂直间距小、水平重叠）→ 从**上到下**拼接；
-     *  - 距离超过「行高 × 1.8」或「行宽 × 1.8」视为不同气泡，不合并。
+     * - 竖排（行高远大于行宽、且相邻行水平间距小）→ 从**右到左**拼接；
+     * - 横排（相邻行垂直间距小、水平重叠）→ 从**上到下**拼接；
+     * - 距离超过「行高 × 1.8」或「行宽 × 1.8」视为不同气泡，不合并。
      *
      * 纯函数，便于单测（日漫竖排切碎了会翻译不通，这一步是质量关键）。
      */

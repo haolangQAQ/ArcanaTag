@@ -10,9 +10,9 @@ import kotlin.math.sqrt
  * 第 5 批 · 漫画上下文连贯分析 + 8×8 分块精细差分。
  *
  * 设计原则：
- *  - **核心全是纯函数**，只吃 `IntArray`（ARGB）/ 浮点数组，不依赖 Android 图形栈，可在 JVM 单测里逐条钉死阈值；
- *  - Android 侧（Bitmap → 像素）用 [MangaContinuityAnalyzer.decode] / [MangaContinuityAnalyzer.edgeProfileOf] 之类的薄封装；
- *  - **0 新增模型体积**：全部基于像素投影与已有标签，不引入任何 ONNX。
+ * - **核心全是纯函数**，只吃 `IntArray`（ARGB）/ 浮点数组，不依赖 Android 图形栈，可在 JVM 单测里逐条钉死阈值；
+ * - Android 侧（Bitmap → 像素）用 [MangaContinuityAnalyzer.decode] / [MangaContinuityAnalyzer.edgeProfileOf] 之类的薄封装；
+ * - **0 新增模型体积**：全部基于像素投影与已有标签，不引入任何 ONNX。
  *
  * 三组信号互相正交，最终由一个 [MangaContinuityAnalyzer.classifyPair] 统一裁决，
  * 保证「完全重复 / 精细差分 / 漫画连贯」三者严格互斥。
@@ -123,12 +123,12 @@ object MangaContinuityAnalyzer {
      * **统一互斥裁决**。这是「完全重复 / 精细差分 / 漫画」三者在算法上的唯一出口。
      *
      * 裁决顺序（每一层都排除上一层，天然互斥）：
-     *  1. 上下边缘无缝衔接 → [PairClass.MANGA_CONTINUITY]
-     *     （被切开的条漫即使中间画面完全不同，也必须归为连贯漫画）
-     *  2. ≥95% 块不动 + pHash ≤2 → [PairClass.EXACT_DUPLICATE]
-     *  3. ≥55% 块锁死 且 5%~40% 块明显变化 → [PairClass.FINE_DIFF]
-     *  4. 不动块 < 35%（大面积构图变化）→ [PairClass.MANGA_PAGE]
-     *  5. 其余 → [PairClass.UNRELATED]
+     * 1. 上下边缘无缝衔接 → [PairClass.MANGA_CONTINUITY]
+     * （被切开的条漫即使中间画面完全不同，也必须归为连贯漫画）
+     * 2. ≥95% 块不动 + pHash ≤2 → [PairClass.EXACT_DUPLICATE]
+     * 3. ≥55% 块锁死 且 5%~40% 块明显变化 → [PairClass.FINE_DIFF]
+     * 4. 不动块 < 35%（大面积构图变化）→ [PairClass.MANGA_PAGE]
+     * 5. 其余 → [PairClass.UNRELATED]
      */
     fun classifyPair(
         blockDiff: BlockDiff?,
@@ -239,8 +239,8 @@ object MangaContinuityAnalyzer {
      * 判断上下边缘是否「无缝衔接」。
      *
      * 除了颜色一致性，还额外放行两种漫画常见情形：
-     *  - 上下都是**纯白**分镜留白（mean ≥ 0.97 且方差极小）
-     *  - 上下都是**纯黑**（mean ≤ 0.03）
+     * - 上下都是**纯白**分镜留白（mean ≥ 0.97 且方差极小）
+     * - 上下都是**纯黑**（mean ≤ 0.03）
      * 这样纯白/纯黑的分镜切分也能被识别成连贯条漫，而不是被判成"没关系"。
      */
     fun isSeamContinuous(a: FloatArray, b: FloatArray): Boolean {
@@ -457,9 +457,9 @@ object MangaContinuityAnalyzer {
      * 对两张已缩放到 [BLOCK_SIDE] 的图做 8×8 分块比较。
      *
      * 每块取平均 RGB，差 = (|ΔR|+|ΔG|+|ΔB|)/3：
-     *  - < [BLOCK_UNCHANGED_DELTA] → 锁死
-     *  - > [BLOCK_CHANGED_DELTA]   → 明显变化
-     *  - 之间 → 轻微变化
+     * - < [BLOCK_UNCHANGED_DELTA] → 锁死
+     * - > [BLOCK_CHANGED_DELTA]   → 明显变化
+     * - 之间 → 轻微变化
      */
     fun compareBlocks(a128: IntArray, b128: IntArray): BlockDiff {
         val side = BLOCK_SIDE

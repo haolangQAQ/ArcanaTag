@@ -100,8 +100,8 @@ class SentencePieceBpe private constructor(
          * 日漫文本里最常见的差异是**全角标点**：`！？（）ＡＢＣ` 等，
          * SP 会把它们折叠成半角；不折叠就会出现「词表里没有 → unk → 编码与 Python 不一致」。
          * 这里只做两张表：
-         *  - U+FF01..U+FF5E 全角 ASCII → 半角（整体减 0xFEE0）
-         *  - U+3000 全角空格 → 普通空格
+         * - U+FF01..U+FF5E 全角 ASCII → 半角（整体减 0xFEE0）
+         * - U+3000 全角空格 → 普通空格
          * 汉字与「、」「。」「「」」等正文标点**保持原样**（它们在词表里本就是独立 piece）。
          */
         fun normalizeForSp(text: String): String {

@@ -488,7 +488,7 @@ class MediaRepository(
     fun observeMedia(id: Long): Flow<MediaEntity?> = mediaDao.observe(id)
 
     /**
-     * P0 #1/#6/#14：单一串行导入（文件加密写入并发固定为 1），支持暂停/取消、去重预筛，
+     * /#6/#14：单一串行导入（文件加密写入并发固定为 1），支持暂停/取消、去重预筛，
      * 以及每落库 [ImportCoordinator.TAGGING_BATCH_SIZE] 张就把 mediaId 推给打标队列。
      * 新增参数都有默认值，老的调用方与单测不受影响。
      */
@@ -624,7 +624,7 @@ class MediaRepository(
     }
 
     /**
-     * P0 #6 去重预筛用的轻量索引：sourceUri 或「文件名 + 文件大小」。
+     * 去重预筛用的轻量索引：sourceUri 或「文件名 + 文件大小」。
      * 只查数据库，不读文件内容，几千张也能在 IO 线程瞬间完成。
      *
      * v1.3.0：改用投影查询，不再把整行 `MediaEntity`（含 tagsJson / 稀疏向量等大字段）
@@ -2591,7 +2591,7 @@ class MediaRepository(
      * 套图扫描（WP4 7.1 分层）。
      *
      * 1. **原始检测层**：只看媒体、标签、稀疏/语义/视觉特征与 `detectorVersion`；
-     *    不读"是否已忽略"，也不因相册成员变化而重算。
+     * 不读"是否已忽略"，也不因相册成员变化而重算。
      * 2. **UI 投影层**：用当前完整相册成员关系生成归档目标、增量成员与忽略过滤。
      *
      * 因此：相册改名/成员变化只重跑投影（廉价），不会触发全库特征重算；
@@ -2797,9 +2797,9 @@ class MediaRepository(
 
     /**
      * 像素级精排与误报剔除：
-     *  - `VISUAL_ALT`（非显式差分文件名）：用前景加权 8×8 分块实测（拒绝白底不同角色误判）；
-     *  - 单图 `VERTICAL_MANGA`：用 gutterRatio + 漫画标签 + 文字占比 + 极端长宽比复核（拒绝普通竖屏长图/海报）；
-     *  - 多图漫画/连续套图：调用安全接缝检测与分镜变化率裁决，无像素支撑的非文件名弱组直接丢弃。
+     * - `VISUAL_ALT`（非显式差分文件名）：用前景加权 8×8 分块实测（拒绝白底不同角色误判）；
+     * - 单图 `VERTICAL_MANGA`：用 gutterRatio + 漫画标签 + 文字占比 + 极端长宽比复核（拒绝普通竖屏长图/海报）；
+     * - 多图漫画/连续套图：调用安全接缝检测与分镜变化率裁决，无像素支撑的非文件名弱组直接丢弃。
      */
     private suspend fun verifyAndRefineClusters(
         rawCandidates: List<SeriesClusterCandidate>,

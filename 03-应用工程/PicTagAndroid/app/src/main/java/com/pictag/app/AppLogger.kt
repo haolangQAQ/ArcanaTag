@@ -11,7 +11,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
- * P0 #4 — 应用内轻量运行日志。
+ * — 应用内轻量运行日志。
  *
  * 全部写盘都在单后台线程完成，主线程只做字符串拼接和一次任务入队，绝不阻塞 UI。
  * `filesDir/logs/pictag.log` 单文件 3 MiB，超过即轮转为 pictag.1.log / pictag.2.log

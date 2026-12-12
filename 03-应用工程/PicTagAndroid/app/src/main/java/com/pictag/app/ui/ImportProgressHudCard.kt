@@ -17,7 +17,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.pictag.app.TransferUiState
 
-/** P0 #6：导入进度卡片，提供暂停/继续/取消。 */
+/** 导入进度卡片，提供暂停/继续/取消。 */
 @Composable
 internal fun ImportProgressHudCard(
     state: TransferUiState,

@@ -20,7 +20,7 @@ data class MediaFilterState(
     val sortAsc: Boolean = false,
     val shuffleSeed: Int = 1,
     val collapseClusterStacks: Boolean = false,
-    /** P1 #10：自动堆叠的相册 id（来自 DataStore 总开关 + 单夹显式关闭）。 */
+    /** 自动堆叠的相册 id（来自 DataStore 总开关 + 单夹显式关闭）。 */
     val autoStackAlbumIds: Set<Long> = emptySet(),
 ) {
     val hasActiveCriteria: Boolean

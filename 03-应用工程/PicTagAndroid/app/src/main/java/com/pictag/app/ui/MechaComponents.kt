@@ -692,7 +692,7 @@ internal fun prismaticBorderBrush(alpha: Float = 0.85f): Brush {
 /**
  * Editorial Google Antigravity Masthead:
  * - Pairs Precision Monospace overline kicker (`ZERO-G // VAULT`), Heavy Display Sans title,
- *   Italic Editorial Serif subtitle, and a tabular monospace counter badge.
+ * Italic Editorial Serif subtitle, and a tabular monospace counter badge.
  * - Uses smooth continuous scroll parallax (zero item-boundary stutter!).
  */
 @Composable

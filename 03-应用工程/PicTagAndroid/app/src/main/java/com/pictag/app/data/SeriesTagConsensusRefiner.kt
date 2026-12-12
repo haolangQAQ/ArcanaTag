@@ -19,9 +19,9 @@ data class ClusterTagUpdate(
 /**
  * Cross-item tag consensus engine (#17) for confirmed comic / diff / vertical-manga groups:
  * 1. Promotes high-consensus identity/subject/species/character/copyright tags across siblings
- *    (excluding transient expression/pose/clothing/layout/text attributes).
+ * (excluding transient expression/pose/clothing/layout/text attributes).
  * 2. Prunes isolated auto-tag gender/Pokemon hallucinations when sibling consensus opposes them,
- *    never modifying user-added [ClusterTagInput.manualTags].
+ * never modifying user-added [ClusterTagInput.manualTags].
  */
 object SeriesTagConsensusRefiner {
     private val TRANSIENT_OR_LAYOUT_TAGS = setOf(

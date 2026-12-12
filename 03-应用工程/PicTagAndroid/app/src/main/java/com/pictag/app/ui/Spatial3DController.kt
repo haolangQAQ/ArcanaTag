@@ -19,9 +19,9 @@ import kotlinx.coroutines.withContext
  * 「3D 空间」功能状态：每张图的深度图缓存 + 生成中标记。
  *
  * 冲突保护（第 3 批硬性要求）：
- *  - 图片放大（scale > 1.01f）→ 暂停 3D 着色器
- *  - 差分锁定模式 → 暂停
- *  - 视频 / GIF → 不启用
+ * - 图片放大（scale > 1.01f）→ 暂停 3D 着色器
+ * - 差分锁定模式 → 暂停
+ * - 视频 / GIF → 不启用
  */
 @Immutable
 data class Spatial3DState(

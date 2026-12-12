@@ -202,10 +202,10 @@ internal fun CollectionsScreen(
     /** 相册主列表排版模式：grid / list，DataStore 持久化。 */
     albumsMainLayout: String = "grid",
     onAlbumsMainLayoutChange: (String) -> Unit = {},
-    /** P1 #8：相册主列表列数 1/2/3/4，DataStore 持久化。 */
+    /** 相册主列表列数 1/2/3/4，DataStore 持久化。 */
     albumsGridColumns: Int = 2,
     onAlbumsGridColumnsChange: (Int) -> Unit = {},
-    /** P1 #17：自定义文件夹顺序，DataStore 持久化，不动 Room。 */
+    /** 自定义文件夹顺序，DataStore 持久化，不动 Room。 */
     albumOrderIds: List<Long> = emptyList(),
     onAlbumOrderIdsChange: (List<Long>) -> Unit = {},
     onPrependAlbumOrderId: (Long) -> Unit = {},
@@ -244,7 +244,7 @@ internal fun CollectionsScreen(
     var transferNewAlbumName by remember { mutableStateOf("") }
     var pickerTargetAlbum by remember { mutableStateOf<Album?>(null) }
 
-    // ── P1 #8/#17：相册名搜索、新建置顶、自定义拖拽顺序 ─────────────────
+    // ── /#17：相册名搜索、新建置顶、自定义拖拽顺序 ─────────────────
     var albumQuery by remember { mutableStateOf("") }
     var reorderMode by remember { mutableStateOf(false) }
     var draggingAlbumId by remember { mutableStateOf<Long?>(null) }
@@ -937,7 +937,7 @@ internal fun CollectionsScreen(
                                 .align(Alignment.BottomCenter)
                                 .onSizeChanged { albumActionBarHeight = with(density) { it.height.toDp() } },
                             danger = {
-                                // P1 #11：移出相册与移入回收站并列，文案明确区分。
+                                // 移出相册与移入回收站并列，文案明确区分。
                                 SelectionAction(
                                     Icons.AutoMirrored.Filled.DriveFileMove,
                                     "移出相册",
@@ -1246,7 +1246,7 @@ internal fun CollectionsScreen(
                                 .fillMaxSize()
                                 .nestedScroll(smoothParallax.connection),
                         ) {
-                            // P1 #8：相册名搜索 + 排版/栏数面板入口 + 排序模式
+                            // 相册名搜索 + 排版/栏数面板入口 + 排序模式
                             item(key = "album_tools", span = { GridItemSpan(maxLineSpan) }) {
                                 Column(
                                     modifier = Modifier.fillMaxWidth(),
@@ -1720,7 +1720,7 @@ internal fun CollectionsScreen(
                                 }
                             }
                         }
-                        // P1 #13：放在列表容器 Box 内，确保从 Masthead 下方右侧对齐，不再落到左上角。
+                        // 放在列表容器 Box 内，确保从 Masthead 下方右侧对齐，不再落到左上角。
                         FastSideScrollbar(
                             state = albumGridState,
                             totalCount = mainGridTotal,
@@ -2207,7 +2207,7 @@ internal fun CollectionsScreen(
         )
     }
 
-    // P1 #11：单图菜单 —— 移出相册 / 移入回收站并列。
+    // 单图菜单 —— 移出相册 / 移入回收站并列。
     pendingSingleItem?.let { target ->
         AlertDialog(
             onDismissRequest = { pendingSingleItem = null },

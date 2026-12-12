@@ -82,11 +82,11 @@ data class AppSettings(
     val albumsGridColumns: Int = 2,
     /** 用户自定义文件夹顺序；空表示按 createdAt DESC。 */
     val albumOrderIds: List<Long> = emptyList(),
-    /** 首页自动堆叠总开关（P1 #10），默认开启。 */
+    /** 首页自动堆叠总开关（），默认开启。 */
     val autoStackAlbumsInGallery: Boolean = true,
     /** 单个文件夹显式关闭首页堆叠的 id 集合。 */
     val albumStackDisabledIds: Set<Long> = emptySet(),
-    /** 网格卡片快捷喜欢按钮（P1 #18），默认关闭以避免误触。 */
+    /** 网格卡片快捷喜欢按钮（），默认关闭以避免误触。 */
     val gridQuickFavorite: Boolean = false,
 )
 

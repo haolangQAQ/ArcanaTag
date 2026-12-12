@@ -37,7 +37,7 @@ import javax.crypto.spec.SecretKeySpec
  * Formats:
  * - "PTG1" legacy: 12-byte IV + whole-file AES-GCM ciphertext. Decryption only.
  * - "PTG3" current: 4-byte magic + 4-byte chunk size + chunks of
- *   12-byte IV + AES-GCM ciphertext. AAD includes the chunk index.
+ * 12-byte IV + AES-GCM ciphertext. AAD includes the chunk index.
  *
  * The SQLCipher passphrase stays in the legacy small-blob format encrypted with
  * the Keystore key.

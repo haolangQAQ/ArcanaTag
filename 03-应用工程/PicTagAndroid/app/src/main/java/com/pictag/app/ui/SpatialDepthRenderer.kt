@@ -100,11 +100,11 @@ data class SpatialRenderConfig(
  * AGSL 着色器。
  *
  * 与上一版的关键差异（上一版采样语法非法 → 编译失败 → 黑屏）：
- *  - 采样必须写 `shader.eval(coord)`，坐标是**像素**；
- *  - 用 `uRect/uRectSize` 把片元坐标映射到图像显示区，再各自乘 `uImgSize/uDepthSize`
- *    得到原图/深度图的像素坐标；
- *  - 循环边界用 `const int`，避免部分 OEM 驱动拒绝动态上界；
- *  - 留白区直接返回透明，不再用边缘像素糊满黑边。
+ * - 采样必须写 `shader.eval(coord)`，坐标是**像素**；
+ * - 用 `uRect/uRectSize` 把片元坐标映射到图像显示区，再各自乘 `uImgSize/uDepthSize`
+ * 得到原图/深度图的像素坐标；
+ * - 循环边界用 `const int`，避免部分 OEM 驱动拒绝动态上界；
+ * - 留白区直接返回透明，不再用边缘像素糊满黑边。
  */
 private const val AGSL_SOURCE = """
 uniform shader imageTex;
@@ -304,9 +304,9 @@ fun rememberSpatialRenderer(): SpatialDepthRenderer? = remember { SpatialDepthRe
  * 3D 空间图片视图 —— **带强制兜底**。
  *
  * 满足任何一条就退化为普通平面图片，绝不允许黑屏：
- *  · API < 33 / RuntimeShader 编译失败
- *  · 深度图缺失、已回收、是硬件位图
- *  · 绘制过程中抛异常
+ * · API < 33 / RuntimeShader 编译失败
+ * · 深度图缺失、已回收、是硬件位图
+ * · 绘制过程中抛异常
  */
 @Composable
 fun SpatialImageView(
