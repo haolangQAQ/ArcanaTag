@@ -1,0 +1,76 @@
+{
+  "module": "arcana_ocr",
+  "part": "manga_ocr_vertical_japanese",
+  "model": "kha-white/manga-ocr-base",
+  "license": "MIT",
+  "encoder_q8_mb": 83.17,
+  "decoder_q8_mb": 42.9,
+  "total_q8_mb": 126.07,
+  "graphs": {
+    "encoder": {
+      "bytes": 87210628,
+      "mb": 83.17,
+      "conv_integer": 0,
+      "matmul_integer": 0,
+      "qlinear_conv": 0,
+      "dequantize_linear": 73,
+      "fp16_cast": 0,
+      "external_data": 0,
+      "n_ops": 1184
+    },
+    "decoder": {
+      "bytes": 44979442,
+      "mb": 42.9,
+      "conv_integer": 0,
+      "matmul_integer": 0,
+      "qlinear_conv": 0,
+      "dequantize_linear": 22,
+      "fp16_cast": 0,
+      "external_data": 0,
+      "n_ops": 458
+    }
+  },
+  "tests": [
+    {
+      "image": "jp_vertical",
+      "truth": "おはようございます",
+      "fp32": "おはようございます",
+      "q8": "おはようございます",
+      "tokens": 10,
+      "seconds": 7.908,
+      "char_recall_q8": 1.0,
+      "q8_matches_fp32": true
+    },
+    {
+      "image": "cn_horizontal",
+      "truth": "今天天气真好我们一起去公园吧",
+      "fp32": "今天天気真好我M¬起去公园呼",
+      "q8": "今天天気真好我M¬起去公园呼",
+      "tokens": 15,
+      "seconds": 7.907,
+      "char_recall_q8": 0.692,
+      "q8_matches_fp32": true
+    },
+    {
+      "image": "manga_outlined",
+      "truth": "我绝对不会认输",
+      "fp32": "我絶対不会以輸",
+      "q8": "我絶対不会以輸",
+      "tokens": 8,
+      "seconds": 6.48,
+      "char_recall_q8": 0.429,
+      "q8_matches_fp32": true
+    },
+    {
+      "image": "cn_large",
+      "truth": "漫画翻译测试",
+      "fp32": "漫画翻痒測拭",
+      "q8": "漫画翻痒測拭",
+      "tokens": 7,
+      "seconds": 7.107,
+      "char_recall_q8": 0.5,
+      "q8_matches_fp32": true
+    }
+  ],
+  "vertical_japanese_pass": true
+}

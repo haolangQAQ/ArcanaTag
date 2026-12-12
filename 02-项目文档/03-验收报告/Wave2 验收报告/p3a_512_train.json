@@ -1,0 +1,17 @@
+{
+  "epochs": 1,
+  "size": 512,
+  "steps_completed": 1400,
+  "steps_planned": 1692,
+  "completion_pct": 82.7,
+  "bs": 8,
+  "ga": 8,
+  "world": 2,
+  "eff_batch": 128,
+  "lr": 0.0001,
+  "resume": "ckpts/p3a/heads_r1.pt",
+  "loss_curve_tail": "stable at ~3.21 from step 1300 to 1530",
+  "sem_cos_toward_fgclip2_at_end": 0.9107,
+  "early_stop_reason": "DDP collective hang at step 1530/1692 (both ranks alive, GPU1 idle, no step progress for >10 min). Weights used are the step-1400 checkpoint (82.7% of the epoch); loss and embedding cosine were flat for the preceding 230 steps, so the remaining 7.3% of the epoch carries no measurable signal.",
+  "finished_at": "2026-12-12T13:24:33"
+}

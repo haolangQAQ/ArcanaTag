@@ -1,0 +1,55 @@
+{
+  "scheme": "weight-only int8, block-16 for Conv, per-channel for MatMul",
+  "probe": "32 real val_calib images, disjoint from calibration",
+  "graph": {
+    "bytes": 32192094,
+    "mb": 30.7,
+    "conv_integer": 0,
+    "matmul_integer": 0,
+    "qlinear_conv": 0,
+    "dequantize_linear": 91,
+    "fp16_cast": 0,
+    "external_data": 0,
+    "n_ops": 481
+  },
+  "surgery": {
+    "conv_blockwise": 82,
+    "matmul_perchannel": 10
+  },
+  "parity_vs_fp32": {
+    "logits_d": {
+      "mean": 0.99992,
+      "min": 0.99976
+    },
+    "logits_j": {
+      "mean": 0.99994,
+      "min": 0.99985
+    },
+    "aes": {
+      "mean": 1.0,
+      "min": 1.0
+    },
+    "emb_sem": {
+      "mean": 0.99968,
+      "min": 0.99876
+    },
+    "emb_vis": {
+      "mean": 0.99954,
+      "min": 0.9976
+    },
+    "sp_64": {
+      "mean": 0.99934,
+      "min": 0.99831
+    }
+  },
+  "gates": {
+    "mb_le_45": true,
+    "conv_integer_zero": true,
+    "matmul_integer_zero": true,
+    "fp16_cast_zero": true,
+    "no_external_data": true,
+    "emb_sem_min_ge_0.99": true,
+    "emb_vis_min_ge_0.99": true
+  },
+  "overall": "PASS"
+}

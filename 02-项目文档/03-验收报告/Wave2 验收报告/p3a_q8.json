@@ -1,0 +1,85 @@
+{
+  "ckpt": "ckpts/p3a/512_last.pt",
+  "size": 512,
+  "ip8_bs": 16,
+  "sizes_mb": {
+    "fp32": 822.68,
+    "fp16": 411.42,
+    "q8": 209.72
+  },
+  "graphs": {
+    "fp32": {
+      "bytes": 862637447,
+      "mb": 822.68,
+      "conv_integer": 0,
+      "matmul_integer": 0,
+      "qlinear_conv": 0,
+      "dequantize_linear": 0,
+      "fp16_cast": 0,
+      "external_data": 0,
+      "n_ops": 741
+    },
+    "fp16": {
+      "bytes": 431403817,
+      "mb": 411.42,
+      "conv_integer": 0,
+      "matmul_integer": 0,
+      "qlinear_conv": 0,
+      "dequantize_linear": 0,
+      "fp16_cast": 0,
+      "external_data": 0,
+      "n_ops": 741
+    },
+    "q8": {
+      "bytes": 219907640,
+      "mb": 209.72,
+      "conv_integer": 0,
+      "matmul_integer": 0,
+      "qlinear_conv": 0,
+      "dequantize_linear": 123,
+      "fp16_cast": 0,
+      "external_data": 0,
+      "n_ops": 978
+    }
+  },
+  "surgery": {
+    "conv_blockwise": 42,
+    "matmul_perchannel": 82
+  },
+  "parity_vs_fp32": {
+    "logits_d": {
+      "mean": 0.99999,
+      "min": 0.99998
+    },
+    "logits_j": {
+      "mean": 0.99999,
+      "min": 0.99999
+    },
+    "aes": {
+      "mean": 1.0,
+      "min": 1.0
+    },
+    "emb_sem": {
+      "mean": 0.99994,
+      "min": 0.99987
+    },
+    "emb_vis": {
+      "mean": 0.99992,
+      "min": 0.99972
+    },
+    "sp_64": {
+      "mean": 0.99965,
+      "min": 0.99939
+    }
+  },
+  "gates": {
+    "conv_integer_zero": true,
+    "matmul_integer_zero": true,
+    "fp16_cast_zero": true,
+    "no_external_data": true,
+    "emb_sem_min_ge_0.99": true,
+    "emb_vis_min_ge_0.99": true,
+    "q8_le_260mb": true
+  },
+  "overall": "PASS"
+}

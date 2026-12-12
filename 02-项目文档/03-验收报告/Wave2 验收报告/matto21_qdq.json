@@ -1,0 +1,48 @@
+{
+  "src": "exports_wave2/arcana_matto_v2_1/arcana_matto_v2_1_fp32.onnx",
+  "dst": "exports_wave2/arcana_matto_v2_1/arcana_matto_v2_1_qdq.onnx",
+  "graph": {
+    "bytes": 29336234,
+    "mb": 27.98,
+    "conv_integer": 0,
+    "matmul_integer": 0,
+    "qlinear_conv": 0,
+    "dequantize_linear": 328,
+    "fp16_cast": 0,
+    "external_data": 0,
+    "n_ops": 667
+  },
+  "parity_vs_fp32": {
+    "logits_d": {
+      "mean": 0.99933,
+      "min": 0.99727
+    },
+    "logits_j": {
+      "mean": 0.99968,
+      "min": 0.99918
+    },
+    "aes": {
+      "mean": 1.0,
+      "min": 1.0
+    },
+    "emb_sem": {
+      "mean": 0.99726,
+      "min": 0.98493
+    },
+    "emb_vis": {
+      "mean": 0.99643,
+      "min": 0.98641
+    },
+    "sp_64": {
+      "mean": 0.99437,
+      "min": 0.98699
+    }
+  },
+  "gates": {
+    "conv_integer_zero": true,
+    "matmul_integer_zero": true,
+    "fp16_cast_zero": true,
+    "no_external_data": true
+  },
+  "overall": "PASS"
+}

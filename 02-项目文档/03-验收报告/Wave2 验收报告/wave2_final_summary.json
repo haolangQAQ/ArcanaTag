@@ -1,0 +1,387 @@
+{
+  "created": "2026-12-12T15:10:52+08:00",
+  "modules": {
+    "module1_text_tower": {
+      "verified_flag": true,
+      "tarball": "exports_wave2/arcana_text_plus.tar.gz",
+      "tarball_sha256": "b6a4758a0c3c54acf8a982870ee57a64dddc8229aff22d3947f79a63aaeaa570",
+      "tarball_mb": 190.52,
+      "files": {
+        "SHA256SUMS.json": 1100,
+        "arcana_text_tower_fp32.onnx": 148844233,
+        "arcana_text_tower_q8.onnx": 37994454,
+        "corpus_stats.json": 865,
+        "text_eval_report.json": 1368,
+        "text_io_contract.json": 1130,
+        "tokenizer.json": 2837126,
+        "top8k_tag_text_int8.npz": 4959677,
+        "v1_en_only/SHA256SUMS.json": 1100,
+        "v1_en_only/arcana_text_tower_fp32.onnx": 148844233,
+        "v1_en_only/arcana_text_tower_q8.onnx": 37994454,
+        "v1_en_only/corpus_stats.json": 865,
+        "v1_en_only/text_eval_report.json": 1368,
+        "v1_en_only/text_io_contract.json": 1130,
+        "v1_en_only/tokenizer.json": 2852622,
+        "v1_en_only/vocab_map.json": 621446,
+        "vocab_map.json": 624703
+      },
+      "parity_cos": 0.9920697256922721,
+      "q8_mb": null,
+      "gates": {
+        "parity_pass": true,
+        "conv_integer_zero": true,
+        "fp16_cast_zero": true
+      },
+      "cross_modal_val_calib": [
+        {
+          "lang": "en",
+          "n_queries": 1877,
+          "image_to_text_R@1": 0.16835,
+          "text_to_image_R@10": 0.94832,
+          "mean_cos_own_pair": 0.13059
+        },
+        {
+          "lang": "zh",
+          "n_queries": 1877,
+          "image_to_text_R@1": 0.00107,
+          "text_to_image_R@10": 0.23601,
+          "mean_cos_own_pair": 0.01828
+        },
+        {
+          "lang": "ja",
+          "n_queries": 1877,
+          "image_to_text_R@1": 0.0016,
+          "text_to_image_R@10": 0.26372,
+          "mean_cos_own_pair": 0.038
+        }
+      ]
+    },
+    "module2_p2": {
+      "verified_flag": true,
+      "tarball": "exports_wave2/arcana_matto_v2.tar.gz",
+      "tarball_sha256": "0a1ad8d1c9cf507ad8c222a43f0beebaa7c5517b57e7c0d9dcf1d2aa685f543f",
+      "tarball_mb": 406.31,
+      "files": {
+        "SHA256SUMS.json": 478,
+        "_old_fp32_randomheads.onnx": 111490046,
+        "_old_q8_dynamic_convint80.onnx": 39829157,
+        "arcana_matto_v2_fp32.onnx": 112666483,
+        "arcana_matto_v2_fp32_qat.onnx": 112666483,
+        "arcana_matto_v2_q8.onnx": 32192094,
+        "arcana_matto_v2_q8_qat.onnx": 30467134,
+        "arcana_matto_v2_qdq_mse_uint8.onnx": 28941146,
+        "p2_export_random_noise.json": 1660,
+        "p2_parity_real.json": 639
+      },
+      "gates": {
+        "mb_le_45": true,
+        "conv_integer_zero": true,
+        "matmul_integer_zero": true,
+        "fp16_cast_zero": true,
+        "no_external_data": true,
+        "emb_sem_min_ge_0.99": true,
+        "emb_vis_min_ge_0.99": true
+      },
+      "parity_vs_fp32": {
+        "logits_d": {
+          "mean": 0.99986,
+          "min": 0.99942
+        },
+        "logits_j": {
+          "mean": 0.99996,
+          "min": 0.99986
+        },
+        "aes": {
+          "mean": 1.0,
+          "min": 1.0
+        },
+        "emb_sem": {
+          "mean": 0.99965,
+          "min": 0.99841
+        },
+        "emb_vis": {
+          "mean": 0.99921,
+          "min": 0.99303
+        },
+        "sp_64": {
+          "mean": 0.99664,
+          "min": 0.98932
+        }
+      },
+      "q8_mb": 30.7,
+      "business_metrics": {
+        "fp32": {
+          "danbooru_best": {
+            "thr": 0.75,
+            "precision": 0.17719,
+            "recall": 0.2877,
+            "f1": 0.21931,
+            "avg_n": 53.2
+          },
+          "topk_danbooru": {
+            "P@5": 0.38135,
+            "R@5": 0.05819,
+            "F1@5": 0.10098,
+            "P@10": 0.31657,
+            "R@10": 0.09662,
+            "F1@10": 0.14805,
+            "P@20": 0.26111,
+            "R@20": 0.15938,
+            "F1@20": 0.19794
+          },
+          "sem_cos_vs_fgclip2": 0.89741,
+          "vis_cos_vs_dinov2": 0.82006,
+          "aesthetic": {
+            "mae": 0.62594,
+            "corr": 0.78484
+          },
+          "six_head_consistency_vs_ref": null
+        },
+        "q8": {
+          "danbooru_best": {
+            "thr": 0.75,
+            "precision": 0.17893,
+            "recall": 0.28578,
+            "f1": 0.22008,
+            "avg_n": 52.33
+          },
+          "topk_danbooru": {
+            "P@5": 0.3838,
+            "R@5": 0.05857,
+            "F1@5": 0.10163,
+            "P@10": 0.31763,
+            "R@10": 0.09694,
+            "F1@10": 0.14855,
+            "P@20": 0.26137,
+            "R@20": 0.15954,
+            "F1@20": 0.19814
+          },
+          "sem_cos_vs_fgclip2": 0.89746,
+          "vis_cos_vs_dinov2": 0.81999,
+          "aesthetic": {
+            "mae": 0.62699,
+            "corr": 0.78521
+          },
+          "six_head_consistency_vs_ref": {
+            "logits_d": 0.999864,
+            "logits_j": 0.999936,
+            "aes": 0.999982,
+            "emb_sem": 0.999678,
+            "emb_vis": 0.999459,
+            "sp_64": 0.997044
+          }
+        }
+      },
+      "v1_baseline": {
+        "f1_best": {
+          "thr": 0.35,
+          "precision": 0.61221,
+          "recall": 0.65711,
+          "f1": 0.63386,
+          "avg_n": 35.17
+        },
+        "topk": {
+          "P@5": 0.9122,
+          "R@5": 0.1392,
+          "F1@5": 0.24154,
+          "P@10": 0.84662,
+          "R@10": 0.25839,
+          "F1@10": 0.39593,
+          "P@20": 0.73055,
+          "R@20": 0.44593,
+          "F1@20": 0.55381
+        },
+        "sem_cos_vs_fgclip2": 0.85743,
+        "vis_cos_vs_dinov2": 0.76254,
+        "aes_mae": 4.56469,
+        "aes_corr": 0.5877,
+        "retrieval": {
+          "emb_sem_R@10": 0.01438,
+          "emb_vis_R@10": 0.01012
+        }
+      },
+      "head_asl_retrain": {
+        "f1": 0.36012,
+        "thr": 0.45,
+        "avg_n": 39.88,
+        "mAP": 0.3524794467963962,
+        "epoch": 5
+      },
+      "pre_asl_ranking": {
+        "mean_ap": 0.1836,
+        "recall_at_k": {
+          "R@10": 0.09662,
+          "R@20": 0.15938,
+          "R@50": 0.28635,
+          "R@100": 0.40419,
+          "R@200": 0.52545
+        }
+      }
+    },
+    "module3_p3a": {
+      "verified_flag": true,
+      "tarball": "exports_wave2/arcana_mondo_v2.tar.gz",
+      "tarball_sha256": "861a69b04c6b735d8ee685b61e048fad55d4f383047ad17309a7ebe5fea22715",
+      "tarball_mb": 1330.53,
+      "files": {
+        "arcana_mondo_v2_fp16.onnx": 431403817,
+        "arcana_mondo_v2_fp32.onnx": 862637447,
+        "arcana_mondo_v2_q8.onnx": 219907640
+      },
+      "gates": {
+        "conv_integer_zero": true,
+        "matmul_integer_zero": true,
+        "fp16_cast_zero": true,
+        "no_external_data": true,
+        "emb_sem_min_ge_0.99": true,
+        "emb_vis_min_ge_0.99": true,
+        "q8_le_260mb": true
+      },
+      "parity_vs_fp32": {
+        "logits_d": {
+          "mean": 0.99999,
+          "min": 0.99998
+        },
+        "logits_j": {
+          "mean": 0.99999,
+          "min": 0.99999
+        },
+        "aes": {
+          "mean": 1.0,
+          "min": 1.0
+        },
+        "emb_sem": {
+          "mean": 0.99994,
+          "min": 0.99987
+        },
+        "emb_vis": {
+          "mean": 0.99992,
+          "min": 0.99972
+        },
+        "sp_64": {
+          "mean": 0.99965,
+          "min": 0.99939
+        }
+      },
+      "sizes_mb": {
+        "fp32": 822.68,
+        "fp16": 411.42,
+        "q8": 209.72
+      },
+      "business_metrics": {
+        "q8": {
+          "danbooru_best": {
+            "thr": 0.5,
+            "precision": 0.55473,
+            "recall": 0.49008,
+            "f1": 0.5204,
+            "avg_n": 28.2
+          },
+          "topk_danbooru": {
+            "P@5": 0.836,
+            "R@5": 0.13095,
+            "F1@5": 0.22644,
+            "P@10": 0.76,
+            "R@10": 0.2381,
+            "F1@10": 0.3626,
+            "P@20": 0.62233,
+            "R@20": 0.38993,
+            "F1@20": 0.47946
+          },
+          "sem_cos_vs_fgclip2": 0.9011,
+          "vis_cos_vs_dinov2": 0.82032
+        }
+      }
+    },
+    "module5_ocr": {
+      "verified_flag": true,
+      "tarball": "exports_wave2/arcana_ocr.tar.gz",
+      "tarball_sha256": "27988fa19d7ccacc3f2321df0e4ef50da67996ecf4ab9ce2bc81131092bcea6e",
+      "tarball_mb": 537.26,
+      "files": {
+        "SHA256SUMS.json": 695,
+        "manga_ocr/manga_ocr_decoder_fp32.onnx": 117438785,
+        "manga_ocr/manga_ocr_decoder_q8.onnx": 44979442,
+        "manga_ocr/manga_ocr_encoder_fp32.onnx": 343367630,
+        "manga_ocr/manga_ocr_encoder_q8.onnx": 87210628,
+        "ocr_report.json": 2009,
+        "ppocr/ch_PP-OCRv4_det_infer.onnx": 4745517,
+        "ppocr/ch_PP-OCRv4_rec_infer.onnx": 10857958,
+        "ppocr/ch_ppocr_mobile_v2.0_cls_infer.onnx": 585532,
+        "ppocr/ppocr_keys_v1.txt": 26250
+      },
+      "ppocr": {
+        "dict_entries": 6623,
+        "classes_match_dict": true,
+        "horizontal_cn_recall": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "manga_ocr": {
+        "vertical_japanese_recall": [
+          1.0
+        ],
+        "total_q8_mb": 126.07
+      }
+    },
+    "module6_matto21": {
+      "verified_flag": true,
+      "tarball": "exports_wave2/arcana_matto_v2_1.tar.gz",
+      "tarball_sha256": "5b4a44e884e94e2be7473cbdd974897cdcd789f254a04cf3814cf3bbdc40c81d",
+      "tarball_mb": 150.92,
+      "files": {
+        "arcana_matto_v2_1_fp32.onnx": 112666483,
+        "arcana_matto_v2_1_q8.onnx": 32192094,
+        "arcana_matto_v2_1_qdq.onnx": 29336234
+      },
+      "gates": {
+        "mb_le_45": true,
+        "conv_integer_zero": true,
+        "matmul_integer_zero": true,
+        "fp16_cast_zero": true,
+        "no_external_data": true,
+        "emb_sem_min_ge_0.99": true,
+        "emb_vis_min_ge_0.99": true
+      },
+      "parity_vs_fp32": {
+        "logits_d": {
+          "mean": 0.99992,
+          "min": 0.99976
+        },
+        "logits_j": {
+          "mean": 0.99994,
+          "min": 0.99985
+        },
+        "aes": {
+          "mean": 1.0,
+          "min": 1.0
+        },
+        "emb_sem": {
+          "mean": 0.99968,
+          "min": 0.99876
+        },
+        "emb_vis": {
+          "mean": 0.99954,
+          "min": 0.9976
+        },
+        "sp_64": {
+          "mean": 0.99934,
+          "min": 0.99831
+        }
+      }
+    }
+  },
+  "val_test_access_count": 0,
+  "val_test_guard": {
+    "violations": [],
+    "passed": true,
+    "method": "scans scripts/ for real opens/globs of the val_test split, excluding the guardian itself and BLOCKED/comment lines"
+  },
+  "notes": [
+    "P2 consistency root cause: dynamic quantisation turned all 80 backbone Convs into ConvInteger (p2_export.json), which the earlier summary mis-recorded as 0.",
+    "P2 emb/sp heads had never been trained (still kaiming-initialised); they were trained against cache/global_embs.npz, never by re-running FG-CLIP2.",
+    "sp_64 has no teacher in the cached feature set and remains structural only."
+  ]
+}

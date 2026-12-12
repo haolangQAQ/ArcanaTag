@@ -1,0 +1,138 @@
+{
+  "vocab_size": 40000,
+  "unk_id": 3,
+  "probes": [
+    {
+      "label": "zh_probe",
+      "n": 32,
+      "unk_rate": 0.0,
+      "tokens_per_char": 1.329,
+      "worst": [
+        {
+          "text": "剑",
+          "tok_per_char": 2.0,
+          "unk": 0
+        },
+        {
+          "text": "黑发",
+          "tok_per_char": 1.5,
+          "unk": 0
+        },
+        {
+          "text": "雨天",
+          "tok_per_char": 1.5,
+          "unk": 0
+        },
+        {
+          "text": "长发",
+          "tok_per_char": 1.5,
+          "unk": 0
+        },
+        {
+          "text": "辫子",
+          "tok_per_char": 1.5,
+          "unk": 0
+        }
+      ]
+    },
+    {
+      "label": "ja_probe",
+      "n": 32,
+      "unk_rate": 0.0101,
+      "tokens_per_char": 1.112,
+      "worst": [
+        {
+          "text": "兎",
+          "tok_per_char": 2.0,
+          "unk": 1
+        },
+        {
+          "text": "花",
+          "tok_per_char": 2.0,
+          "unk": 0
+        },
+        {
+          "text": "翼",
+          "tok_per_char": 2.0,
+          "unk": 0
+        },
+        {
+          "text": "狐",
+          "tok_per_char": 2.0,
+          "unk": 0
+        },
+        {
+          "text": "桜",
+          "tok_per_char": 2.0,
+          "unk": 0
+        }
+      ]
+    },
+    {
+      "label": "zh_corpus",
+      "n": 4000,
+      "unk_rate": 0.00068,
+      "tokens_per_char": 1.029,
+      "worst": [
+        {
+          "text": "水蜜桃 🍎",
+          "tok_per_char": 1.5,
+          "unk": 0
+        },
+        {
+          "text": "樱花图 树下花 🌸",
+          "tok_per_char": 1.43,
+          "unk": 0
+        },
+        {
+          "text": "龙女插画 🐉",
+          "tok_per_char": 1.4,
+          "unk": 1
+        },
+        {
+          "text": "茶壶插画 🍵",
+          "tok_per_char": 1.4,
+          "unk": 1
+        },
+        {
+          "text": "空杯喝水 🍸",
+          "tok_per_char": 1.4,
+          "unk": 1
+        }
+      ]
+    },
+    {
+      "label": "ja_corpus",
+      "n": 4000,
+      "unk_rate": 5e-05,
+      "tokens_per_char": 0.798,
+      "worst": [
+        {
+          "text": "蛙 🐸",
+          "tok_per_char": 2.0,
+          "unk": 0
+        },
+        {
+          "text": "靴 ボウ",
+          "tok_per_char": 1.67,
+          "unk": 0
+        },
+        {
+          "text": "流星 🌟",
+          "tok_per_char": 1.67,
+          "unk": 0
+        },
+        {
+          "text": "中指 👿",
+          "tok_per_char": 1.67,
+          "unk": 0
+        },
+        {
+          "text": "心 手 ダイ",
+          "tok_per_char": 1.5,
+          "unk": 0
+        }
+      ]
+    }
+  ]
+}

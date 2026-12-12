@@ -1,0 +1,114 @@
+{
+  "module": "arcana_ocr",
+  "part": "dictionary_and_standalone_rec_decoding",
+  "rec_model": {
+    "input": [
+      "p2o.DynamicDimension.0",
+      3,
+      "?",
+      "p2o.DynamicDimension.1"
+    ],
+    "output": [
+      "p2o.DynamicDimension.2",
+      "p2o.DynamicDimension.3",
+      6625
+    ],
+    "logits_shape": [
+      1,
+      40,
+      6625
+    ],
+    "time_steps": 40,
+    "num_classes": 6625,
+    "dict_entries": 6623,
+    "charset_len": 6625,
+    "classes_match_dict": true,
+    "dict_sha256": "a1c84d9bdb9ab29043c58896224d32941783eb821629618416dcb08f12886492"
+  },
+  "end_to_end": [
+    {
+      "image": "cn_horizontal",
+      "truth": "今天天气真好我们一起去公园吧",
+      "crops": [
+        {
+          "rapid_text": "今天天气真好",
+          "standalone_text": "今天天气真好",
+          "conf": 0.9975,
+          "exact_match": true,
+          "crop_size": [
+            322,
+            63
+          ]
+        },
+        {
+          "rapid_text": "我们一起去公园吧",
+          "standalone_text": "我们一起去公园吧",
+          "conf": 0.9984,
+          "exact_match": true,
+          "crop_size": [
+            427,
+            62
+          ]
+        }
+      ],
+      "standalone_joined": "今天天气真好我们一起去公园吧",
+      "n_boxes": 2,
+      "char_recall": 1.0,
+      "rapid_recall": 1.0,
+      "exact_agreement": true
+    },
+    {
+      "image": "manga_outlined",
+      "truth": "我绝对不会认输",
+      "crops": [
+        {
+          "rapid_text": "我绝对不会认输",
+          "standalone_text": "我绝对不会认输",
+          "conf": 0.9953,
+          "exact_match": true,
+          "crop_size": [
+            416,
+            81
+          ]
+        }
+      ],
+      "standalone_joined": "我绝对不会认输",
+      "n_boxes": 1,
+      "char_recall": 1.0,
+      "rapid_recall": 1.0,
+      "exact_agreement": true
+    },
+    {
+      "image": "cn_large",
+      "truth": "漫画翻译测试",
+      "crops": [
+        {
+          "rapid_text": "漫画翻译测试",
+          "standalone_text": "漫画翻译测试",
+          "conf": 0.9922,
+          "exact_match": true,
+          "crop_size": [
+            412,
+            90
+          ]
+        }
+      ],
+      "standalone_joined": "漫画翻译测试",
+      "n_boxes": 1,
+      "char_recall": 1.0,
+      "rapid_recall": 1.0,
+      "exact_agreement": true
+    },
+    {
+      "image": "jp_vertical",
+      "truth": "おはようございます",
+      "crops": [],
+      "standalone_joined": "",
+      "n_boxes": 0,
+      "char_recall": 0.0,
+      "rapid_recall": 0.0,
+      "exact_agreement": false
+    }
+  ],
+  "standalone_matches_rapidocr": true
+}

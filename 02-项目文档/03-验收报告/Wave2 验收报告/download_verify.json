@@ -1,0 +1,125 @@
+[
+  {
+    "file": "C:\\Users\\chx27\\Desktop\\pictag\\arcana_wave2_release\\arcana_text_plus.tar.gz",
+    "bytes": 199770054,
+    "sha256": "b6a4758a0c3c54acf8a982870ee57a64dddc8229aff22d3947f79a63aaeaa570",
+    "expected": "b6a4758a0c3c54acf8a982870ee57a64dddc8229aff22d3947f79a63aaeaa570",
+    "status": "OK"
+  },
+  {
+    "file": "C:\\Users\\chx27\\Desktop\\pictag\\arcana_wave2_release\\arcana_matto_v2.tar.gz",
+    "bytes": 426048035,
+    "sha256": "0a1ad8d1c9cf507ad8c222a43f0beebaa7c5517b57e7c0d9dcf1d2aa685f543f",
+    "expected": "0a1ad8d1c9cf507ad8c222a43f0beebaa7c5517b57e7c0d9dcf1d2aa685f543f",
+    "status": "OK"
+  },
+  {
+    "file": "C:\\Users\\chx27\\Desktop\\pictag\\arcana_wave2_release\\arcana_mondo_v2.tar.gz",
+    "bytes": 1395162034,
+    "sha256": "861a69b04c6b735d8ee685b61e048fad55d4f383047ad17309a7ebe5fea22715",
+    "expected": "861a69b04c6b735d8ee685b61e048fad55d4f383047ad17309a7ebe5fea22715",
+    "status": "OK"
+  },
+  {
+    "file": "C:\\Users\\chx27\\Desktop\\pictag\\arcana_wave2_release\\arcana_ocr.tar.gz",
+    "bytes": 563361518,
+    "sha256": "27988fa19d7ccacc3f2321df0e4ef50da67996ecf4ab9ce2bc81131092bcea6e",
+    "expected": "27988fa19d7ccacc3f2321df0e4ef50da67996ecf4ab9ce2bc81131092bcea6e",
+    "status": "OK"
+  },
+  {
+    "file": "C:\\Users\\chx27\\Desktop\\pictag\\arcana_wave2_release\\arcana_matto_v2_1.tar.gz",
+    "bytes": 158251182,
+    "sha256": "5b4a44e884e94e2be7473cbdd974897cdcd789f254a04cf3814cf3bbdc40c81d",
+    "expected": "5b4a44e884e94e2be7473cbdd974897cdcd789f254a04cf3814cf3bbdc40c81d",
+    "status": "OK"
+  },
+  {
+    "file": "C:\\Users\\chx27\\Desktop\\pictag\\arcana_wave2_release\\reports\\m1_vocab_check.json",
+    "bytes": 2658,
+    "sha256": "fe5082a0e029fc1c806a9c0bbcb7407b5f7073f31dc5bf8fba889a07b3f7e74f",
+    "expected": null,
+    "status": "OK"
+  },
+  {
+    "file": "C:\\Users\\chx27\\Desktop\\pictag\\arcana_wave2_release\\reports\\text_export_plus.json",
+    "status": "MISSING"
+  },
+  {
+    "file": "C:\\Users\\chx27\\Desktop\\pictag\\arcana_wave2_release\\reports\\cross_modal_text_plus.json",
+    "bytes": 679,
+    "sha256": "e71106d95926d13554fbcbb052481460192b49504f0311c27c5f569d02972b89",
+    "expected": null,
+    "status": "OK"
+  },
+  {
+    "file": "C:\\Users\\chx27\\Desktop\\pictag\\arcana_wave2_release\\reports\\p2_biz_eval.json",
+    "bytes": 10183,
+    "sha256": "fe4afecbea3d4c417050f30cfdf26e560c7aef67f63af6797e433ed83eed6063",
+    "expected": null,
+    "status": "OK"
+  },
+  {
+    "file": "C:\\Users\\chx27\\Desktop\\pictag\\arcana_wave2_release\\reports\\p3a_q8.json",
+    "bytes": 1634,
+    "sha256": "56525c17cbbd50a8740d16f5ab14e359b504a6a97adaa37aefce56010be624f4",
+    "expected": null,
+    "status": "OK"
+  },
+  {
+    "file": "C:\\Users\\chx27\\Desktop\\pictag\\arcana_wave2_release\\reports\\p3a_512_train.json",
+    "bytes": 684,
+    "sha256": "ba6dadc943f2215e017f27c73144d0588a929161172e06e2b725c546157d6607",
+    "expected": null,
+    "status": "OK"
+  },
+  {
+    "file": "C:\\Users\\chx27\\Desktop\\pictag\\arcana_wave2_release\\reports\\matto21_q8.json",
+    "bytes": 1104,
+    "sha256": "7e6d037ec5916f7f32d65ed724771a6065fa0ec4ed657cd7ef60bc6bc0d3027d",
+    "expected": null,
+    "status": "OK"
+  },
+  {
+    "file": "C:\\Users\\chx27\\Desktop\\pictag\\arcana_wave2_release\\reports\\matto21_qdq.json",
+    "bytes": 947,
+    "sha256": "e367d4d8ff29bd696c9ca02ec0cdf3ed7299a7ae9f39452ee74922f923cf9646",
+    "expected": null,
+    "status": "OK"
+  },
+  {
+    "file": "C:\\Users\\chx27\\Desktop\\pictag\\arcana_wave2_release\\reports\\matto21_biz_eval.json",
+    "bytes": 5331,
+    "sha256": "ba9d4c6e7976c003865aca67b0befd5699e101243ed1d2f8ad80599667693ec5",
+    "expected": null,
+    "status": "OK"
+  },
+  {
+    "file": "C:\\Users\\chx27\\Desktop\\pictag\\arcana_wave2_release\\reports\\ocr_ppocr_verify.json",
+    "bytes": 2705,
+    "sha256": "fd62ca3472a030390566bed502a7ca0bc3cea755c81dd933dbe05cd5a061e15c",
+    "expected": null,
+    "status": "OK"
+  },
+  {
+    "file": "C:\\Users\\chx27\\Desktop\\pictag\\arcana_wave2_release\\reports\\ocr_manga.json",
+    "bytes": 1876,
+    "sha256": "42fda32f5740a6d2f200f629c69336dd0459cbdf2f049cfa36d8f8b298a599ea",
+    "expected": null,
+    "status": "OK"
+  },
+  {
+    "file": "C:\\Users\\chx27\\Desktop\\pictag\\arcana_wave2_release\\reports\\v1_probe.json",
+    "bytes": 1111,
+    "sha256": "0b9f6026917acb513e2ad18fa5b43d43dc0da40a1c97cbf5c6f592f7492a86fb",
+    "expected": null,
+    "status": "OK"
+  },
+  {
+    "file": "C:\\Users\\chx27\\Desktop\\pictag\\arcana_wave2_release\\reports\\m6_teacher_cache.json",
+    "bytes": 505,
+    "sha256": "60e0d6a012e4989f6990a94ff263ef1cc8dc0ee1e8b899dbbd56bc1217c51979",
+    "expected": null,
+    "status": "OK"
+  }
+]
