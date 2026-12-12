@@ -548,16 +548,12 @@ internal class SpatialMeshGlView(context: Context) : GLSurfaceView(context) {
     var onGlFailure: (() -> Unit)? = null
 
     init {
+        // 用 GLSurfaceView 默认的 RGB_888 配置：自定义 RGBA8888 在部分 OEM 上
+        // 会抛「No config chosen」并直接崩掉 GL 线程。
         setEGLContextClientVersion(2)
-        try {
-            setEGLConfigChooser(8, 8, 8, 8, 16, 0)
-        } catch (e: Throwable) {
-            AppLogger.w("Spatial3D", "EGL 配置失败：${e.message}")
-        }
         meshRenderer.onFailure = { onGlFailure?.invoke() }
         setRenderer(meshRenderer)
         renderMode = RENDERMODE_WHEN_DIRTY
-        setZOrderOnTop(false)
     }
 
     fun submit(image: Bitmap, depth: SpatialDepthField, config: SpatialRenderConfig) {
@@ -622,15 +618,24 @@ fun SpatialImageView(
         } else {
             AndroidView(
                 factory = { ctx ->
-                    SpatialMeshGlView(ctx).also { view ->
-                        view.onGlFailure = { glFailed = true }
-                        glView = view
+                    try {
+                        SpatialMeshGlView(ctx).also { view ->
+                            view.onGlFailure = { glFailed = true }
+                            glView = view
+                        }
+                    } catch (e: Throwable) {
+                        // 连 GLSurfaceView 都建不起来（极老驱动 / 无 GL 上下文）→ 直接回退平面图。
+                        AppLogger.e("Spatial3D", "GLSurfaceView 创建失败，回退原图", e)
+                        glFailed = true
+                        android.view.View(ctx)
                     }
                 },
-                update = { view -> view.submit(androidImage, depthField, config) },
+                update = { view ->
+                    (view as? SpatialMeshGlView)?.submit(androidImage, depthField, config)
+                },
                 onRelease = { view ->
                     if (glView === view) glView = null
-                    runCatching { view.onPause() }
+                    (view as? SpatialMeshGlView)?.let { runCatching { it.onPause() } }
                 },
                 modifier = Modifier.fillMaxSize(),
             )
