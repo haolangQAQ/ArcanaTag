@@ -1,6 +1,29 @@
 # 图库整理 Android（PicTag）
 
-当前源码：`versionName 1.0.9` / `versionCode 109`（APK 输出为 `PicTag-v1.0.9.apk`；不可调试的 release 包，零联网权限，arm64-v8a，16 KB 对齐，Room v7，使用 WD14 ViT v3 + NudeNet 640m）
+当前源码：`versionName 1.2.9` / `versionCode 129`（`compileSdk 35` / `minSdk 29` / `targetSdk 35`，仅 `arm64-v8a`，Room **v13**，视觉主干 `student_v3_2_2_q8`）
+
+> 版本号策略：v1.3.0 修复轮**不递增** `versionCode/versionName`（终版修复提纲 13.4），待 Wave2 新模型（Arcana-Matto v2.1 / Arcana-Mago / PP-OCRv4 / Marqo NSFW）接入并完成质量验收后统一升版发版。
+
+## v1.2.9 基线加固（打标会话、查重证据、套图分层、schema v13）
+
+本轮只做缺陷修复与安全止血，不更换模型、词表和向量空间。按终版修复提纲的工作包：
+
+- **WP1 打标会话状态机**：`TaggingSession` + `TaggingSessionController` 单一所有权；阶段 `Idle → Preparing → Running ↔ Paused → Cancelling → Draining → 终态`，原生资源状态独立为 `TaggingWorkerState`（含 `RESOURCE_STUCK`）。取消不再被误记为失败，停止后不再有旧批次续跑。
+- **WP1 进度口径**：导入会话「发现阶段」为不确定进度（`fraction = null`），冻结分母后才给确定进度；`fraction = (已完成 + 当前张权重) / 冻结总数`，单调不回退。HUD/通知不再展示单图文件名与单图阶段。
+- **WP2 原生资源与位图**：`StudentHeads` 改为单次推理返回值（去掉 3 个 `@Volatile` 共享字段的串图风险）；`inFlightInferenceCount()` 用于资源终态判定；`scaleDown` 非破坏性、`compressThumbWebp` 不再隐式 recycle。
+- **WP3 查重证据分离**：`BYTE_IDENTICAL` / `NORMALIZED_PIXEL_IDENTICAL` / `VISUAL_NEAR` 三类证据，**只有前两类可清理**且默认进回收站；近似组只提供预览/对比/建夹。新增全分辨率规范化像素哈希（EXIF 归一、ARGB 行带 SHA-256、算法 ID/版本化、动图/视频标记不支持）。
+- **WP4 套图分层**：原始检测缓存（媒体/标签/特征/算法版本）与 UI 投影（相册、忽略、增量）分离；稳定组身份 `stableGroupKey` + `memberSetHash`；取消「超过 60 组静默丢弃」与「覆盖率 ≥80% 跳过」；徽标改为观察持久化计数。
+- **WP5 schema v13**：唯一一条 `12 → 13` 迁移（像素哈希六列 + 两个索引、`series_groups` 稳定身份四列、JTP 阶段位修复）。
+- **WP6 耐久性与隐私**：导入主文件/缩略图改为 `.part` + `ATOMIC_MOVE` 原子写入，孤儿文件隔离到 `orphan_quarantine/`（不删除）；日志线程安全 + 默认脱敏（文件名/URI/哈希全文），外部镜像默认关闭；标签 SQL 分块（>999 变量保护）；归档密码最少 8 位且界面与后端同一份强度规则。
+- **测试**：`app/src/test` 由 33 个测试类扩到 **38 个、284 例全绿**，新增会话状态机、像素哈希、查重证据、`12→13` 迁移、日志隐私五组用例。详见 `docs/测试与环境说明.md`。
+
+## 升级说明（v1.2.9 / Room v13）
+
+- 升级路径：`1 → 2 → … → 12 → 13` 全链路保留，Room 会一次升到当前版本，缺任何一环都会直接失败（迁移测试覆盖 3/4/5/6/7/8/9/10/12 起点）。
+- `12 → 13` 只做增量：新增 `media.pixelHash*` 六列（旧行默认「待计算」）与索引、`series_groups` 四个身份列与索引、并只清 `media_ai_features.stageMask` 的 JTP 两位（4 / 16），其他阶段位与业务数据不变。
+- 像素哈希需回填：进入「重复与近似整理」可查看回填进度并随时停止；未回填的条目不参与精确像素重复组，也不影响既有标签与相册。
+- **降级不可行**：Room v13 数据库不能被旧 APK 直接读取，回退需先导出迁移包再重装。
+- 签名与升级演练属发布轮事项，本轮未改动 `signingConfig`。
 
 ## v1.0.9 更新重点（大库低剩余空间多维解决方案、零等待流式加密视频、指纹解锁、拖选与排版打磨）
 
@@ -106,12 +129,23 @@
 
 ## 构建与单元测试
 
-在 `PicTagAndroid` 下：
+> **路径含中文时必须加两个参数**，否则测试进程 classpath 会因编码不匹配而全部 `ClassNotFoundException`。原因与排查过程见 `docs/测试与环境说明.md`。
 
-```bat
-set JAVA_HOME=C:\Users\chx27\Desktop\pictag\PicTagAndroid\tools\jdk17\jdk-17.0.2
-set ANDROID_HOME=C:\Users\chx27\Desktop\pictag\PicTagAndroid\tools\android-sdk
-tools\gradle\gradle-8.10.2\bin\gradle.bat -p C:\Users\chx27\Desktop\pictag\PicTagAndroid :app:testReleaseUnitTest :app:assembleRelease --offline
+```bash
+export JAVA_HOME="C:/Users/chx27/WorkBuddy AI/2026-12-10-20-03-25/tools/jdk/jdk-17.0.21.1+2"
+GRADLE="C:/Users/chx27/WorkBuddy AI/2026-12-10-20-03-25/tools/gradle/gradle-8.10.2/bin/gradle"
+
+# 单元测试（284 例）
+"$GRADLE" testDebugUnitTest \
+  -Pandroid.overridePathCheck=true \
+  -Dorg.gradle.jvmargs="-Dfile.encoding=GBK -Xmx2g"
+
+# 打包
+"$GRADLE" assembleDebug \
+  -Pandroid.overridePathCheck=true \
+  -Dorg.gradle.jvmargs="-Dfile.encoding=GBK -Xmx2g"
 ```
 
-产物：`app/build/outputs/apk/release/app-release.apk`（自 v1.0.4 起已全面转为纯单机零联网架构，不再包含 Wi-Fi 同步服务或网络权限）
+- 产物：`app/build/outputs/apk/debug/app-debug.apk`（仅 `arm64-v8a`）。
+- 真机验收见 `docs/真机验收清单.md`；**不要**在没有明确授权时运行 `connectedDebugAndroidTest`（会触碰真机用户数据）。
+- 自 v1.0.4 起为纯单机零联网架构，不包含 Wi-Fi 同步服务或网络权限。
