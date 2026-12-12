@@ -154,6 +154,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pictag.app.data.ImageTranslation
 import com.pictag.app.data.ImageTranslator
+import com.pictag.app.data.MangaGgufTranslator
 import com.pictag.app.GalleryViewModel
 import com.pictag.app.TransferUiState
 import com.pictag.app.data.Album
@@ -209,8 +210,6 @@ internal fun ViewerOverlay(
     onJumpToAlbum: (Long) -> Unit = {},
     onOpenSeriesForMedia: (Long) -> Unit = {},
     albumContext: Album? = null,
-    gyro3dEnabled: Boolean = true,
-    onGyro3dEnabledChange: (Boolean) -> Unit = {},
 ) {
     if (viewerIds.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize().background(Color.Black))
@@ -223,9 +222,25 @@ internal fun ViewerOverlay(
     val spatialEnabledIds = remember { mutableStateListOf<Long>() }
     var spatialBusy by remember { mutableStateOf(false) }
     var spatialBusyId by remember { mutableStateOf<Long?>(null) }
+    // 离开看图页才复位（翻页时保持，避免连续看多张 3D 图被打断）：
+    // 清空开关集合 + 释放全部深度位图，回到图库时不留任何 3D 状态。
+    DisposableEffect(Unit) {
+        onDispose {
+            spatialEnabledIds.clear()
+            spatialController.releaseAll()
+        }
+    }
     // ── 第 6 批：离线图片翻译 ────────────────────────────────────────
     val translations = remember { mutableStateMapOf<Long, ImageTranslation>() }
     var translationBusyIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    // GGUF 未安装的非阻塞提示：每张图只提示一次，不弹 Toast、不阻断翻译。
+    var ggufHintIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var ggufHintVisibleId by remember { mutableStateOf<Long?>(null) }
+    LaunchedEffect(ggufHintVisibleId) {
+        val id = ggufHintVisibleId ?: return@LaunchedEffect
+        kotlinx.coroutines.delay(4_000)
+        if (ggufHintVisibleId == id) ggufHintVisibleId = null
+    }
 
     val imageOnlyIds by produceState(initialValue = viewerIds, viewerIds) {
         value = viewModel.filterImageIds(viewerIds)
@@ -671,8 +686,9 @@ internal fun ViewerOverlay(
                         },
                         overrideBitmap = overrideOriginal ?: if (diffLockActive) diffBitmapCache[pageId] else null,
                         mangaRtlEdges = readMode == "manga_rtl" && !diffLockActive,
-                        gyro3dEnabled = gyro3dEnabled,
-                        spatialEnabled = spatialEnabledIds.contains(pageId) && gyro3dEnabled,
+                        // 3D（深度网格 + 陀螺仪视差）只有顶部按钮这一个开关：
+                        // 未开启时画面必须是完全静止的原图（不倾斜、不位移）。
+                        spatialEnabled = spatialEnabledIds.contains(pageId),
                         translation = translations[pageId],
                         depthBitmap = spatialController.depthBitmap(pageId),
                         onEdgePrev = {
@@ -723,6 +739,20 @@ internal fun ViewerOverlay(
                     )
                 }
             }
+        }
+
+        // ── 翻译：轻量引擎提示（GGUF 未安装，每张图一次，非阻塞） ────────
+        AnimatedVisibility(
+            visible = ggufHintVisibleId != null,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(180)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 96.dp, start = 24.dp, end = 24.dp),
+        ) {
+            TranslationHintPill(
+                text = "当前使用轻量翻译引擎，安装漫画翻译模型可显著提升质量",
+            )
         }
 
         AnimatedVisibility(
@@ -877,6 +907,14 @@ internal fun ViewerOverlay(
                                             Toast.makeText(context, "已关闭翻译", Toast.LENGTH_SHORT).show()
                                             return@IconButton
                                         }
+                                        // 外置 GGUF 未安装 → 只提示一次「当前在用轻量引擎」，
+                                        // 不弹 Toast、不阻断翻译（静默回落 ONNX Marian）。
+                                        if (id !in ggufHintIds) {
+                                            ggufHintIds = ggufHintIds + id
+                                            if (!MangaGgufTranslator.isInstalled(context)) {
+                                                ggufHintVisibleId = id
+                                            }
+                                        }
                                         translationBusyIds = translationBusyIds + id
                                         viewerScope.launch {
                                             val bmp = viewModel.loadFullImage(item.entity, maxSize = 1280)
@@ -926,14 +964,6 @@ internal fun ViewerOverlay(
                                             spatialEnabledIds.remove(mediaId)
                                             Toast.makeText(context, "已关闭 3D 空间", Toast.LENGTH_SHORT).show()
                                         } else {
-                                            if (!gyro3dEnabled) {
-                                                Toast.makeText(
-                                                    context,
-                                                    "请先在设置中开启「图片 3D 空间效果」",
-                                                    Toast.LENGTH_SHORT,
-                                                ).show()
-                                                return@IconButton
-                                            }
                                             spatialEnabledIds.add(mediaId)
                                             if (!spatialController.isReady(mediaId)) {
                                                 // 只在用户主动开启时触发深度推理
@@ -2244,7 +2274,6 @@ internal fun ViewerPage(
     onLockedTransformChange: (Float, Offset) -> Unit = { _, _ -> },
     overrideBitmap: Bitmap? = null,
     mangaRtlEdges: Boolean = false,
-    gyro3dEnabled: Boolean = true,
     spatialEnabled: Boolean = false,
     depthBitmap: android.graphics.Bitmap? = null,
     translation: ImageTranslation? = null,
@@ -2281,7 +2310,6 @@ internal fun ViewerPage(
             onLockedTransformChange = onLockedTransformChange,
             overrideBitmap = overrideBitmap,
             mangaRtlEdges = mangaRtlEdges,
-            gyro3dEnabled = gyro3dEnabled,
             spatialEnabled = spatialEnabled,
             depthBitmap = depthBitmap,
             translation = translation,
@@ -2433,7 +2461,6 @@ internal fun ImageViewerPage(
     onLockedTransformChange: (Float, Offset) -> Unit = { _, _ -> },
     overrideBitmap: Bitmap? = null,
     mangaRtlEdges: Boolean = false,
-    gyro3dEnabled: Boolean = true,
     spatialEnabled: Boolean = false,
     depthBitmap: Bitmap? = null,
     translation: ImageTranslation? = null,
@@ -2706,8 +2733,10 @@ internal fun ImageViewerPage(
         val activeGif = animatedDrawable
         val imageBitmap = remember(image) { image?.asImageBitmap() }
         val densityPx = LocalDensity.current.density
+        // 陀螺仪视差**只在 3D 空间开启时**才注册监听：默认视图必须完全静止，
+        // 关掉顶部「3D 空间」按钮即立刻注销传感器（省电、防发热）。
         val gyroTilt = rememberGyroParallax(
-            enabled = gyro3dEnabled && isCurrent && activeScale <= 1.05f && !lockedDiffActive,
+            enabled = spatialEnabled && isCurrent && activeScale <= 1.05f && !lockedDiffActive,
             resetKey = item.id,
         )
         val maxShiftPx = 12f * densityPx
@@ -2736,10 +2765,11 @@ internal fun ImageViewerPage(
                     .graphicsLayer {
                         scaleX = activeScale
                         scaleY = activeScale
-                        translationX = activeOffset.x + gyroTilt.shiftXFraction * maxShiftPx
-                        translationY = activeOffset.y + gyroTilt.shiftYFraction * maxShiftPx
-                        rotationX = gyroTilt.rotationX
-                        rotationY = gyroTilt.rotationY
+                        // 未开启 3D 时位移/旋转一律为 0：默认视图是静止原图。
+                        translationX = activeOffset.x + if (spatialEnabled) gyroTilt.shiftXFraction * maxShiftPx else 0f
+                        translationY = activeOffset.y + if (spatialEnabled) gyroTilt.shiftYFraction * maxShiftPx else 0f
+                        rotationX = if (spatialEnabled) gyroTilt.rotationX else 0f
+                        rotationY = if (spatialEnabled) gyroTilt.rotationY else 0f
                         cameraDistance = 18f * densityPx
                     },
             )
@@ -2789,10 +2819,12 @@ internal fun ImageViewerPage(
                         .graphicsLayer {
                             scaleX = activeScale
                             scaleY = activeScale
-                            translationX = activeOffset.x + gyroTilt.shiftXFraction * maxShiftPx
-                            translationY = activeOffset.y + gyroTilt.shiftYFraction * maxShiftPx
-                            rotationX = gyroTilt.rotationX
-                            rotationY = gyroTilt.rotationY
+                            // 未开启 3D（含深度图尚未就绪、已放大、差分锁定）时：
+                            // 不倾斜、不位移，画面是静止原图。
+                            translationX = activeOffset.x + if (spatialEnabled) gyroTilt.shiftXFraction * maxShiftPx else 0f
+                            translationY = activeOffset.y + if (spatialEnabled) gyroTilt.shiftYFraction * maxShiftPx else 0f
+                            rotationX = if (spatialEnabled) gyroTilt.rotationX else 0f
+                            rotationY = if (spatialEnabled) gyroTilt.rotationY else 0f
                             cameraDistance = 18f * densityPx
                         },
                 )

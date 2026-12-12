@@ -39,6 +39,8 @@ data class TranslatedBlock(
      * 才退到纯黑/纯白里对比度更高的那个。
      */
     val textColor: Int = 0,
+    /** 原文是否经过外置 manga-ocr 精修（诊断与测试断言用；坐标不变）。 */
+    val refined: Boolean = false,
 )
 
 /** 单张图的翻译结果。 */
@@ -72,8 +74,10 @@ object ImageTranslator {
      *     旧缓存里的配色会明显违和，一并失效重算（只动 cacheDir，不动数据库）。
      * v4：长文本改为**按句切分翻译**（修复整段 400 字被复读/截断），
      *     旧缓存里的整段译文本身是坏结果，必须失效重算。
+     * v5：气泡合并改为两级聚类 + 噪声清洗 + 可选 manga-ocr 精修，
+     *     同一张图的**分块与原文**都可能变，旧缓存必须整体失效。
      */
-    const val CACHE_VERSION = 4
+    const val CACHE_VERSION = 5
 
     /** 送进 GGUF 的上下文最多几条（与 p3b 契约 `takeLast(2)` 对齐）。 */
     private const val CONTEXT_LINES = 2
@@ -245,70 +249,191 @@ object ImageTranslator {
     data class OcrLine(
         val text: String,
         val box: Rect,
+        /**
+         * 这块里含几行 OCR 行（合并后会累加）。
+         *
+         * 必须有它：「框高 ≤ 6 行」的闸门如果拿**合并后**的框高去比，
+         * 阈值会跟着框一起长大（自己比自己恒真），18 行整栏就会被焊成一个大框。
+         */
+        val lineCount: Int = 1,
     )
 
+    /** 单行高度（合并块按行数摊平），用于「行距 / 框高」闸门。 */
+    private fun OcrLine.singleLineHeight(): Int =
+        (box.height() / lineCount.coerceAtLeast(1)).coerceAtLeast(1)
+
     /**
-     * 把同一气泡内的多行合并成整句。
+     * 把同一气泡内的多行合并成整句。**两级聚类**：
      *
-     * 规则：
-     * - 竖排（行高远大于行宽、且相邻行水平间距小）→ 从**右到左**拼接；
-     * - 横排（相邻行垂直间距小、水平重叠）→ 从**上到下**拼接；
-     * - 距离超过「行高 × 0.9」或「行宽 × 1.2」视为不同气泡，不合并；
-     * - 合并后的文本超过 [MAX_MERGED_CHARS] 字或框高超过 6 行 → 停止合并。
+     * 1. **先聚气泡**：按几何邻近把 OCR 行并查集分成「气泡」候选组——
+     *    跨气泡的行（相邻气泡、旁白栏、标题字）在这一步就被切开，
+     *    不会像旧实现那样靠单层贪心 `indexOfFirst { canMerge }` 一路焊死成整栏；
+     * 2. **再聚段落**：组内仍用原来的四道闸门（字数 / 行距 0.9× / 水平重叠 50% / 框高 ≤6 行）
+     *    逐条合并，闸门作为兜底保留——即使聚类把两个气泡误并，闸门也会在超限处停手。
      *
-     * 后两条是实机问题的直接修复：旧阈值（行高 × 1.8、间距 0 重叠也算相邻）
-     * 会把右侧整栏旁白/说明文字**焊死成一个大框**，再整段喂给模型 → 复读与截断。
+     * 组内阅读顺序：
+     * - 竖排（列）→ 从**右到左**拼接；
+     * - 横排 → 从**上到下**拼接。
      *
      * 纯函数，便于单测（日漫竖排切碎了会翻译不通，这一步是质量关键）。
      */
     fun mergeBubbles(lines: List<OcrLine>): List<OcrLine> {
         if (lines.size <= 1) return lines
-        val remaining = lines.sortedBy { it.box.top }.toMutableList()
-        val merged = ArrayList<OcrLine>(lines.size)
-
-        while (remaining.isNotEmpty()) {
-            var current = remaining.removeAt(0)
-            var grew = true
-            while (grew) {
-                grew = false
-                val idx = remaining.indexOfFirst { other -> canMerge(current, other) }
-                if (idx >= 0) {
-                    val other = remaining.removeAt(idx)
-                    current = combine(current, other)
-                    grew = true
+        val groups = clusterBubbles(lines)
+        val merged = ArrayList<OcrLine>(groups.size)
+        for (group in groups) {
+            val remaining = group.sortedWith(
+                compareBy({ it.box.top }, { it.box.left }),
+            ).toMutableList()
+            while (remaining.isNotEmpty()) {
+                var current = remaining.removeAt(0)
+                var grew = true
+                while (grew) {
+                    grew = false
+                    val idx = remaining.indexOfFirst { other -> canMerge(current, other) }
+                    if (idx >= 0) {
+                        val other = remaining.removeAt(idx)
+                        current = combine(current, other, isVerticalPair(current, other))
+                        grew = true
+                    }
                 }
+                merged += current
             }
-            merged += current
         }
-        return merged
+        // 输出顺序回到「从上到下、从左到右」，便于上层按阅读顺序喂上下文
+        return merged.sortedWith(compareBy({ it.box.top }, { it.box.left }))
     }
 
     /** 单个气泡允许合并的最大字数；超过就当成「另一段」，交给按句切分处理。 */
     const val MAX_MERGED_CHARS = 160
 
+    /** 单个气泡允许合并的最大行数（整栏旁白必须被切开）。 */
+    const val MAX_MERGED_LINES = 6
+
+    /**
+     * 一级聚类：把 OCR 行按几何邻近分成气泡候选组（并查集）。
+     *
+     * 阈值比 [canMerge] 宽松（同气泡的行必须进同一组，否则二级合并没有机会），
+     * 但要求「同带 + 明显重叠」，避免把相邻气泡/相邻栏并进来。
+     */
+    fun clusterBubbles(lines: List<OcrLine>): List<List<OcrLine>> {
+        if (lines.isEmpty()) return emptyList()
+        val parent = IntArray(lines.size) { it }
+        fun find(x: Int): Int {
+            var i = x
+            while (parent[i] != i) {
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            }
+            return i
+        }
+        fun union(a: Int, b: Int) {
+            val ra = find(a)
+            val rb = find(b)
+            if (ra != rb) parent[rb] = ra
+        }
+        for (i in lines.indices) {
+            for (j in i + 1 until lines.size) {
+                if (sameBubble(lines[i], lines[j])) union(i, j)
+            }
+        }
+        val buckets = LinkedHashMap<Int, MutableList<OcrLine>>()
+        for (i in lines.indices) {
+            buckets.getOrPut(find(i)) { ArrayList() } += lines[i]
+        }
+        return buckets.values.toList()
+    }
+
+    /** 两个 OCR 行是否可能属于同一个气泡（一级聚类判据）。 */
+    private fun sameBubble(a: OcrLine, b: OcrLine): Boolean {
+        val aVertical = isVerticalBox(a.box)
+        val bVertical = isVerticalBox(b.box)
+        if (aVertical && bVertical) {
+            val hGap = horizontalGap(a.box, b.box)
+            val vOverlap = verticalOverlap(a.box, b.box)
+            val minH = minOf(a.box.height(), b.box.height()).coerceAtLeast(1)
+            val maxW = maxOf(a.box.width(), b.box.width()).coerceAtLeast(1)
+            return hGap <= maxW * 1.8f && vOverlap >= minH * 0.30f
+        }
+        if (!aVertical && !bVertical) {
+            val vGap = verticalGap(a.box, b.box)
+            val hOverlap = horizontalOverlap(a.box, b.box)
+            val minW = minOf(a.box.width(), b.box.width()).coerceAtLeast(1)
+            val maxH = maxOf(a.box.height(), b.box.height()).coerceAtLeast(1)
+            if (vGap <= maxH * 1.8f && hOverlap >= minW * 0.30f) return true
+            // 短竖排（高/宽比不足 2.2）横向并排：按列同气泡，否则会被拆成两段
+            return isVerticalPair(a, b)
+        }
+        // 横竖混排（气泡里夹一行短竖排 / 标题字）：必须真的贴在一起
+        val dx = horizontalGap(a.box, b.box).toFloat() /
+            maxOf(a.box.width(), b.box.width()).coerceAtLeast(1)
+        val dy = verticalGap(a.box, b.box).toFloat() /
+            maxOf(a.box.height(), b.box.height()).coerceAtLeast(1)
+        return dx <= 0.6f && dy <= 1.2f
+    }
+
+    /**
+     * 竖排判定（严格版，用于聚类与阅读顺序）：
+     * **列宽 < 行高 且 高度 > 2.2 × 宽度**。
+     *
+     * 旧判据 `height > width * 1.4` 会把「一行两三个字」的短句也当成竖排，
+     * 于是横向短句被从右往左拼、语序直接反了。
+     */
+    fun isVerticalBox(box: Rect): Boolean =
+        box.width() < box.height() && box.height() > box.width() * 2.2f
+
+    /**
+     * 这一对行是否该按竖排处理。
+     *
+     * 严格竖排（[isVerticalBox]）直接成立；**短竖排**（比值不足 2.2 但明显高于 1.4）
+     * 只有在「水平紧邻同带」时才按列处理——正是单列短竖排最容易误判的场景。
+     */
+    private fun isVerticalPair(a: OcrLine, b: OcrLine): Boolean {
+        if (isVerticalBox(a.box) && isVerticalBox(b.box)) return true
+        val aNarrow = a.box.height() > a.box.width() * 1.4f
+        val bNarrow = b.box.height() > b.box.width() * 1.4f
+        if (!aNarrow || !bNarrow) return false
+        val hGap = horizontalGap(a.box, b.box)
+        val vOverlap = verticalOverlap(a.box, b.box)
+        val minW = minOf(a.box.width(), b.box.width()).coerceAtLeast(1)
+        val minH = minOf(a.box.height(), b.box.height()).coerceAtLeast(1)
+        return hGap <= minW * 0.6f && vOverlap >= minH * 0.5f
+    }
+
+    private fun horizontalGap(a: Rect, b: Rect): Int =
+        if (b.left >= a.right) b.left - a.right else a.left - b.right
+
+    private fun verticalGap(a: Rect, b: Rect): Int =
+        if (b.top >= a.bottom) b.top - a.bottom else a.top - b.bottom
+
+    private fun horizontalOverlap(a: Rect, b: Rect): Int =
+        minOf(a.right, b.right) - maxOf(a.left, b.left)
+
+    private fun verticalOverlap(a: Rect, b: Rect): Int =
+        minOf(a.bottom, b.bottom) - maxOf(a.top, b.top)
+
     private fun canMerge(a: OcrLine, b: OcrLine): Boolean {
         if (a.text.length + b.text.length > MAX_MERGED_CHARS) return false
-        val aVertical = a.box.height() > a.box.width() * 1.4f
-        val bVertical = b.box.height() > b.box.width() * 1.4f
-        return if (aVertical && bVertical) {
+        if (a.lineCount + b.lineCount > MAX_MERGED_LINES) return false
+        return if (isVerticalPair(a, b)) {
             // 竖排：同一行带、水平相邻；列间距不超过列宽的 1.2 倍，且纵向明显重叠
-            val hGap = if (b.box.left >= a.box.right) b.box.left - a.box.right else a.box.left - b.box.right
-            val vOverlap = minOf(a.box.bottom, b.box.bottom) - maxOf(a.box.top, b.box.top)
+            val hGap = horizontalGap(a.box, b.box)
+            val vOverlap = verticalOverlap(a.box, b.box)
             val minH = minOf(a.box.height(), b.box.height()).coerceAtLeast(1)
             hGap <= minOf(a.box.width(), b.box.width()) * 1.2f && vOverlap >= minH * 0.5f
         } else {
             // 横排：垂直相邻、水平明显重叠（重叠不到一半 → 是另一栏/另一段）
-            val vGap = if (b.box.top >= a.box.bottom) b.box.top - a.box.bottom else a.box.top - b.box.bottom
-            val overlap = minOf(a.box.right, b.box.right) - maxOf(a.box.left, b.box.left)
+            val vGap = verticalGap(a.box, b.box)
+            val overlap = horizontalOverlap(a.box, b.box)
             val minW = minOf(a.box.width(), b.box.width()).coerceAtLeast(1)
-            val lineH = maxOf(a.box.height(), b.box.height()).coerceAtLeast(1)
+            // 行高按「单行」算，不能用合并后的框高（否则阈值跟着框长大，永不停手）
+            val lineH = maxOf(a.singleLineHeight(), b.singleLineHeight())
             val unionH = maxOf(a.box.bottom, b.box.bottom) - minOf(a.box.top, b.box.top)
-            vGap <= lineH * 0.9f && overlap >= minW * 0.5f && unionH <= lineH * 6
+            vGap <= lineH * 0.9f && overlap >= minW * 0.5f && unionH <= lineH * MAX_MERGED_LINES
         }
     }
 
-    private fun combine(a: OcrLine, b: OcrLine): OcrLine {
-        val vertical = a.box.height() > a.box.width() * 1.4f
+    private fun combine(a: OcrLine, b: OcrLine, vertical: Boolean): OcrLine {
         val box = Rect(
             minOf(a.box.left, b.box.left),
             minOf(a.box.top, b.box.top),
@@ -326,22 +451,70 @@ object ImageTranslator {
                 second.text.firstOrNull()?.let { it.isLetter() && it.code < 128 } == true
             if (needSpace) first.text + " " + second.text else first.text + second.text
         }
-        return OcrLine(text, box)
+        return OcrLine(text, box, a.lineCount + b.lineCount)
     }
 
     // ── OCR ────────────────────────────────────────────────────────────
 
-    /** 跑日语 + 英语两个 Bundled 识别器，取文本更多的那一路。 */
+    /**
+     * 跑日语识别器为主、英语识别器兜底。
+     *
+     * **不再无条件双跑**：日文页先只跑 JA，假名占比够就直接用（省一半 OCR 时间）；
+     * 假名占比过低说明 JA 把日文读成了拉丁乱码，这时才跑 EN 兜底，
+     * 并用「字符数明显更多」作为次级判据（[chooseOcrResult]）。
+     */
     suspend fun recognize(bitmap: Bitmap): List<OcrLine> {
         require(bitmap.config == Bitmap.Config.ARGB_8888 || bitmap.config == null) {
             "OCR 需要软件 ARGB_8888 位图"
         }
         val image = InputImage.fromBitmap(bitmap, 0)
-        val ja = recognizeWith(TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build()), image)
-        val en = recognizeWith(TextRecognition.getClient(TextRecognizerOptions.Builder().build()), image)
+        val ja = recognizeWith(
+            TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build()),
+            image,
+        )
+        if (ja.isNotEmpty() && kanaRatioOf(ja) >= KANA_RATIO_MIN) return ja
+        val en = recognizeWith(
+            TextRecognition.getClient(TextRecognizerOptions.Builder().build()),
+            image,
+        )
+        return chooseOcrResult(ja, en)
+    }
+
+    /** 假名占比下限：低于它认为 JA 识别器没读到日文（乱码/纯拉丁误读）。 */
+    const val KANA_RATIO_MIN = 0.08f
+
+    /** 一行结果里「假名 / 内容字符」的比例（纯函数，可单测）。 */
+    fun kanaRatioOf(lines: List<OcrLine>): Float {
+        var kana = 0
+        var content = 0
+        for (line in lines) {
+            for (ch in line.text) {
+                if (MangaOcrNoiseFilter.isKana(ch)) {
+                    kana++
+                    content++
+                } else if (ch.isLetterOrDigit()) {
+                    content++
+                }
+            }
+        }
+        if (content == 0) return 0f
+        return kana.toFloat() / content
+    }
+
+    /**
+     * 两路 OCR 结果择优（纯函数）。
+     *
+     * 1. 任一路为空 → 用另一路；
+     * 2. JA 假名占比达标 → 直接用 JA（日文页面这是唯一正确的一路）；
+     * 3. 否则比字符数：EN 明显更多（>1.15 倍）才换 EN，避免为几字符抖动来回跳。
+     */
+    fun chooseOcrResult(ja: List<OcrLine>, en: List<OcrLine>): List<OcrLine> {
+        if (ja.isEmpty()) return en
+        if (en.isEmpty()) return ja
+        if (kanaRatioOf(ja) >= KANA_RATIO_MIN) return ja
         val jaChars = ja.sumOf { it.text.length }
         val enChars = en.sumOf { it.text.length }
-        return if (jaChars >= enChars) ja else en
+        return if (enChars > jaChars * 1.15f) en else ja
     }
 
     private suspend fun recognizeWith(recognizer: TextRecognizer, image: InputImage): List<OcrLine> =
@@ -421,11 +594,26 @@ object ImageTranslator {
         }
         val merged = mergeBubbles(lines)
         val blocks = ArrayList<TranslatedBlock>(merged.size)
+        // 外置 manga-ocr 是否就绪（每张图只查一次，避免逐块 stat 文件）
+        val refinerReady = MangaOcrRefiner.isInstalled(context)
         // 同一张图内的前文（日文原文），最多 2 条，喂给 GGUF 解代词省略/指代
         val recentJa = ArrayDeque<String>(CONTEXT_LINES + 1)
-        for (line in merged) {
+        for (rawLine in merged) {
+            // ① 噪声清洗：删掉假名串里孤立的 `g`/`u`/`@`/`%`、压掉病态重复、丢弃纯符号行
+            val cleanedText = MangaOcrNoiseFilter.clean(rawLine.text)
+            if (cleanedText.isEmpty()) continue
+            var line = if (cleanedText == rawLine.text) rawLine else rawLine.copy(text = cleanedText)
             val lang = detectLang(line.text)
             if (lang == Lang.SKIP) continue
+            // ② 可选精修：只处理「小而有把握」的日文块；失败/未安装一律保留 ML Kit 结果
+            var refined = false
+            if (lang == Lang.JA && refinerReady && MangaOcrRefiner.shouldAttempt(line.text)) {
+                val better = MangaOcrRefiner.refine(context, bitmap, line.box, line.text)
+                if (!better.isNullOrBlank() && better != line.text) {
+                    line = line.copy(text = better)
+                    refined = true
+                }
+            }
             val translated = when (lang) {
                 // 长文本必须先按句切分再逐块翻译：整段一次喂给 0.6b/1.7b 会复读或截断。
                 Lang.JA -> translateJaLong(
@@ -455,6 +643,7 @@ object ImageTranslator {
                 backgroundColor = cover,
                 useLightText = luminanceOf(textColor) > 0.5f,
                 textColor = textColor,
+                refined = refined,
             )
         }
         saveCache(context, mediaId, blocks, bitmap.width, bitmap.height, started)
@@ -644,6 +833,7 @@ object ImageTranslator {
                         "tc",
                         if (o.optBoolean("light", false)) 0xFFFFFFFF.toInt() else 0xFF111111.toInt(),
                     ),
+                    refined = o.optBoolean("rf", false),
                 )
             }
             f.setLastModified(System.currentTimeMillis())
@@ -682,6 +872,7 @@ object ImageTranslator {
                         put("bg", blk.backgroundColor)
                         put("light", blk.useLightText)
                         put("tc", blk.textColor)
+                        put("rf", blk.refined)
                     }
                 )
             }

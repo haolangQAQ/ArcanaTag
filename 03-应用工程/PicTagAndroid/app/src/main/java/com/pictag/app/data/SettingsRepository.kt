@@ -55,7 +55,14 @@ data class AppSettings(
     val enableFurryJtp: Boolean = true,
     val onboardingCompleted: Boolean = false,
     val albumLayout: String = "grid",
-    val gyro3dEnabled: Boolean = true,
+    /**
+     * 旧版「图片 3D 空间效果」开关的持久化位。
+     *
+     * **已废弃**：3D 只由看图页顶部「3D 空间」按钮（`spatialEnabledIds`）控制，
+     * 陀螺仪视差并入同一开关，默认视图必须是完全静止的原图。
+     * 字段保留只为不改 DataStore schema（删 key 会触发迁移风险），任何 UI 都不再读写它。
+     */
+    val gyro3dEnabled: Boolean = false,
     val serialHighPrecision: Boolean = false,
     /**
      * 性能分级：`auto` / `low` / `mid` / `high`。
@@ -173,7 +180,9 @@ class SettingsRepository(private val context: Context) {
             enableFurryJtp = prefs[Keys.ENABLE_FURRY_JTP] ?: true,
             onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
             albumLayout = if (rawAlbumLayout in setOf("grid", "staggered", "list")) rawAlbumLayout else "grid",
-            gyro3dEnabled = prefs[Keys.GYRO_3D_ENABLED] ?: true,
+            // 「图片 3D 空间效果」已并入看图页顶部「3D 空间」按钮：key 从未写入过时按 false 处理
+            // （老用户遗留的 `true` 不再被任何渲染路径读取，见字段注释）。
+            gyro3dEnabled = prefs[Keys.GYRO_3D_ENABLED] ?: false,
             serialHighPrecision = prefs[Keys.SERIAL_HIGH_PRECISION] ?: false,
             performanceTier = PerformanceTier.fromKey(prefs[Keys.PERFORMANCE_TIER]).key,
             albumsMainLayout = if (rawAlbumsMainLayout in setOf("grid", "list")) rawAlbumsMainLayout else "grid",
@@ -218,6 +227,13 @@ class SettingsRepository(private val context: Context) {
         context.settingsDataStore.edit { it[Keys.SERIAL_HIGH_PRECISION] = enabled }
     }
 
+    /**
+     * 旧版「图片 3D 空间效果」写入入口。
+     *
+     * 已废弃：设置页开关已移除，3D（含陀螺仪视差）只由图页顶部按钮控制。
+     * 保留方法仅为兼容旧调用方与 DataStore 里的历史 key，新代码不得调用。
+     */
+    @Deprecated("3D 效果只看图页顶部按钮控制，请改用 spatialEnabledIds")
     suspend fun setGyro3dEnabled(enabled: Boolean) {
         context.settingsDataStore.edit { it[Keys.GYRO_3D_ENABLED] = enabled }
     }

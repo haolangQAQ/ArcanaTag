@@ -14,9 +14,9 @@ android {
         applicationId = "com.pictag.app"
         minSdk = 29
         targetSdk = 35
-        // 1.3.0 线的第二次构建（真机 4 项修复）；versionCode 递增保证可覆盖安装
-        versionCode = 131
-        versionName = "1.3.0"
+        // 1.3.1：3D 开关语义合并（默认静止）+ 翻译 OCR 链路（两级聚类/噪声清洗/manga-ocr 外置精修）
+        versionCode = 132
+        versionName = "1.3.1"
 
         ndk {
             // The tagging models and the user's device are 64-bit. Shipping

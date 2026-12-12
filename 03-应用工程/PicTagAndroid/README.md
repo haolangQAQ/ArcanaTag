@@ -1,9 +1,20 @@
 # 图库整理 Android（PicTag）
 
-当前源码：`versionName 1.3.0` / `versionCode 130`（`compileSdk 35` / `minSdk 29` / `targetSdk 35`，仅 `arm64-v8a`，Room **v13**，视觉主干 `student_v3_2_2_q8`）
+当前源码：`versionName 1.3.1` / `versionCode 132`（`compileSdk 35` / `minSdk 29` / `targetSdk 35`，仅 `arm64-v8a`，Room **v15**，视觉主干 `student_v3_2_2_q8`）
 
-> 版本号策略：v1.3.0 为 **Wave2 接入 + 漫画翻译 GGUF 收尾**版本，`versionCode 129 → 130`。
+> 版本号策略：v1.3.1 为 **P9 修复落地 + OCR 链路改造**版本，`versionCode 131 → 132`。
 > 签名沿用 debug 证书（与 1.2.9 正式包同一 SHA-256：`ea902a88…7f7f`），可直接覆盖安装，Room 迁移链与加密图库数据不受影响。
+
+## v1.3.1 五大问题落地（3D 开关合并、OCR 链路、翻译提示、合规补录）
+
+- **3D「默认全开且关不掉」根治**：陀螺仪视差不再有独立开关，**只看图页顶部「3D 空间」按钮**。未开启时平面图完全不倾斜/不位移（`translationX/Y`、`rotationX/Y` 全为 0），点开启才注册传感器并跑深度推理，再点立即注销；离开看图页清空开关集合并释放全部深度位图。设置页「图片 3D 空间效果」开关与 `onGyro3dEnabledChange` 回调链已删除（`gyro3dEnabled` 字段仅为 DataStore 兼容保留，默认 `false`，不再参与渲染）。
+- **翻译 OCR 链路**：① `recognize()` 改为 **JA 优先**，假名占比 ≥ 8% 直接采用（省一半 OCR 时间），占比过低才跑 EN 兜底并按字符数择优；② `mergeBubbles` 改为**两级聚类**（先并查集聚气泡、再按四道闸门聚段落），相邻气泡不再被焊成整栏；③ 竖排判定改为「列宽 < 行高 且 高 > 2.2×宽」，短竖排仅在紧邻同带时按列处理；④ 新增 `MangaOcrNoiseFilter`（删孤立 `g`/`u`/`@`/`%`、压病态重复、丢纯符号行，**只删噪不猜词**）。
+- **manga-ocr 外置精修器**：新增 `MangaOcrRefiner`（VisionEncoderDecoder 自回归解码，224×224 + `preprocessor_config.json` 归一化，最多 96 步、每步可取消）。权重**不进 APK**（87 MB + 45 MB），由 `scripts/push_manga_ocr.*` 推送到 `files/models/`；未安装/加载失败/结果不可信一律保留 ML Kit 结果。准入闸门：单行 ≤20 字、≤8 行、总长 ≤96 字。
+- **GGUF 未安装提示**：翻译按钮执行前检测外置 GGUF，缺失时用 `TranslationHintPill` 非阻塞提示一次（每张图一次，不弹 Toast、不阻断翻译）。
+- **Marian 长句**：`MAX_NEW_TOKENS` 改为 `clamp(字数×2, 96, 320)`，与 GGUF 侧同口径。
+- **排序**：`taggedAt DESC, id DESC` 语义不变（0 = 未打标，DESC 天然沉底），补端到端排序测试（部分已打标/严格降序/同时间戳 id 稳定/收藏夹/忽略 sortAsc/清空后沉底）。
+- **合规**：`THIRD_PARTY_LICENSES.md` 补 `llama-android`(MIT，内嵌 llama.cpp MIT)、`onnxruntime-android`(MIT)、`sqlcipher-android`(BSD-3-Clause)、Room/Compose(Apache-2.0)，并把 **ML Kit 单列为「专有但可商用」**；新增 `DependencyLicenseWhitelistTest` 覆盖 AAR 与关键依赖。
+- **缓存**：翻译缓存 `v4 → v5`（分块与原文都可能变），只清 `cacheDir`，不动数据库。
 
 ## v1.3.0 漫画翻译收尾（外置 GGUF 接线、引擎面板、R8 保护）
 

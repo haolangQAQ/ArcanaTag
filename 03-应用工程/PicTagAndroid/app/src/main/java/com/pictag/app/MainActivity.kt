@@ -278,9 +278,6 @@ class MainActivity : ComponentActivity() {
                                 onSerialHighPrecisionChange = { enabled ->
                                     scope.launch { repo.setSerialHighPrecision(enabled) }
                                 },
-                                onGyro3dEnabledChange = { enabled ->
-                                    scope.launch { repo.setGyro3dEnabled(enabled) }
-                                },
                                 onClearDepthCache = {
                                     val freed = DepthEstimator.clearCache(this)
                                     DepthEstimator.releaseSession()

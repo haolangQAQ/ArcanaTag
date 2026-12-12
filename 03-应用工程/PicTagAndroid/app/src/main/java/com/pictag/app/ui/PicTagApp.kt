@@ -146,7 +146,6 @@ fun PicTagApp(
     onTrashRetentionDaysChange: (Int) -> Unit = {},
     onOnboardingCompletedChange: (Boolean) -> Unit = {},
     onAlbumLayoutChange: (String) -> Unit = {},
-    onGyro3dEnabledChange: (Boolean) -> Unit = {},
     onClearDepthCache: () -> Long = { 0L },
     onSerialHighPrecisionChange: (Boolean) -> Unit = {},
     onPerformanceTierChange: (String) -> Unit = {},
@@ -991,7 +990,6 @@ fun PicTagApp(
                                 onSortChange = onSortChange,
                                 onReshuffle = onReshuffle,
                                 onTouchParticlesChange = onTouchParticlesChange,
-                                onGyro3dEnabledChange = onGyro3dEnabledChange,
                                 onClearDepthCache = onClearDepthCache,
                                 onSerialHighPrecisionChange = onSerialHighPrecisionChange,
                                 onPerformanceTierChange = onPerformanceTierChange,
@@ -1614,8 +1612,6 @@ fun PicTagApp(
                     showSeriesOrganizer = true
                 },
                 albumContext = viewerAlbumId?.let { aid -> albums.firstOrNull { it.id == aid } },
-                gyro3dEnabled = settings.gyro3dEnabled,
-                onGyro3dEnabledChange = onGyro3dEnabledChange,
             )
         }
     }

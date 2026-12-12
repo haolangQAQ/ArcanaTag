@@ -182,7 +182,18 @@ data class TranslateOutput(
 object MarianTranslator {
 
     private const val TAG = "Translate"
+    /**
+     * 生成上限的**下界**（短句仍给足 96 token 余量）。
+     *
+     * 长句必须按 [maxNewTokensFor] 动态放宽，否则切块后仍可能被硬截断成半句。
+     * 与 [MangaGgufTranslator.maxNewTokensFor] 同一口径：`clamp(字数 × 2, 96, 320)`。
+     */
     const val MAX_NEW_TOKENS = 96
+    private const val MAX_NEW_TOKENS_CEIL = 320
+
+    /** 按输入字数动态放宽生成上限，口径与 GGUF 侧完全一致（纯函数，可单测）。 */
+    fun maxNewTokensFor(inputChars: Int): Int =
+        (inputChars * 2).coerceIn(MAX_NEW_TOKENS, MAX_NEW_TOKENS_CEIL)
     const val IDLE_RELEASE_MS = 60_000L
     private const val REPEAT_NGRAM = 4
 
@@ -393,17 +404,19 @@ object MarianTranslator {
                             }
 
                             // Marian 解码输入始终以 decoderStartId 开头：[decoderStartId, tok0, tok1, ...]
-                            val decSeq = ArrayList<Long>(MAX_NEW_TOKENS + 1).apply {
+                            // 上限按原文长度动态放宽（长句不再被 96 token 硬截断）。
+                            val maxNewTokens = maxNewTokensFor(text.length)
+                            val decSeq = ArrayList<Long>(maxNewTokens + 1).apply {
                                 add(tokenizer.decoderStartId.toLong())
                             }
-                            val generated = ArrayList<Long>(MAX_NEW_TOKENS)
+                            val generated = ArrayList<Long>(maxNewTokens)
                             val (hiddenData, hiddenShape) = hidden
                             OnnxTensor.createTensor(
                                 env,
                                 FloatBuffer.wrap(hiddenData),
                                 hiddenShape,
                             ).use { hiddenTensor ->
-                                for (step in 0 until MAX_NEW_TOKENS) {
+                                for (step in 0 until maxNewTokens) {
                                     val nxt = runDecoderStep(decoder, hiddenTensor, mask, decSeq.toLongArray())
                                     if (nxt == null) break
                                     if (nxt == tokenizer.eosId.toLong()) break

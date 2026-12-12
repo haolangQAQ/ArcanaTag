@@ -169,7 +169,6 @@ internal fun SettingsScreen(
     onSortChange: (String, Boolean) -> Unit,
     onReshuffle: () -> Unit = {},
     onTouchParticlesChange: (Boolean) -> Unit = {},
-    onGyro3dEnabledChange: (Boolean) -> Unit = {},
     onClearDepthCache: () -> Long = { 0L },
     onSerialHighPrecisionChange: (Boolean) -> Unit = {},
     onPerformanceTierChange: (String) -> Unit = {},
@@ -378,12 +377,6 @@ internal fun SettingsScreen(
                         subtitle = "点击与滑屏时的光点反馈",
                         checked = settings.touchParticlesEnabled,
                         onCheckedChange = onTouchParticlesChange,
-                    )
-                    SettingsSwitchRow(
-                        title = "图片 3D 空间效果",
-                        subtitle = "基于离线深度图生成真实前景/背景视差（看图页点「3D 空间」开启）",
-                        checked = settings.gyro3dEnabled,
-                        onCheckedChange = onGyro3dEnabledChange,
                     )
                     SettingsSwitchRow(
                         title = "相册图片在首页自动堆叠",

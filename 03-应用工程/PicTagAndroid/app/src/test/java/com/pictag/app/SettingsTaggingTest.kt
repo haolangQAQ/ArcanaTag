@@ -214,18 +214,23 @@ class SettingsTaggingTest {
         val repo = SettingsRepository(context)
         // 全局默认回到"等比方格"（=饱满版式）；画廊瀑布流改为每个文件夹独立选择。
         assertEquals("grid", repo.settings.first().albumLayout)
-        assertTrue(repo.settings.first().gyro3dEnabled)
+        // 3D（含陀螺仪视差）默认关闭：打开任意图片必须是完全静止的原图。
+        assertFalse(repo.settings.first().gyro3dEnabled)
 
         repo.setAlbumLayout("grid")
         assertEquals("grid", repo.settings.first().albumLayout)
         repo.setAlbumLayout("invalid_mode")
         assertEquals("grid", repo.settings.first().albumLayout)
 
-        repo.setGyro3dEnabled(false)
-        assertFalse(repo.settings.first().gyro3dEnabled)
+        // setter 仅为兼容旧调用方保留（已 @Deprecated），持久化语义不变
+        @Suppress("DEPRECATION")
+        repo.setGyro3dEnabled(true)
+        assertTrue(repo.settings.first().gyro3dEnabled)
 
         repo.setAlbumLayout("grid")
-        repo.setGyro3dEnabled(true)
+        @Suppress("DEPRECATION")
+        repo.setGyro3dEnabled(false)
+        assertFalse(repo.settings.first().gyro3dEnabled)
     }
 
     @Test

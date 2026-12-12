@@ -282,6 +282,9 @@ object MediaQueryBuilder {
             "name" -> "m.displayName COLLATE NOCASE $dir, m.id DESC"
             "aesthetic" -> "COALESCE(af.aestheticScore, 0.0) $dir, m.takenAt DESC, m.id DESC"
             // 打标顺序：永远「最新打标在前」，不看 sortAsc（升序在这里没有产品含义）。
+            // `media.taggedAt` 的 0 = 从未打标（见 MediaEntity / Room v15 迁移），
+            // DESC 下 0 天然沉底，已打标一定排在未打标之前——不需要再加 CASE 前缀
+            // （加 CASE 反而会让 index_media_taggedAt 失效）。
             "tagged" -> "m.taggedAt DESC, m.id DESC"
             "shuffle" -> {
                 val seed = (filter.shuffleSeed.toLong() and 0x7FFFFFFFL).coerceAtLeast(1L)

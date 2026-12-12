@@ -309,15 +309,22 @@ interface MediaDao {
     @Query("UPDATE media SET displayName = :displayName WHERE id = :id")
     suspend fun updateDisplayName(id: Long, displayName: String)
 
+    /**
+     * 只清 `media` 表里的打标列，**不删 `media_tag` 关联**。
+     *
+     * 名字显式带 `ColumnsOnly`：旧名 `resetTagging()` 与 Repository 层的
+     * `resetTagging()`（会连带删关联）重名，误用时表现为「标签还在、打标状态没了」。
+     * 需要「清干净」请用 [resetAllTaggingAndRefs]。
+     */
     @Query(
         "UPDATE media SET tagStatus='pending', tagsJson='[]', tagsUpdatedAt=0, taggedAt=0, isR18=0, " +
             "needsReview=0, lowConfidenceTagsJson='[]' WHERE trashedAt = 0",
     )
-    suspend fun resetTagging()
+    suspend fun resetTaggingColumnsOnly()
 
     @Transaction
     suspend fun resetAllTaggingAndRefs() {
-        resetTagging()
+        resetTaggingColumnsOnly()
         deleteAllActiveMediaTags()
     }
 

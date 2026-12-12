@@ -200,7 +200,7 @@ class P8RealDeviceFixesTest {
 
     @Test
     fun translationCacheKeepsTextColor() {
-        assertEquals(4, ImageTranslator.CACHE_VERSION)
+        assertEquals(5, ImageTranslator.CACHE_VERSION)
         val blocks = listOf(
             com.pictag.app.data.TranslatedBlock(
                 left = 1, top = 2, right = 30, bottom = 40,
