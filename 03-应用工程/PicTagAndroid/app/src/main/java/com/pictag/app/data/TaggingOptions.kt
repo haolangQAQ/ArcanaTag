@@ -189,12 +189,36 @@ enum class PerformanceTier(val key: String, val label: String, val tierGb: Int) 
     HIGH("high", "高", 16),
     ;
 
-    /** 选中该项后，下方小字说明（「自动」需要带上当前命中的结果）。 */
-    fun description(context: android.content.Context): String = when (this) {
-        AUTO -> "当前设备已自动匹配：${memoryTierShortLabel(resolveMemoryTierGb(context))}"
-        LOW -> "适合 8G 内存手机（主模型常驻，仅疑难图按需调用双模型，省内存防闪退）"
-        MID -> "适合 12G 内存手机（约半数疑难图调用双模型，均衡速度与精度）"
-        HIGH -> "适合 16G 及以上内存手机（双模型常驻内存，全量最高精度与最快速度）"
+    /**
+     * 设置页「性能分级」下方的一行副标题。
+     *
+     * 文案由产品给定，**逐字对齐**：不再暴露内存档位、双模型调用比例这类内部口径，
+     * 而是直接说清「这一档用哪个模型组合」。
+     */
+    fun description(): String = when (this) {
+        AUTO -> "根据设备内存与温控自动匹配最佳模型"
+        LOW -> "使用 Arcana-Matto v2.1，极致轻量省电，适合快速批量打标"
+        MID -> "使用 Arcana-Matto v1，精度与速度均衡（推荐）"
+        HIGH -> "使用 Arcana-Matto v1 + Arcana-Fortuna，启用完整视觉特征解析"
+    }
+
+    /**
+     * 该档位**直接绑定**的视觉引擎。
+     *
+     * 设置页删掉「本地 AI 引擎」卡片后，档位成为唯一的模型选择入口：
+     * 低 → v2.1（384，极速）；中 → v1（448）；高 → v1 + Fortuna 侧挂（448，含中间张量）。
+     * 「自动」按内存档位映射；内存未知（0）时取「中」——比 v2.1 更不容易牺牲精度。
+     */
+    fun visualEngineId(memoryTierGb: Int): String = when (this) {
+        HIGH -> AiEngineRegistry.ID_FORTUNA_V1
+        MID -> AiEngineRegistry.ID_MATTO_V1
+        LOW -> AiEngineRegistry.ID_MATTO_V21
+        AUTO -> when {
+            memoryTierGb >= 16 -> AiEngineRegistry.ID_FORTUNA_V1
+            memoryTierGb >= 12 -> AiEngineRegistry.ID_MATTO_V1
+            memoryTierGb <= 0 -> AiEngineRegistry.ID_MATTO_V1
+            else -> AiEngineRegistry.ID_MATTO_V21
+        }
     }
 
     /** 实际生效的内存档位（GB）。 */
@@ -249,6 +273,7 @@ fun AppSettings.toTaggingOptions(memoryTierGb: Int = 8): TaggingOptions {
         thresholdOverrides = tagThresholds,
         memoryTierGb = memoryTierGb,
         serialHighPrecision = serialHighPrecision,
-        visualEngineId = visualEngineId,
+        // 引擎由性能分级直接决定（设置页已无独立引擎选择器）。
+        visualEngineId = PerformanceTier.fromKey(performanceTier).visualEngineId(memoryTierGb),
     )
 }

@@ -42,9 +42,12 @@ import kotlin.math.min
  * 第 6 批 · 原位译文层。
  *
  * 绘制策略（决定观感与可读性）：
- * - 每个译文框先用**框边缘采样底色**填一块圆角矩形，把原文盖住；
- * - 再按底色亮度**自动选黑字/白字**；
- * - 字号按框宽自动收缩，超出则换行（最多 4 行），绝不溢出气泡。
+ * 1. **覆盖**：用框外缘 2~4px 像素的中位数做不透明圆角块，略外扩把原文盖净；
+ * 2. **取色**：文字优先用框内原文墨色（贴近原排版），对比度不足才退到黑/白；
+ * 3. **自适应字号**：以「横排看框高、竖排看框宽」估出的原文字号为上限，
+ *    二分查找能完整塞进框内的最大字号，宽框换行、窄高框窄栏换行；
+ * 4. **硬裁剪**：整层先 clip 到图片显示区，逐框再 clip 一次，
+ *    任何情况下都不允许译文跑出文本框或压到标签栏/底栏。
  */
 internal fun DrawScope.drawTranslationLayer(
     translation: ImageTranslation,
@@ -61,42 +64,119 @@ internal fun DrawScope.drawTranslationLayer(
         this.alpha = (255 * alpha).toInt().coerceIn(0, 255)
     }
 
-    translation.blocks.forEach { blk ->
-        val left = imageRect.left + blk.left * sx
-        val top = imageRect.top + blk.top * sy
-        val w = (blk.right - blk.left) * sx
-        val h = (blk.bottom - blk.top) * sy
-        if (w < 4f || h < 4f) return@forEach
+    // 第一层硬裁剪：整层不得画到图片显示区之外（标签栏 / 底栏 / 黑边）。
+    canvas.save()
+    canvas.clipRect(imageRect.left, imageRect.top, imageRect.right, imageRect.bottom)
 
-        // 底色填充（带一点透明度，避免完全盖死原图）
+    translation.blocks.forEach { blk ->
+        val rawW = (blk.right - blk.left) * sx
+        val rawH = (blk.bottom - blk.top) * sy
+        if (rawW < 4f || rawH < 4f) return@forEach
+
+        // 覆盖区略外扩 2~4px（画布像素），把原文笔画边缘也盖住；微圆角避免方块感。
+        val pad = (3f * sx).coerceIn(1.5f, 5f)
+        val left = imageRect.left + blk.left * sx - pad
+        val top = imageRect.top + blk.top * sy - pad
+        val w = rawW + pad * 2f
+        val h = rawH + pad * 2f
+        val radius = minOf(6f, minOf(w, h) * 0.18f)
+
         fillPaint.color = blk.backgroundColor
-        fillPaint.alpha = (238 * alpha).toInt().coerceIn(0, 255)
-        canvas.drawRoundRect(left, top, left + w, top + h, 4f, 4f, fillPaint)
+        // 覆盖必须不透明：半透明会让原文从底下透出来，观感比不翻译还差。
+        fillPaint.alpha = (255 * alpha).toInt().coerceIn(0, 255)
+        canvas.drawRoundRect(left, top, left + w, top + h, radius, radius, fillPaint)
 
         if (blk.translation.isBlank()) return@forEach
-        textPaint.color = if (blk.useLightText) 0xFFFFFFFF.toInt() else 0xFF111111.toInt()
-
-        // 字号自适应：先按框高 62% 起，再按宽度收缩，最小 8px
-        var size = (h * 0.62f).coerceAtLeast(8f)
-        var layout: StaticLayout
-        var attempts = 0
-        while (true) {
-            textPaint.textSize = size
-            layout = StaticLayout.Builder
-                .obtain(blk.translation, 0, blk.translation.length, textPaint, w.toInt().coerceAtLeast(1))
-                .setAlignment(Layout.Alignment.ALIGN_CENTER)
-                .setMaxLines(4)
-                .setLineSpacing(0f, 1.02f)
-                .build()
-            if ((layout.height <= h || size <= 8f) || attempts >= 6) break
-            size *= 0.86f
-            attempts++
+        textPaint.color = when {
+            blk.textColor != 0 -> blk.textColor
+            blk.useLightText -> 0xFFFFFFFF.toInt()
+            else -> 0xFF111111.toInt()
         }
+
+        // 内边距不能超过框的 15%：否则极小框会算出反向的裁剪矩形（文字直接消失）。
+        val innerPad = (2f * sx).coerceIn(1f, 4f).coerceAtMost(minOf(w, h) * 0.15f)
+        val availW = (w - innerPad * 2f).coerceAtLeast(1f)
+        val availH = (h - innerPad * 2f).coerceAtLeast(1f)
+
+        // 字号上限：参考原框尺寸估计「原文字号」——横排看框高、竖排看框宽，
+        // 且绝不超过可用宽高（CJK 单字宽度 ≈ 字号）。
+        val maxSize = estimateMaxFontSize(availW, availH, blk.translation.length)
+        val layout = fitLayout(blk.translation, textPaint, availW, availH, maxSize)
+            ?: return@forEach
+
+        // 第二层硬裁剪：即使字号已收敛，个别字体/字形仍可能溢出，逐框再夹一次。
         canvas.save()
-        canvas.translate(left, top + max(0f, (h - layout.height) / 2f))
+        canvas.clipRect(left + innerPad, top + innerPad, left + w - innerPad, top + h - innerPad)
+        canvas.translate(
+            left + (w - layout.width) / 2f,
+            top + (h - layout.height) / 2f,
+        )
         layout.draw(canvas)
         canvas.restore()
     }
+    canvas.restore()
+}
+
+/** 最小可用字号（画布 px）。低于它就没有可读性，宁可裁剪也不继续缩。 */
+private const val MIN_FONT_SIZE = 7f
+
+/**
+ * 估算原文字号上限（画布 px）。
+ *
+ * - 横排（宽 >= 高）：原文字号通常接近行高，取 0.92 倍框高；
+ * - 竖排/窄栏（高 > 宽）：竖排原文的字号接近列宽，取 0.92 倍框宽；
+ * - 两者都不超过可用宽高，避免单字就撑破框。
+ */
+internal fun estimateMaxFontSize(availW: Float, availH: Float, textLength: Int): Float {
+    if (availW <= 1f || availH <= 1f) return MIN_FONT_SIZE
+    val base = if (availW >= availH) availH * 0.92f else availW * 0.92f
+    // 极长文本（一句话塞进很扁的框）先压一半，给换行留出空间，二分只需在附近收敛。
+    val pressure = if (textLength > 0 && base * textLength > availW * 6f) 0.5f else 1f
+    return (base * pressure).coerceIn(MIN_FONT_SIZE, minOf(availW, availH))
+}
+
+/**
+ * 二分查找「能完整塞进框内的最大字号」，返回已排版好的 [StaticLayout]。
+ *
+ * 约束：`layout.height <= availH`（高度必须放下）且 `layout.width <= availW`
+ * （宽度由 StaticLayout 的换行宽度保证，这里再校验一次防止单个字形超宽）。
+ * 若最小字号仍放不下，退化为最小字号的布局，由调用方的 clipRect 兜底裁剪。
+ */
+internal fun fitLayout(
+    text: String,
+    paint: TextPaint,
+    availW: Float,
+    availH: Float,
+    maxSize: Float,
+): StaticLayout? {
+    if (text.isEmpty() || availW <= 0f || availH <= 0f) return null
+    val width = availW.toInt().coerceAtLeast(1)
+    var lo = MIN_FONT_SIZE
+    var hi = maxSize.coerceAtLeast(MIN_FONT_SIZE)
+    var best: StaticLayout? = null
+    repeat(10) {
+        val mid = (lo + hi) / 2f
+        val candidate = buildLayout(text, paint, width, mid)
+        if (candidate.height <= availH) {
+            best = candidate
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    // 兜底：一次都没通过（框比最小字号的一行还矮）→ 用最小字号 + 硬裁剪。
+    return best ?: buildLayout(text, paint, width, MIN_FONT_SIZE)
+}
+
+private fun buildLayout(text: String, paint: TextPaint, width: Int, size: Float): StaticLayout {
+    paint.textSize = size
+    return StaticLayout.Builder
+        .obtain(text, 0, text.length, paint, width)
+        .setAlignment(Layout.Alignment.ALIGN_CENTER)
+        .setMaxLines(64)
+        .setLineSpacing(0f, 1.02f)
+        .setIncludePad(false)
+        .build()
 }
 
 /**

@@ -150,8 +150,6 @@ fun PicTagApp(
     onClearDepthCache: () -> Long = { 0L },
     onSerialHighPrecisionChange: (Boolean) -> Unit = {},
     onPerformanceTierChange: (String) -> Unit = {},
-    visualEngineId: String = "",
-    onVisualEngineChange: (String) -> Unit = {},
     onAlbumsMainLayoutChange: (String) -> Unit = {},
     onAlbumsGridColumnsChange: (Int) -> Unit = {},
     onAlbumOrderIdsChange: (List<Long>) -> Unit = {},
@@ -997,11 +995,6 @@ fun PicTagApp(
                                 onClearDepthCache = onClearDepthCache,
                                 onSerialHighPrecisionChange = onSerialHighPrecisionChange,
                                 onPerformanceTierChange = onPerformanceTierChange,
-                                visualEngineId = visualEngineId,
-                                onVisualEngineChange = { engineId ->
-                                    onVisualEngineChange(engineId)
-                                    viewModel.onVisualEngineChanged(engineId)
-                                },
                                 onBiometricUnlockChange = onBiometricUnlockChange,
                                 onFlagSecureChange = onFlagSecureChange,
                                 onSetPin = onSetPin,

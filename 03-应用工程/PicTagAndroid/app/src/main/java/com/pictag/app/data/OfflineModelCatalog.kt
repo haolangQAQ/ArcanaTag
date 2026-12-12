@@ -1,0 +1,52 @@
+package com.pictag.app.data
+
+import android.content.Context
+
+/**
+ * 「关于与帮助」里的离线模型清单。
+ *
+ * 设置页已经删掉「本地 AI 引擎」大卡片：面向用户的只需要知道
+ * **用了哪些模型、各自干什么、什么许可**，不需要看 F1 对比、语料声明、归档备注。
+ * 这里就是那份精简清单的唯一来源（顺序、文案固定，单测逐条钉住）。
+ */
+object OfflineModelCatalog {
+
+    data class Row(
+        val name: String,
+        val detail: String,
+        val license: String,
+        /** 模型不在 APK 内，需要用户外置推送（当前只有漫画翻译 GGUF）。 */
+        val external: Boolean = false,
+    )
+
+    val rows: List<Row> = listOf(
+        Row("Arcana-Matto v1", "视觉标签与语义检索主力", "Apache-2.0"),
+        Row("Arcana-Matto v2.1", "轻量快速视觉标签", "Apache-2.0"),
+        Row("Arcana-Fortuna", "解耦视觉特征适配", "Apache-2.0"),
+        Row("Arcana-Mago", "离线文本检索", "MIT / Apache-2.0"),
+        Row("PP-OCRv4", "图像与漫画文字识别", "Apache-2.0"),
+        Row("Marqo NSFW", "本地内容分级辅助", "Apache-2.0"),
+        Row("Depth Anything V2 Small", "3D 景深视差估计", "Apache-2.0"),
+        Row("Qwen3 Manga Translate", "离线漫画日译中", "MIT", external = true),
+    )
+
+    /** 外置模型当前的安装状态（「已就绪」/「未安装」）。 */
+    fun externalStatus(context: Context): String =
+        if (MangaGgufTranslator.isInstalled(context)) {
+            MangaGgufTranslator.State.READY.label
+        } else {
+            MangaGgufTranslator.State.MISSING.label
+        }
+
+    /**
+     * 单行展示文案：`名称 · 说明 · 许可`。
+     *
+     * 外置模型的安装状态写进括号里，例如
+     * `Qwen3 Manga Translate · 离线漫画日译中（外置 · 已就绪） · MIT`。
+     */
+    fun label(context: Context, row: Row): String = if (row.external) {
+        "${row.name} · ${row.detail}（外置 · ${externalStatus(context)}） · ${row.license}"
+    } else {
+        "${row.name} · ${row.detail} · ${row.license}"
+    }
+}

@@ -25,6 +25,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -2673,6 +2674,8 @@ internal fun ImageViewerPage(
             resetKey = item.id,
         )
         val maxShiftPx = 12f * densityPx
+        // 手指拖出来的视角偏移（与陀螺仪叠加），换图时归零。
+        var dragTilt by remember(item.id) { mutableStateOf(Offset.Zero) }
         if (activeGif != null && overrideBitmap == null) {
             AndroidView(
                 factory = { ctx ->
@@ -2713,17 +2716,20 @@ internal fun ImageViewerPage(
                 overrideBitmap == null &&
                 depthBitmap != null
             if (spatialUsable) {
-                val spatialConfig = remember(
-                    gyroTilt.shiftXFraction,
-                    gyroTilt.shiftYFraction,
-                    densityPx,
-                ) {
+                // 手指轻拖也能推视角：陀螺仪缺失/未授权时 3D 仍然可玩，
+                // 而且拖动比晃动更容易让人「看到」前后景错位。
+                val tiltX = (gyroTilt.shiftXFraction + dragTilt.x).coerceIn(-1f, 1f)
+                val tiltY = (gyroTilt.shiftYFraction + dragTilt.y).coerceIn(-1f, 1f)
+                val spatialConfig = remember(tiltX, tiltY, fittedW, fittedH, densityPx) {
+                    // 视差强度按显示区短边 3.5% 给：1080p 竖图约 24~30px，
+                    // 前景与背景的最大错位 ≈ 2 倍强度，肉眼能立刻看出层次。
+                    val shortSide = minOf(fittedW, fittedH).takeIf { it > 1f }
+                        ?: (640f * densityPx)
                     SpatialRenderConfig(
-                        tiltX = gyroTilt.shiftXFraction,
-                        tiltY = gyroTilt.shiftYFraction,
-                        parallaxPx = 26f * densityPx,
-                        edgeZoom = 1.06f,
-                        tiltAngle = 0.018f,
+                        tiltX = tiltX,
+                        tiltY = tiltY,
+                        parallaxPx = shortSide * 0.035f,
+                        edgeZoom = 1f,
                     )
                 }
                 // 内部已做三重兜底（API/编译/绘制异常），任何失败都会退回原图，不会黑屏。
@@ -2731,7 +2737,17 @@ internal fun ImageViewerPage(
                     image = imageBitmap,
                     depthBitmap = depthBitmap,
                     config = spatialConfig,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(item.id) {
+                            detectDragGestures { change, drag ->
+                                change.consume()
+                                dragTilt = Offset(
+                                    (dragTilt.x + drag.x / (size.width * 0.30f)).coerceIn(-1f, 1f),
+                                    (dragTilt.y + drag.y / (size.height * 0.30f)).coerceIn(-1f, 1f),
+                                )
+                            }
+                        },
                 )
             } else {
                 Image(

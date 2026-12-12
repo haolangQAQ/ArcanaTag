@@ -88,12 +88,20 @@ data class SpatialRenderConfig(
     val tiltX: Float = 0f,
     /** 归一化垂直视差量 [-1, 1]。 */
     val tiltY: Float = 0f,
-    /** 视差强度（画布像素），越大立体感越强。 */
-    val parallaxPx: Float = 26f,
-    /** 安全放大系数，保证最大偏移角下四周不露黑边。 */
-    val edgeZoom: Float = 1.06f,
-    /** 微幅透视系数（相对画幅的比例）。 */
-    val tiltAngle: Float = 0.018f,
+    /**
+     * 视差强度（画布像素）：深度 0 与 1 之间的**最大错位量**。
+     *
+     * 由调用方按显示区短边计算（短边 × 3.5%），保证不同分辨率下手感一致。
+     */
+    val parallaxPx: Float = 24f,
+    /**
+     * 安全放大系数。
+     *
+     * 现在靠**边缘淡出**（着色器里 `smoothstep(0, 0.08, edge)`）保证不露黑边，
+     * 所以这里恒为 1（不放大）。旧版写死 1.06 会让整图被放大 6%，
+     * 用户看到的「只是变大了」正是它。
+     */
+    val edgeZoom: Float = 1f,
 )
 
 /**
@@ -117,23 +125,20 @@ uniform float2 uDepthSize;
 uniform float2 uTilt;
 uniform float  uParallax;
 uniform float  uEdgeZoom;
-uniform float  uTiltAngle;
 
-const int STEPS = 5;
+const int STEPS = 4;
 
 float2 rectUv(float2 p) {
     return (p - uRect) / max(uRectSize, float2(1.0, 1.0));
 }
 
 half4 sampleImage(float2 p) {
-    float2 px = rectUv(p) * uImgSize;
-    return imageTex.eval(px);
+    return imageTex.eval(rectUv(p) * uImgSize);
 }
 
 float sampleDepth(float2 p) {
     float2 uv = clamp(rectUv(p), float2(0.0, 0.0), float2(1.0, 1.0));
-    float2 px = uv * uDepthSize;
-    return clamp(depthTex.eval(px).r, 0.0, 1.0);
+    return clamp(depthTex.eval(uv * uDepthSize).r, 0.0, 1.0);
 }
 
 half4 main(float2 fragCoord) {
@@ -143,36 +148,39 @@ half4 main(float2 fragCoord) {
         return half4(0.0, 0.0, 0.0, 0.0);
     }
 
-    // 安全放大：以显示区中心为锚点向内取样，保证摇晃到最大角度也不露边。
     float2 center = uRect + uRectSize * 0.5;
-    float2 p = center + (fragCoord - center) / uEdgeZoom;
+    float2 p = center + (fragCoord - center) / max(uEdgeZoom, 1.0);
 
-    float mag = length(uTilt);
-    if (mag < 0.001) {
-        return sampleImage(p);
-    }
+    // 原始相对视差 → 拉伸对比度。Depth Anything V2 的原始值常常挤在 0.4~0.6，
+    // 不拉开的话 (depth - 0.5) 只有几个像素的差，肉眼就是"没立体感"。
+    float rawDepth = sampleDepth(p);
+    float depth = smoothstep(0.12, 0.88, rawDepth);
 
-    float2 dir = uTilt / mag;
+    // 边缘淡出：越靠图边位移越小，于是**完全不需要整体放大**来遮黑边
+    // （旧版固定 1.06 倍放大，正是"看着像单纯放大"的直接原因）。
+    float2 uv = clamp(rectUv(p), float2(0.0, 0.0), float2(1.0, 1.0));
+    float edge = min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y));
+    float fade = smoothstep(0.0, 0.08, edge);
 
-    // 极克制的微透视：越靠近画幅边缘偏移越多，增强"空间窗口"感。
-    float2 rel = rectUv(p) - float2(0.5, 0.5);
-    p += rel * uTilt * uTiltAngle;
+    float2 t = clamp(uTilt, float2(-1.0, -1.0), float2(1.0, 1.0));
+    float2 offset = t * (uParallax * fade) * (depth - 0.5) * 2.0;
+    float2 q = p + offset;
 
-    float baseDepth = sampleDepth(p);
-    float amount = mag * uParallax * (0.25 + 0.75 * baseDepth);
-
-    // Relief Parallax：沿视线方向 5 步深度优先步进。
-    // 每步只在"命中更近的深度"时才覆盖，前景边缘优先由前景像素填充，
-    // 背景不会把人物轮廓啃成锯齿。
-    half4 best = sampleImage(p);
-    float bestDepth = -1.0;
-    for (int i = 0; i <= STEPS; i++) {
-        float t = float(i) / float(STEPS);
-        float2 probe = p - dir * (amount * t);
-        float d = sampleDepth(probe);
-        if (d > bestDepth) {
-            bestDepth = d;
-            best = sampleImage(probe);
+    half4 best = sampleImage(q);
+    float bestDepth = rawDepth;
+    float mag = length(t);
+    if (mag > 0.002) {
+        float2 dir = t / mag;
+        // 多步视差：沿倾斜反方向探几步，只有**明显更近**的表面才覆盖，
+        // 避免背景把前景轮廓啃掉（disocclusion 的最小代价近似）。
+        for (int i = 1; i <= STEPS; i++) {
+            float k = float(i) / float(STEPS);
+            float2 probe = q - dir * (uParallax * 0.45 * k);
+            float d = sampleDepth(probe);
+            if (d > bestDepth + 0.06) {
+                bestDepth = d;
+                best = sampleImage(probe);
+            }
         }
     }
     return best;
@@ -262,7 +270,6 @@ class SpatialDepthRenderer private constructor(
             shader.setFloatUniform("uTilt", config.tiltX, config.tiltY)
             shader.setFloatUniform("uParallax", config.parallaxPx)
             shader.setFloatUniform("uEdgeZoom", config.edgeZoom.coerceAtLeast(1f))
-            shader.setFloatUniform("uTiltAngle", config.tiltAngle)
             paint.shader = shader
             canvas.drawRect(0f, 0f, canvasWidth, canvasHeight, paint)
             true

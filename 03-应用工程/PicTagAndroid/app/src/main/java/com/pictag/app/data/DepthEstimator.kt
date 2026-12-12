@@ -38,6 +38,14 @@ object DepthEstimator {
     /** 深度图缓存目录名（放在 cacheDir，系统可自行回收）。 */
     const val CACHE_DIR_NAME: String = "depth_maps"
 
+    /**
+     * 深度图缓存版本（写进文件名）。
+     *
+     * v2：修了「归一化用输入尺寸而不是输出尺寸」的错位 bug，旧缓存里的深度图可能整体是平的，
+     * 必须让它自然失效重算——否则已经看过 3D 的图会一直用旧文件，修复等于没生效。
+     */
+    const val CACHE_VERSION: Int = 2
+
     /** 缓存上限：100 MB。 */
     const val CACHE_MAX_BYTES: Long = 100L * 1024 * 1024
 
@@ -47,6 +55,9 @@ object DepthEstimator {
     const val MODEL_ASSET_PATH: String = "models/depth_anything_v2_small_q8.onnx"
 
     private const val TAG = "DepthEstimator"
+
+    /** 归一化后深度图的标准差低于该值即视为「平值」（0~255 灰阶）。 */
+    const val FLAT_DEPTH_STD_DEV: Float = 8f
 
     private val IMAGENET_MEAN = floatArrayOf(0.485f, 0.456f, 0.406f)
     private val IMAGENET_STD = floatArrayOf(0.229f, 0.224f, 0.225f)
@@ -166,11 +177,52 @@ object DepthEstimator {
         return out
     }
 
+    /** 深度图统计（诊断 / 单测用）：范围、均值、标准差。 */
+    data class DepthStats(
+        val min: Int,
+        val max: Int,
+        val mean: Float,
+        val stdDev: Float,
+    ) {
+        val span: Int get() = max - min
+    }
+
+    /**
+     * 计算灰度深度图的统计量。
+     *
+     * **为什么需要它**：Depth Anything V2 输出的是相对视差，若归一化/尺寸错位，
+     * 结果会退化成一片接近 128 的平值，着色器再怎么调也只有放大没有立体感。
+     * 这里把「方差」显式量出来，日志与单测都能直接钉住「不是平值」。
+     */
+    fun stats(gray: ByteArray, width: Int = 0, height: Int = 0): DepthStats {
+        val count = if (width > 0 && height > 0) {
+            minOf(gray.size, width * height)
+        } else {
+            gray.size
+        }
+        if (count <= 0) return DepthStats(0, 0, 0f, 0f)
+        var minV = 255
+        var maxV = 0
+        var sum = 0.0
+        for (i in 0 until count) {
+            val v = gray[i].toInt() and 0xFF
+            if (v < minV) minV = v
+            if (v > maxV) maxV = v
+            sum += v
+        }
+        val mean = sum / count
+        var acc = 0.0
+        for (i in 0 until count) {
+            val d = (gray[i].toInt() and 0xFF) - mean
+            acc += d * d
+        }
+        return DepthStats(minV, maxV, mean.toFloat(), kotlin.math.sqrt(acc / count).toFloat())
+    }
+
     /**
      * 盒式平滑（可分离，radius=2~3px），抑制前景轮廓硬锯齿导致的视差撕裂。
      * 边界用钳位复制（edge clamp）。
-     */
-    fun smoothDepth(data: ByteArray, width: Int, height: Int, radius: Int = 2): ByteArray {
+     */    fun smoothDepth(data: ByteArray, width: Int, height: Int, radius: Int = 2): ByteArray {
         if (radius <= 0) return data
         val tmp = IntArray(data.size)
         // 水平方向
@@ -235,7 +287,8 @@ object DepthEstimator {
         var releaseTask: ScheduledFuture<*>? = null
     }
 
-    private class InferenceBox(val data: FloatArray?)
+    /** 推理输出 + **它自己的** 宽高（DPT 头输出可能与输入尺寸不同，不能拿 dstW/dstH 硬套）。 */
+    private class InferenceBox(val data: FloatArray?, val width: Int, val height: Int)
 
     private val holder = SessionHolder()
     private val stateLock = Any()
@@ -252,7 +305,7 @@ object DepthEstimator {
         File(context.cacheDir, CACHE_DIR_NAME).apply { if (!exists()) mkdirs() }
 
     fun depthCacheFile(context: Context, mediaId: Long): File =
-        File(cacheDir(context), "${mediaId}_d.png")
+        File(cacheDir(context), "${mediaId}_d$CACHE_VERSION.png")
 
     /** 清理全部深度缓存（设置页「清空深度图缓存」）。 */
     fun clearCache(context: Context): Long {
@@ -322,15 +375,20 @@ object DepthEstimator {
             val (dstW, dstH) = resolveInputSize(srcW, srcH)
             val input = preprocess(pixels, srcW, srcH, dstW, dstH)
 
-            val raw = runWithManagedSession(context, input, dstW, dstH) ?: return null
+            val box = runWithManagedSession(context, input, dstW, dstH) ?: return null
+            val raw = box.data ?: return null
+            // 关键：归一化必须用**输出图自己的**宽高。旧实现固定用输入尺寸（dstW/dstH），
+            // 一旦 DPT 头输出与输入不一致，整张深度图就会错行 → 退化成一片平值 → 只剩放大。
+            val outW = box.width
+            val outH = box.height
             if (raw.any { !it.isFinite() }) {
                 AppLogger.w(TAG, "depth output contained non-finite values; sanitizing")
             }
 
-            val normalized = normalizeDepth(raw, dstW, dstH)
-            val smoothed = smoothDepth(normalized, dstW, dstH, radius = 2)
+            val normalized = normalizeDepth(raw, outW, outH)
+            val smoothed = smoothDepth(normalized, outW, outH, radius = 2)
 
-            val png = encodeGrayPng(smoothed, dstW, dstH)
+            val png = encodeGrayPng(smoothed, outW, outH)
             val file = depthCacheFile(context, mediaId)
             try {
                 file.outputStream().use { it.write(png) }
@@ -341,10 +399,22 @@ object DepthEstimator {
             enforceCacheBudget(context)
 
             val elapsed = SystemClock.elapsedRealtime() - started
-            AppLogger.depth("estimateDepth", "mediaId=$mediaId ${dstW}x$dstH elapsed=${elapsed}ms")
+            val st = stats(smoothed, outW, outH)
+            AppLogger.depth(
+                "estimateDepth",
+                "mediaId=$mediaId ${outW}x$outH elapsed=${elapsed}ms " +
+                    "min=${st.min} max=${st.max} mean=${st.mean.toInt()} std=${st.stdDev.toInt()}",
+            )
+            if (st.stdDev < FLAT_DEPTH_STD_DEV) {
+                // 平值深度 = 没有立体感（着色器只能做整体位移）。宁可留痕也不要静默。
+                AppLogger.w(
+                    TAG,
+                    "深度图近乎平值 std=${st.stdDev}（阈值 $FLAT_DEPTH_STD_DEV），3D 立体感会明显偏弱",
+                )
+            }
             DepthResult(
-                width = dstW,
-                height = dstH,
+                width = outW,
+                height = outH,
                 grayBytes = smoothed,
                 pngBytes = png,
                 elapsedMs = elapsed,
@@ -360,18 +430,18 @@ object DepthEstimator {
         input: FloatArray,
         dstW: Int,
         dstH: Int,
-    ): FloatArray? {
+    ): InferenceBox? {
         for (attempt in 0..1) {
             val managed = obtainManagedSession(context) ?: return null
             val box = managed.useSession { session, inputName ->
-                InferenceBox(runInference(session, inputName, input, dstW, dstH))
+                runInference(session, inputName, input, dstW, dstH)
             }
             if (box != null) {
                 synchronized(stateLock) {
                     holder.lastUsedAt = SystemClock.elapsedRealtime()
                     scheduleIdleReleaseLocked()
                 }
-                return box.data
+                return box
             }
         }
         return null
@@ -505,7 +575,7 @@ object DepthEstimator {
         input: FloatArray,
         dstW: Int,
         dstH: Int,
-    ): FloatArray? {
+    ): InferenceBox? {
         return try {
             val env = OrtEnvironment.getEnvironment()
             val buffer: FloatBuffer = FloatBuffer.wrap(input)
@@ -524,7 +594,7 @@ object DepthEstimator {
                         AppLogger.depth("runInference", "unexpected output size ${flat.size} < ${oh * ow}")
                         return null
                     }
-                    flat.copyOf(oh * ow)
+                    InferenceBox(flat.copyOf(oh * ow), ow, oh)
                 }
             }
         } catch (e: Exception) {

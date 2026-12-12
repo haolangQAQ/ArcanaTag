@@ -1043,18 +1043,16 @@ open class AutoTagger(private val context: Context) {
             }
 
             onStage("正在检测私密分级与身体细节…", TaggingStageWeights.NUDE_DETECT)
-            // 门控：只有在门控分或内容标签提示「可能涉敏」时才跑 640 检测，普通图直接跳过。
-            val nudeDetections = if (TaggingGates.shouldRunNudeNet(studentGate, fusedScores)) {
-                runNudeDetections(bitmap)
+            // 路径 B：Marqo NSFW（index 0 = NSFW）。它同时是 R18 判定与「是否疑似涉敏」的信号，
+            // 必须无条件跑一次——旧实现用已经失效的 A6 224px 模型做门控，门控恒为 0，
+            // 等于把通用视觉辅助整条路关掉。
+            val marqoNsfw = runMarqoNsfw(bitmap)
+            val nudeDetections = if (marqoNsfw > 0f) {
+                NudeDetections(explicitMax = marqoNsfw)
             } else {
                 NudeDetections()
             }
             applyNudeDetections(fusedScores, nudeDetections)
-            val a6Explicit = if (studentGate.isNotEmpty()) {
-                studentGate[0]
-            } else {
-                runNsfwMobileNet(bitmap)
-            }
 
             onStage("正在分析文字气泡、人脸焦点与画质…", TaggingStageWeights.SIDE_MODELS)
             // 门控：文字检测只在可能含气泡/文字时才跑（普通图直接跳过）。
@@ -1089,7 +1087,7 @@ open class AutoTagger(private val context: Context) {
                 maxTags = options.clampedMaxTags,
             )
             val wdExplicit = fusedScores["explicit"] ?: 0f
-            val isR18 = computeFusedR18(wdExplicit, nudeDetections.explicitMax, a6Explicit)
+            val isR18 = computeFusedR18(wdExplicit, nudeDetections.explicitMax, 0f)
             TaggingResult(
                 tags = mergedPairs.map { it.first },
                 isR18 = isR18,
@@ -1192,14 +1190,16 @@ open class AutoTagger(private val context: Context) {
                         HashMap(fullScores)
                     }
 
-                    val a6Explicit = runNsfwMobileNet(limited)
-                    val needsNudeCheck = a6Explicit >= 0.18f ||
-                        (fusedScores["explicit"] ?: 0f) >= 0.18f ||
-                        (fusedScores["questionable"] ?: 0f) >= 0.35f
-                    val nudeDetections = if (needsNudeCheck) runNudeDetections(limited) else NudeDetections()
+                    // 视频抽帧同样跑一次 Marqo（p(NSFW)，index 0）；不再依赖已失效的 A6 门控。
+                    val marqoNsfw = runMarqoNsfw(limited)
+                    val nudeDetections = if (marqoNsfw > 0f) {
+                        NudeDetections(explicitMax = marqoNsfw)
+                    } else {
+                        NudeDetections()
+                    }
                     applyNudeDetections(fusedScores, nudeDetections)
 
-                    if (computeFusedR18(fusedScores["explicit"] ?: 0f, nudeDetections.explicitMax, a6Explicit)) {
+                    if (computeFusedR18(fusedScores["explicit"] ?: 0f, nudeDetections.explicitMax, 0f)) {
                         isR18 = true
                     }
 
@@ -1644,14 +1644,16 @@ open class AutoTagger(private val context: Context) {
                     }
 
                     // A6 fast gate (224px, ~8ms) decides whether 640px NudeNet YOLO needs to run on this frame.
-                    val a6Explicit = runNsfwMobileNet(limited)
-                    val needsNudeCheck = a6Explicit >= 0.18f ||
-                        (fusedScores["explicit"] ?: 0f) >= 0.18f ||
-                        (fusedScores["questionable"] ?: 0f) >= 0.35f
-                    val nudeDetections = if (needsNudeCheck) runNudeDetections(limited) else NudeDetections()
+                    // 视频抽帧同样跑一次 Marqo（p(NSFW)，index 0）；不再依赖已失效的 A6 门控。
+                    val marqoNsfw = runMarqoNsfw(limited)
+                    val nudeDetections = if (marqoNsfw > 0f) {
+                        NudeDetections(explicitMax = marqoNsfw)
+                    } else {
+                        NudeDetections()
+                    }
                     applyNudeDetections(fusedScores, nudeDetections)
 
-                    if (computeFusedR18(fusedScores["explicit"] ?: 0f, nudeDetections.explicitMax, a6Explicit)) {
+                    if (computeFusedR18(fusedScores["explicit"] ?: 0f, nudeDetections.explicitMax, 0f)) {
                         isR18 = true
                     }
 
@@ -1751,11 +1753,23 @@ open class AutoTagger(private val context: Context) {
         )
     }
 
-    internal fun computeFusedR18(wdExplicit: Float, nudeExplicit: Float, a6Explicit: Float): Boolean =
+    /**
+     * R18 融合：**双路 OR，任一触发即判 R18**，绝不要求两路同时满足。
+     *
+     * - 路径 A（二次元 / 兽人主力）：Arcana-Matto 的 `rating:explicit` 或核心显性 R18 标签
+     *   融合分 ≥ [TagCatalog.R18_THRESHOLD]；
+     * - 路径 B（通用视觉辅助）：Marqo NSFW 的 **p(NSFW) = logits[0]** ≥ [MARQO_NSFW_THRESHOLD]；
+     * - [legacyA6] 仅保留旧签名兼容：A6 MobileNet 已随资产替换下线，调用方恒传 0。
+     */
+    internal fun computeFusedR18(
+        wdExplicit: Float,
+        nudeExplicit: Float,
+        legacyA6: Float = 0f,
+    ): Boolean =
         wdExplicit >= TagCatalog.R18_THRESHOLD ||
-            nudeExplicit >= TagCatalog.R18_THRESHOLD ||
-            a6Explicit >= 0.72f ||
-            (a6Explicit >= 0.48f && maxOf(wdExplicit, nudeExplicit) >= 0.30f)
+            nudeExplicit >= MARQO_NSFW_THRESHOLD ||
+            legacyA6 >= 0.72f ||
+            (legacyA6 >= 0.48f && maxOf(wdExplicit, nudeExplicit) >= 0.30f)
 
     private fun extractVideoFrame(
         retriever: MediaMetadataRetriever,
@@ -1990,7 +2004,7 @@ open class AutoTagger(private val context: Context) {
         val mutableScores = HashMap(rawScores)
         val nudeDetections = runNudeDetections(bitmap)
         applyNudeDetections(mutableScores, nudeDetections)
-        val a6Explicit = runNsfwMobileNet(bitmap)
+        val marqoNsfw = nudeDetections.explicitMax
         val c2 = runC2TextDetector(bitmap)
         val c4 = runC4AnimeFace(bitmap)
         val aes = wd.aesthetic
@@ -2007,7 +2021,7 @@ open class AutoTagger(private val context: Context) {
         val isR18 = computeFusedR18(
             mutableScores["explicit"] ?: 0f,
             nudeDetections.explicitMax,
-            a6Explicit,
+            0f,
         )
 
         return TagDiagnostics(
@@ -2031,7 +2045,7 @@ open class AutoTagger(private val context: Context) {
                     catalog?.byId?.get(id)?.let { "${it.id}=${it.threshold}/${it.excludeThreshold}" }
                 }
                 .joinToString(", "),
-            a6ExplicitScore = a6Explicit,
+            a6ExplicitScore = marqoNsfw,
             aestheticScore = aes,
             faceCount = c4.faceCount,
             textRatio = c2.textRatio,
@@ -2291,12 +2305,26 @@ open class AutoTagger(private val context: Context) {
     /**
      * 内容安全：Marqo NSFW（Apache-2.0，384×384 二分类）。
      *
-     * 预处理按 ViT-base/384 的通用契约：短边缩到 384 → 中心裁 384 → RGB → /255 →
-     * mean/std 全 0.5。旧 NudeNet 的 22 类细粒度（buttocks/feet/armpits）已无对应输出，
-     * 只保留 `explicitMax = p(nsfw)`，其余细类一律 0——宁可少打细分标签，也不伪造分数。
+     * 官方 `config.json` 的 `label_names = ["NSFW", "SFW"]` —— **index 0 才是 NSFW**。
+     * 旧实现取 index 1 当 NSFW 概率，等于把「安全」当「露骨」，实机上表现为
+     * 「再明显的 R18 也判不出来」，是本轮漏判的头号根因。
+     *
+     * 旧 NudeNet 的 22 类细粒度（buttocks/feet/armpits）已无对应输出，
+     * 只保留 `explicitMax = p(NSFW)`，其余细类一律 0——宁可少打细分标签，也不伪造分数。
      */
     private fun runNudeDetections(bitmap: Bitmap): NudeDetections {
-        val slot = ensureNudeLoaded() ?: return NudeDetections()
+        val p = runMarqoNsfw(bitmap)
+        return if (p <= 0f) NudeDetections() else NudeDetections(explicitMax = p)
+    }
+
+    /**
+     * 跑一次 Marqo NSFW，返回 **p(NSFW) = softmax(logits)[0]**。
+     *
+     * 失败（模型缺失 / ORT 异常）返回 0：R18 判定的另一条路（Arcana-Matto 的 explicit 标签）
+     * 仍然独立生效，不会因为视觉辅助模型挂掉就把整批图判成安全。
+     */
+    internal fun runMarqoNsfw(bitmap: Bitmap): Float {
+        val slot = ensureNsfwLoaded() ?: return 0f
         val input = nsfwInput(bitmap)
         val flat = slot.useSession { session, inputName ->
             val tensor = OnnxTensor.createTensor(
@@ -2314,25 +2342,25 @@ open class AutoTagger(private val context: Context) {
             } finally {
                 tensor.close()
             }
-        } ?: return NudeDetections()
-        return parseNsfwLogits(flat)
+        } ?: return 0f
+        return nsfwProbability(flat)
     }
 
-    /** Marqo NSFW 预处理：短边 384 → 中心裁 384 → RGB /255 → (x-0.5)/0.5，NCHW。 */
+    /**
+     * Marqo NSFW 预处理：**直接等比拉伸到 384×384**（不中心裁切）→ RGB /255 →
+     * (x-0.5)/0.5 → NCHW。
+     *
+     * 为什么不再「短边缩 384 + 中心裁」：竖构图 / 长条漫会被裁掉上下 20%~60%，
+     * 主体（含关键部位）经常正好落在裁切线外，实测是漏判的第二根因。
+     * ViT-tiny 对轻度长宽比失真不敏感，保内容比保比例更重要。
+     */
     private fun nsfwInput(bitmap: Bitmap): FloatArray {
         bitmap.density = Bitmap.DENSITY_NONE
         val side = NUDE_SIZE
-        val scale = side.toFloat() / minOf(bitmap.width, bitmap.height).coerceAtLeast(1)
-        val scaledW = maxOf(side, (bitmap.width * scale).roundToInt())
-        val scaledH = maxOf(side, (bitmap.height * scale).roundToInt())
-        val scaled = Bitmap.createScaledBitmap(bitmap, scaledW, scaledH, true)
-        val left = ((scaledW - side) / 2).coerceAtLeast(0)
-        val top = ((scaledH - side) / 2).coerceAtLeast(0)
-        val cropped = Bitmap.createBitmap(scaled, left, top, side, side)
+        val scaled = Bitmap.createScaledBitmap(bitmap, side, side, true)
         val pixels = IntArray(side * side)
-        cropped.getPixels(pixels, 0, side, 0, 0, side, side)
-        if (cropped !== bitmap) cropped.recycle()
-        if (scaled !== bitmap && scaled !== cropped) scaled.recycle()
+        scaled.getPixels(pixels, 0, side, 0, 0, side, side)
+        if (scaled !== bitmap) scaled.recycle()
         val plane = side * side
         val out = FloatArray(3 * plane)
         for (i in 0 until plane) {
@@ -2344,17 +2372,26 @@ open class AutoTagger(private val context: Context) {
         return out
     }
 
-    /** 解析 Marqo 二分类 logits：softmax 后取 nsfw 类概率。 */
-    internal fun parseNsfwLogits(flat: FloatArray): NudeDetections {
-        if (flat.size < 2) return NudeDetections()
+    /**
+     * Marqo 二分类 logits → p(NSFW)。
+     *
+     * `label_names = ["NSFW", "SFW"]`：**index 0 = NSFW**，必须取 [0]。
+     * 用 max 减法做数值稳定 softmax，单测直接钉住「logits=[3,0] → 0.95」这类样例。
+     */
+    internal fun nsfwProbability(flat: FloatArray): Float {
+        if (flat.size < 2) return 0f
         val a = flat[0]
         val b = flat[1]
+        if (!a.isFinite() || !b.isFinite()) return 0f
         val maxV = maxOf(a, b)
         val ea = kotlin.math.exp((a - maxV).toDouble())
         val eb = kotlin.math.exp((b - maxV).toDouble())
-        val p = (eb / (ea + eb)).toFloat().coerceIn(0f, 1f)
-        return NudeDetections(explicitMax = p)
+        return (ea / (ea + eb)).toFloat().coerceIn(0f, 1f)
     }
+
+    /** 兼容旧签名：解析后包装成 [NudeDetections]。 */
+    internal fun parseNsfwLogits(flat: FloatArray): NudeDetections =
+        NudeDetections(explicitMax = nsfwProbability(flat))
 
     /** 解析 NudeNet 输出 [22, anchors]（按类连续布局），供单测直接喂合成张量。 */
     internal fun parseNudeOutput(flat: FloatArray): NudeDetections {
@@ -2402,40 +2439,6 @@ open class AutoTagger(private val context: Context) {
         if (detections.bellyExposedMax >= 0.58f) {
             scores["belly"] = maxOf(scores["belly"] ?: 0f, minOf(0.82f, detections.bellyExposedMax * 0.85f))
         }
-    }
-
-    /** A6: GantMan NSFW MobileNetV2 (drawings/hentai/neutral/porn/sexy), returns hentai + porn. */
-    private fun runNsfwMobileNet(bitmap: Bitmap): Float {
-        val slot = ensureNsfwLoaded() ?: return 0f
-        return runCatching {
-            bitmap.density = Bitmap.DENSITY_NONE
-            val scaled = Bitmap.createScaledBitmap(bitmap, 224, 224, true)
-            val pixels = IntArray(224 * 224)
-            scaled.getPixels(pixels, 0, 224, 0, 0, 224, 224)
-            if (scaled !== bitmap) scaled.recycle()
-
-            val data = FloatArray(224 * 224 * 3)
-            var off = 0
-            for (px in pixels) {
-                data[off++] = ((px ushr 16) and 0xFF) / 255f
-                data[off++] = ((px ushr 8) and 0xFF) / 255f
-                data[off++] = (px and 0xFF) / 255f
-            }
-            val out = slot.useSession { session, inputName ->
-                val tensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(data), longArrayOf(1, 224, 224, 3))
-                try {
-                    session.run(mapOf(inputName to tensor)).use { res ->
-                        val t = res.get(0) as OnnxTensor
-                        val buf = t.floatBuffer
-                        buf.rewind()
-                        FloatArray(buf.remaining()).also { buf.get(it) }
-                    }
-                } finally {
-                    tensor.close()
-                }
-            } ?: return@runCatching 0f
-            if (out.size >= 5) (out[1] + out[3]).coerceIn(0f, 1f) else 0f
-        }.getOrDefault(0f)
     }
 
     /** C2: DBNet ResNet18 text/bubble probability map -> global text ratio + 4x4 bubble cell boxes. */
@@ -2963,6 +2966,15 @@ open class AutoTagger(private val context: Context) {
     }
 
     companion object {
+        /**
+         * 路径 B 的默认阈值：Marqo NSFW 的 p(NSFW) 判定边界。
+         *
+         * 实跑核对（`marqo_nsfw_384_q8.onnx` + Python）：普通 SFW 图 p(NSFW) ≈ 0.09~0.13，
+         * 大块肤色合成图 ≈ 0.46~0.51，真实露骨图通常 > 0.9。0.5 是二分类的标准决策边界，
+         * 既不会把正常图误判，也不会像旧实现那样把「安全概率」当「露骨概率」用。
+         */
+        internal const val MARQO_NSFW_THRESHOLD = 0.5f
+
         private const val NUDE_CLASSES = 22 // 旧 NudeNet 布局（保留解析兼容）
         /** Marqo NSFW（Apache-2.0）：384×384 二分类，输出 [1,2] logits。 */
         private const val NUDE_SIZE = 384

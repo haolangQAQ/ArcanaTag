@@ -298,10 +298,6 @@ class MainActivity : ComponentActivity() {
                                 onPerformanceTierChange = { tier ->
                                     scope.launch { repo.setPerformanceTier(tier) }
                                 },
-                                visualEngineId = loaded.visualEngineId,
-                                onVisualEngineChange = { engineId ->
-                                    scope.launch { repo.setVisualEngineId(engineId) }
-                                },
                                 onAlbumsMainLayoutChange = { layout ->
                                     scope.launch { repo.setAlbumsMainLayout(layout) }
                                 },

@@ -14,7 +14,8 @@ android {
         applicationId = "com.pictag.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 130
+        // 1.3.0 线的第二次构建（真机 4 项修复）；versionCode 递增保证可覆盖安装
+        versionCode = 131
         versionName = "1.3.0"
 
         ndk {

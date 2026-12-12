@@ -28,10 +28,17 @@ data class TranslatedBlock(
     val translation: String,
     /** "JA" / "EN" */
     val lang: String,
-    /** 译文框底的采样底色（ARGB），用于填充覆盖原文与自适应文字颜色。 */
+    /** 覆盖底色（ARGB）：框外缘 2~4px 像素的**中位数**，用于原位盖住原文。 */
     val backgroundColor: Int,
-    /** 是否应使用白字（底色偏暗）。 */
+    /** 是否应使用白字（底色偏暗）。保留给旧缓存/旧调用方，等价于 [textColor] 为白。 */
     val useLightText: Boolean,
+    /**
+     * 译文文字色（ARGB）。
+     *
+     * 默认优先取框内原文墨色（接近原排版观感）；只有墨色与覆盖底色的对比度不足时，
+     * 才退到纯黑/纯白里对比度更高的那个。
+     */
+    val textColor: Int = 0,
 )
 
 /** 单张图的翻译结果。 */
@@ -60,10 +67,11 @@ object ImageTranslator {
     /**
      * 缓存结构版本。
      *
-     * v2：日→中从「只用 ONNX Marian」改为「外置 GGUF 优先 + ONNX 兜底」，
-     * 译文会变好，因此让 v1 缓存自然失效重算（缓存目录可随时重建，不动数据库）。
+     * v2：日→中从「只用 ONNX Marian」改为「外置 GGUF 优先 + ONNX 兜底」。
+     * v3：译文块新增 `textColor`（墨色取色），且覆盖底色改为外缘中位数——
+     *     旧缓存里的配色会明显违和，一并失效重算（只动 cacheDir，不动数据库）。
      */
-    const val CACHE_VERSION = 2
+    const val CACHE_VERSION = 3
 
     /** 送进 GGUF 的上下文最多几条（与 p3b 契约 `takeLast(2)` 对齐）。 */
     private const val CONTEXT_LINES = 2
@@ -288,7 +296,9 @@ object ImageTranslator {
                 recentJa.addLast(line.text)
                 while (recentJa.size > CONTEXT_LINES) recentJa.removeFirst()
             }
-            val bg = sampleBackground(bitmap, line.box)
+            val cover = sampleCoverColor(bitmap, line.box)
+            val ink = sampleInkColor(bitmap, line.box)
+            val textColor = pickTextColor(cover, ink)
             blocks += TranslatedBlock(
                 left = line.box.left,
                 top = line.box.top,
@@ -297,8 +307,9 @@ object ImageTranslator {
                 source = line.text,
                 translation = translated,
                 lang = if (lang == Lang.JA) "JA" else "EN",
-                backgroundColor = bg,
-                useLightText = luminanceOf(bg) < 0.5f,
+                backgroundColor = cover,
+                useLightText = luminanceOf(textColor) > 0.5f,
+                textColor = textColor,
             )
         }
         saveCache(context, mediaId, blocks, bitmap.width, bitmap.height, started)
@@ -307,7 +318,115 @@ object ImageTranslator {
         ImageTranslation(mediaId, bitmap.width, bitmap.height, blocks, elapsed)
     }
 
-    /** 采样框边缘底色（取外扩一圈的像素中位数近似，用平均即可）。 */
+    /**
+     * 采样覆盖底色：**框外缘 2~4px 一圈像素的逐通道中位数**。
+     *
+     * 为什么用中位数而不是均值：气泡边缘常压着线稿/网点，均值会被黑色描边拉暗，
+     * 中位数对这类离群点不敏感，取出来更接近气泡本来的底色。
+     */
+    fun sampleCoverColor(bitmap: Bitmap, box: Rect): Int {
+        val samples = ArrayList<Int>(512)
+        val outer = 4
+        val inner = 2
+        val x0 = (box.left - outer).coerceAtLeast(0)
+        val y0 = (box.top - outer).coerceAtLeast(0)
+        val x1 = (box.right + outer).coerceAtMost(bitmap.width - 1)
+        val y1 = (box.bottom + outer).coerceAtMost(bitmap.height - 1)
+        if (x1 <= x0 || y1 <= y0) return 0xFFFFFFFF.toInt()
+        val stepX = ((x1 - x0) / 24).coerceAtLeast(1)
+        val stepY = ((y1 - y0) / 24).coerceAtLeast(1)
+        var y = y0
+        while (y <= y1) {
+            val inBandY = y < box.top - inner || y > box.bottom + inner
+            var x = x0
+            while (x <= x1) {
+                val inBandX = x < box.left - inner || x > box.right + inner
+                // 只要「环带」：横向或纵向落在框外 2~4px 之间
+                if (inBandY || inBandX) samples += bitmap.getPixel(x, y)
+                x += stepX
+            }
+            y += stepY
+        }
+        if (samples.isEmpty()) return 0xFFFFFFFF.toInt()
+        return medianColor(samples.toIntArray())
+    }
+
+    /**
+     * 采样框内**原文墨色**：取框内亮度最低的 15% 像素的中位数。
+     *
+     * 漫画正文基本是黑字（或深色描边字），取最暗的一撮比取全框均值更稳，
+     * 不会被大面积白色气泡底稀释成浅灰。
+     */
+    fun sampleInkColor(bitmap: Bitmap, box: Rect): Int {
+        val x0 = box.left.coerceAtLeast(0)
+        val y0 = box.top.coerceAtLeast(0)
+        val x1 = box.right.coerceAtMost(bitmap.width - 1)
+        val y1 = box.bottom.coerceAtMost(bitmap.height - 1)
+        if (x1 <= x0 || y1 <= y0) return 0xFF000000.toInt()
+        val stepX = ((x1 - x0) / 20).coerceAtLeast(1)
+        val stepY = ((y1 - y0) / 20).coerceAtLeast(1)
+        val pixels = ArrayList<Int>(512)
+        var y = y0
+        while (y <= y1) {
+            var x = x0
+            while (x <= x1) {
+                pixels += bitmap.getPixel(x, y)
+                x += stepX
+            }
+            y += stepY
+        }
+        if (pixels.isEmpty()) return 0xFF000000.toInt()
+        val sorted = pixels.sortedBy { luminanceOf(it) }
+        val take = (sorted.size * 0.15f).toInt().coerceIn(1, sorted.size)
+        return medianColor(sorted.take(take).toIntArray())
+    }
+
+    /** 逐通道中位数。 */
+    fun medianColor(samples: IntArray): Int {
+        if (samples.isEmpty()) return 0xFF000000.toInt()
+        val r = IntArray(samples.size) { (samples[it] shr 16) and 0xFF }.also { it.sort() }
+        val g = IntArray(samples.size) { (samples[it] shr 8) and 0xFF }.also { it.sort() }
+        val b = IntArray(samples.size) { samples[it] and 0xFF }.also { it.sort() }
+        val mid = samples.size / 2
+        return (0xFF shl 24) or (r[mid] shl 16) or (g[mid] shl 8) or b[mid]
+    }
+
+    /** WCAG 相对亮度（0..1），用于对比度判定。 */
+    fun relativeLuminance(color: Int): Float {
+        fun channel(v: Int): Float {
+            val c = v / 255f
+            return if (c <= 0.03928f) c / 12.92f else Math.pow(((c + 0.055f) / 1.055f).toDouble(), 2.4).toFloat()
+        }
+        val r = channel((color shr 16) and 0xFF)
+        val g = channel((color shr 8) and 0xFF)
+        val b = channel(color and 0xFF)
+        return 0.2126f * r + 0.7152f * g + 0.0722f * b
+    }
+
+    /** WCAG 对比度（1..21）。 */
+    fun contrastRatio(a: Int, b: Int): Float {
+        val la = relativeLuminance(a)
+        val lb = relativeLuminance(b)
+        val hi = maxOf(la, lb)
+        val lo = minOf(la, lb)
+        return (hi + 0.05f) / (lo + 0.05f)
+    }
+
+    /**
+     * 选文字色：**优先贴近原文墨色**，对比度不够才退到黑/白。
+     *
+     * 阈值 4.5 是 WCAG AA 正文标准；低于它说明墨色和底色糊在一起，
+     * 此时在黑/白里挑对比度更高的那个，保证「一定能读」。
+     */
+    fun pickTextColor(cover: Int, ink: Int): Int {
+        val inkRatio = contrastRatio(ink, cover)
+        if (inkRatio >= 4.5f) return ink or (0xFF shl 24)
+        val black = 0xFF000000.toInt()
+        val white = 0xFFFFFFFF.toInt()
+        return if (contrastRatio(black, cover) >= contrastRatio(white, cover)) black else white
+    }
+
+    /** 旧入口保留：等价于覆盖底色采样（外扩一圈的均值近似）。 */
     fun sampleBackground(bitmap: Bitmap, box: Rect): Int {
         val x0 = (box.left - 3).coerceAtLeast(0)
         val y0 = (box.top - 3).coerceAtLeast(0)
@@ -375,6 +494,11 @@ object ImageTranslator {
                     lang = o.optString("lang", "JA"),
                     backgroundColor = o.optInt("bg", 0xFFFFFFFF.toInt()),
                     useLightText = o.optBoolean("light", false),
+                    // 旧缓存没有 tc：按 useLightText 回退成黑/白，仍是可读的
+                    textColor = o.optInt(
+                        "tc",
+                        if (o.optBoolean("light", false)) 0xFFFFFFFF.toInt() else 0xFF111111.toInt(),
+                    ),
                 )
             }
             f.setLastModified(System.currentTimeMillis())
@@ -412,6 +536,7 @@ object ImageTranslator {
                         put("lang", blk.lang)
                         put("bg", blk.backgroundColor)
                         put("light", blk.useLightText)
+                        put("tc", blk.textColor)
                     }
                 )
             }

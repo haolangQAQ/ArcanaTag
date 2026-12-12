@@ -49,9 +49,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
@@ -123,11 +125,8 @@ import com.pictag.app.BuildConfig
 import com.pictag.app.LauncherIconManager
 import com.pictag.app.PickerGuard
 import com.pictag.app.TransferUiState
-import com.pictag.app.data.AiEngine
-import com.pictag.app.data.AiEngineRegistry
-import com.pictag.app.data.AiEngineRole
-import com.pictag.app.data.AiEngineStatus
 import com.pictag.app.data.AppSettings
+import com.pictag.app.data.OfflineModelCatalog
 import com.pictag.app.data.PerformanceTier
 import com.pictag.app.data.SettingsRepository
 import com.pictag.app.data.StorageSlimPreview
@@ -174,8 +173,6 @@ internal fun SettingsScreen(
     onClearDepthCache: () -> Long = { 0L },
     onSerialHighPrecisionChange: (Boolean) -> Unit = {},
     onPerformanceTierChange: (String) -> Unit = {},
-    visualEngineId: String = "",
-    onVisualEngineChange: (String) -> Unit = {},
     onBiometricUnlockChange: (Boolean) -> Unit = {},
     onFlagSecureChange: (Boolean) -> Unit,
     onSetPin: (String) -> Unit,
@@ -582,10 +579,6 @@ internal fun SettingsScreen(
                         vaultStats.pendingCount > 0 -> "待处理 ${vaultStats.pendingCount}"
                         else -> "已就绪"
                     }
-                    LocalAiEngineCard(
-                        selectedVisualId = visualEngineId,
-                        onVisualEngineChange = onVisualEngineChange,
-                    )
                     CollapsibleSettingsCard(
                         icon = Icons.Default.AutoAwesome,
                         title = "AI 自动打标",
@@ -608,7 +601,7 @@ internal fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Text(
-                        text = activeTier.description(context),
+                        text = activeTier.description(),
                         style = MaterialTheme.typography.bodySmall,
                         color = if (activeTier == PerformanceTier.AUTO) {
                             MaterialTheme.colorScheme.primary
@@ -1148,13 +1141,13 @@ internal fun SettingsScreen(
                         }
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             SettingsActionCard(
-                                icon = Icons.Default.AutoAwesome,
+                                icon = Icons.Default.ContentCopy,
                                 title = "重复与近似整理",
                                 subtitle = "精确重复（字节 / 规范化像素）可清理；视觉近似仅供对比与建夹",
                                 onClick = onOpenDuplicateScan,
                             )
                             SettingsActionCard(
-                                icon = Icons.Default.Info,
+                                icon = Icons.Default.BugReport,
                                 title = "诊断日志",
                                 subtitle = "查看最近 200 行 / 复制 / 分享 .log / 清空",
                                 onClick = { showDiagnosticLog = true },
@@ -1245,6 +1238,38 @@ internal fun SettingsScreen(
                             fontSize = 13.sp,
                             lineHeight = 18.sp,
                         )
+                    }
+                    // 离线 AI 模型清单：只列「名称 · 作用 · 许可」，不放任何内部评测备注。
+                    val modelRows = remember { OfflineModelCatalog.rows }
+                    val externalStatus by produceState(
+                        initialValue = OfflineModelCatalog.externalStatus(context),
+                        context,
+                    ) {
+                        while (true) {
+                            value = OfflineModelCatalog.externalStatus(context)
+                            delay(2_000)
+                        }
+                    }
+                    Text(
+                        "离线 AI 模型",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 14.dp, bottom = 4.dp),
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        modelRows.forEach { row ->
+                            val text = if (row.external) {
+                                "${row.name} · ${row.detail}（外置 · $externalStatus） · ${row.license}"
+                            } else {
+                                "${row.name} · ${row.detail} · ${row.license}"
+                            }
+                            Text(
+                                text = text,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontSize = 13.sp,
+                                lineHeight = 18.sp,
+                            )
+                        }
                     }
                     if (!isDecoyMode) {
                         OutlinedButton(
@@ -3047,141 +3072,5 @@ private fun openBatteryUnrestrictedSettings(context: Context, isXiaomi: Boolean)
                 Uri.parse("package:${context.packageName}"),
             ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         )
-    }
-}
-
-/**
- * 本地 AI 引擎面板（Wave2）。
- *
- * 只读展示：引擎、版本、体积、许可、输入输出契约、安装状态与已知限制。
- * 可切换的档位用单选；未安装的档位不可选，且会在摘要里直接说明。
- */
-@Composable
-private fun LocalAiEngineCard(
-    selectedVisualId: String,
-    onVisualEngineChange: (String) -> Unit,
-) {
-    val context = LocalContext.current
-    val all = remember { AiEngineRegistry.all() }
-    val visualEngines = remember { AiEngineRegistry.forRole(AiEngineRole.VISUAL) }
-    // 每 2s 重探一次：外置 GGUF 可能在设置页开着的时候才被 USB 推完（未安装 → 已就绪），
-    // 首次推理预热又会短暂进入「加载中」。只在面板可见时轮询，开销是几次 stat。
-    val installed by produceState(
-        initialValue = AiEngineRegistry.installedIds(context),
-        context,
-    ) {
-        while (true) {
-            value = AiEngineRegistry.installedIds(context)
-            delay(2_000)
-        }
-    }
-    val activeVisual = AiEngineRegistry.resolve(AiEngineRole.VISUAL, selectedVisualId, installed)
-    val others = all.filter { it.role != AiEngineRole.VISUAL }
-    val readyCount = all.count { AiEngineStatus.isReady(context, it, it.id in installed) }
-
-    CollapsibleSettingsCard(
-        icon = Icons.Default.Storage,
-        title = "本地 AI 引擎",
-        summary = "${activeVisual?.displayName ?: "未安装"} · $readyCount/${all.size} 已就绪",
-    ) {
-        Text(
-            "视觉引擎",
-            style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(top = 4.dp, bottom = 6.dp),
-        )
-        visualEngines.forEach { engine ->
-            EngineRow(
-                engine = engine,
-                selected = engine.id == activeVisual?.id,
-                statusText = AiEngineStatus.label(context, engine, engine.id in installed),
-                sizeText = AiEngineStatus.sizeLabel(context, engine),
-                ready = AiEngineStatus.isReady(context, engine, engine.id in installed),
-                onSelect = { onVisualEngineChange(engine.id) },
-            )
-        }
-
-        HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
-
-        Text(
-            "其他引擎",
-            style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(bottom = 6.dp),
-        )
-        others.forEach { engine ->
-            EngineRow(
-                engine = engine,
-                selected = false,
-                statusText = AiEngineStatus.label(context, engine, engine.id in installed),
-                sizeText = AiEngineStatus.sizeLabel(context, engine),
-                ready = AiEngineStatus.isReady(context, engine, engine.id in installed),
-                onSelect = null,
-            )
-        }
-
-        Text(
-            text = "面板只做展示与切换，不会自动下载模型；标为「未安装」的引擎不参与任何计算。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(top = 10.dp, start = 2.dp, end = 2.dp),
-        )
-    }
-}
-
-@Composable
-private fun EngineRow(
-    engine: AiEngine,
-    selected: Boolean,
-    statusText: String,
-    sizeText: String,
-    ready: Boolean,
-    onSelect: (() -> Unit)?,
-) {
-    val canSelect = onSelect != null && engine.selectable && ready
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        if (engine.selectable) {
-            RadioButton(
-                selected = selected,
-                enabled = canSelect,
-                onClick = { if (canSelect) onSelect?.invoke() },
-            )
-        } else {
-            Spacer(modifier = Modifier.width(40.dp))
-        }
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = engine.displayName,
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (ready) {
-                    MaterialTheme.colorScheme.onSurface
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-            )
-            Text(
-                text = "${engine.role.label} · ${engine.version} · $sizeText · $statusText",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(
-                text = engine.license,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            engine.limitations.forEach { note ->
-                Text(
-                    text = "· $note",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.tertiary,
-                )
-            }
-        }
     }
 }
