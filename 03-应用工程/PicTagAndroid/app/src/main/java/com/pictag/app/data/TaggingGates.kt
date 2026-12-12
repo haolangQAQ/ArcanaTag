@@ -64,6 +64,57 @@ object TaggingGates {
 }
 
 /**
+ * 命运之轮（Fortuna）侧挂分支的档位门控（纯函数，便于单测钉死行为）。
+ *
+ * 侧挂适配器吃主干的 4 个中间张量（s2 256×56×56 / s3 512×28×28 / s4 1024×14×14 / pooled 1024），
+ * 只有 448 档的 `student_v3_2_2_fortuna_q8.onnx` 把它们挂在 graph output 上：
+ * - v1（448，命运之轮 / 标准档）：命运之轮档可用；标准档主干没有中间输出，跳过；
+ * - v2.1（384 极速档）：只输出 6 个头，没有 s2/s3/s4/pooled，必须跳过——
+ *   否则会拿 384 档的 `sp_64` 顶替，尺寸对不上直接抛异常。
+ *
+ * 另外两条成本/安全约束：内存档位 < 8G 时侧挂分支只带来延迟不带来收益；
+ * 温控进入 SEVERE 起停止一切非必要分支。
+ */
+object FortunaTierGate {
+
+    /** 低于该内存档位不跑侧挂分支（8G 为当前最低支持档）。 */
+    const val MIN_MEMORY_TIER_GB = 8
+
+    /** `TaggingOptions.memoryTierGb` 的"未知"取值：按可用处理，由 ORT 自身的内存压力兜底。 */
+    const val UNKNOWN_MEMORY_TIER_GB = 0
+
+    /** 该视觉引擎的主干是否暴露侧挂所需的中间张量。 */
+    fun supportsSideAdapter(engineId: String?): Boolean =
+        AiEngineRegistry.exposesFortunaTaps(AiEngineRegistry.byId(engineId))
+
+    /**
+     * 本次打标是否应该跑侧挂分支。
+     *
+     * @param engineId      当前视觉引擎 id
+     * @param memoryTierGb  设备内存档位；[UNKNOWN_MEMORY_TIER_GB] 表示未知
+     * @param thermalStatus `PowerManager.getCurrentThermalStatus()`
+     */
+    fun shouldRunSideAdapter(engineId: String?, memoryTierGb: Int, thermalStatus: Int): Boolean {
+        if (!supportsSideAdapter(engineId)) return false
+        if (memoryTierGb != UNKNOWN_MEMORY_TIER_GB && memoryTierGb < MIN_MEMORY_TIER_GB) return false
+        return thermalStatus < ThermalThrottle.STATUS_SEVERE
+    }
+
+    /** 跳过原因（诊断页/日志用）；返回 null 表示会跑。 */
+    fun skipReason(engineId: String?, memoryTierGb: Int, thermalStatus: Int): String? = when {
+        engineId == AiEngineRegistry.ID_MATTO_V21 ->
+            "极速档（v2.1 384）不暴露 s2/s3/s4/pooled，侧挂分支跳过"
+        !supportsSideAdapter(engineId) ->
+            "当前视觉引擎未暴露 14×14 中间张量，侧挂分支跳过"
+        memoryTierGb != UNKNOWN_MEMORY_TIER_GB && memoryTierGb < MIN_MEMORY_TIER_GB ->
+            "内存档位 ${memoryTierGb}G 低于 ${MIN_MEMORY_TIER_GB}G，侧挂分支跳过"
+        thermalStatus >= ThermalThrottle.STATUS_SEVERE ->
+            "温控状态 $thermalStatus（≥SEVERE），侧挂分支跳过"
+        else -> null
+    }
+}
+
+/**
  * 温控自适应节流。
  *
  * 依据 Android 标准 `PowerManager.getCurrentThermalStatus()`（API 29+）：

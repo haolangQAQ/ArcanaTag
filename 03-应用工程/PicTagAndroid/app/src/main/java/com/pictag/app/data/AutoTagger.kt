@@ -40,6 +40,55 @@ import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.roundToInt
 
+/**
+ * 命运之轮（Fortuna）侧挂分支输出（Wave2）。
+ *
+ * 由主干的 4 个中间张量（s2/s3/s4/pooled）经 `fortuna_side_adapter_q8.onnx` 得到：
+ * - [sp14]：`64×14×14` 局部空间特征（未归一，落盘前需 PQ/4-bit 量化）；
+ * - [embChar] / [embStyle] / [embComp]：角色 / 画风 / 构图三维解耦子空间，各 128-d，已 L2 归一。
+ *
+ * 侧挂分支不可用（引擎档位不对、温控降档、资产缺失）时整份对象为 null，不产出半份数据。
+ */
+data class FortunaSideOutputs(
+    val sp14: FloatArray,
+    val embChar: FloatArray,
+    val embStyle: FloatArray,
+    val embComp: FloatArray,
+) {
+    val isEmpty: Boolean
+        get() = sp14.isEmpty() && embChar.isEmpty() && embStyle.isEmpty() && embComp.isEmpty()
+
+    /** 侧挂适配器的契约尺寸：sp_14 = 64×14×14，三个解耦向量各 128。 */
+    val matchesContract: Boolean
+        get() = sp14.size == FORTUNA_SP14_CHANNELS * FORTUNA_SP14_SIDE * FORTUNA_SP14_SIDE &&
+            embChar.size == FORTUNA_EMB_DIM &&
+            embStyle.size == FORTUNA_EMB_DIM &&
+            embComp.size == FORTUNA_EMB_DIM
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is FortunaSideOutputs) return false
+        return sp14.contentEquals(other.sp14) &&
+            embChar.contentEquals(other.embChar) &&
+            embStyle.contentEquals(other.embStyle) &&
+            embComp.contentEquals(other.embComp)
+    }
+
+    override fun hashCode(): Int {
+        var result = sp14.contentHashCode()
+        result = 31 * result + embChar.contentHashCode()
+        result = 31 * result + embStyle.contentHashCode()
+        result = 31 * result + embComp.contentHashCode()
+        return result
+    }
+
+    companion object {
+        const val FORTUNA_SP14_CHANNELS = 64
+        const val FORTUNA_SP14_SIDE = 14
+        const val FORTUNA_EMB_DIM = 128
+    }
+}
+
 data class TaggingResult(
     val tags: List<String>,
     val isR18: Boolean,
@@ -56,6 +105,8 @@ data class TaggingResult(
     val aestheticScore: Float = 0f,
     val textRatio: Float = 0f,
     val videoRepJpeg: ByteArray? = null,
+    /** 命运之轮侧挂分支输出；非命运之轮档位或门控跳过时为 null。 */
+    val fortuna: FortunaSideOutputs? = null,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -74,7 +125,8 @@ data class TaggingResult(
             faceCount == other.faceCount &&
             aestheticScore == other.aestheticScore &&
             textRatio == other.textRatio &&
-            videoRepJpeg.contentEquals(other.videoRepJpeg)
+            videoRepJpeg.contentEquals(other.videoRepJpeg) &&
+            fortuna == other.fortuna
     }
 
     override fun hashCode(): Int {
@@ -93,6 +145,7 @@ data class TaggingResult(
         result = 31 * result + aestheticScore.hashCode()
         result = 31 * result + textRatio.hashCode()
         result = 31 * result + (videoRepJpeg?.contentHashCode() ?: 0)
+        result = 31 * result + (fortuna?.hashCode() ?: 0)
         return result
     }
 }
@@ -109,6 +162,8 @@ internal class StudentHeads(
     val jtp: FloatArray,
     val gate: FloatArray,
     val aesthetic: Float,
+    /** 命运之轮侧挂分支输出；未启用/门控跳过时为 null。 */
+    val fortuna: FortunaSideOutputs? = null,
 )
 
 data class TagDiagnostics(
@@ -268,6 +323,14 @@ open class AutoTagger(private val context: Context) {
     // Stage 1: Light Group
     @Volatile private var wdSlot: ManagedOrtSession? = null
 
+    /**
+     * Wave2：命运之轮（Fortuna）侧挂适配器会话。
+     *
+     * 14 MB，只在 448 档（`student_v3_2_2_fortuna_q8.onnx`）且门控通过时懒加载；
+     * 吃主干的 s2/s3/s4/pooled 四个中间张量，产出 sp_14 + 三维解耦向量。
+     */
+    @Volatile private var fortunaSideSlot: ManagedOrtSession? = null
+
     // v2 student_pro_q8 的附加输出改为**单次推理返回值**（WP2 5.1）：
     // 以前用三个 @Volatile 字段共享，诊断与打标交错时会串图，
     // 且"分数相同"时无法判断本次是否真的产出新值。
@@ -339,6 +402,8 @@ open class AutoTagger(private val context: Context) {
             // 换引擎必须释放旧会话：否则会用旧模型继续推理，产出的向量与设置不一致。
             visualEngineId = requested
             runCatching { releaseWd14Session() }
+            // 侧挂适配器绑定 448 档中间张量，换到别的档位就没有输入了，必须一起释放。
+            runCatching { releaseFortunaSideSession() }
         }
     }
 
@@ -367,7 +432,7 @@ open class AutoTagger(private val context: Context) {
      */
     fun inFlightInferenceCount(): Int = listOfNotNull(
         wdSlot, camieSlot, nudeSlot, nsfwSlot, c2Slot, c4Slot,
-        siglipVisionSlot, dinoSlot, jtpSlot, siglipTextSlot,
+        siglipVisionSlot, dinoSlot, jtpSlot, siglipTextSlot, fortunaSideSlot,
     ).sumOf { it.inFlightCount() }
 
     /** True only after Stage 1 native ORT sessions actually loaded on device. */
@@ -403,10 +468,14 @@ open class AutoTagger(private val context: Context) {
         val wdSessionCreated = createSessionFromBuffer(wdMapped, threads, allowAccel = true)
         wdSlot = ManagedOrtSession(wdSessionCreated, wdMapped, wdSessionCreated.inputNames.first())
 
+        // 侧挂适配器绑定 448 档中间张量；当前档位用不上就顺手释放，别白占 14 MB。
+        if (!FortunaTierGate.supportsSideAdapter(visualEngineId)) releaseFortunaSideSession()
+
         // v1.2.9：C4 动漫人脸模型已移除，人脸焦点检测降级为空结果（见 runC4AnimeFace）。
         val activeAux = ""
         modelStatus = "零拷贝内存映射 · Student v3.2.2 (${wdTagNames.size}词条)" +
             (if (activeAux.isNotEmpty()) "+$activeAux" else "") +
+            (if (FortunaTierGate.supportsSideAdapter(visualEngineId)) " · 命运之轮侧挂就绪" else "") +
             " + 按需辅助模型 · 多视野精细增强"
     }
 
@@ -457,6 +526,7 @@ open class AutoTagger(private val context: Context) {
     @Synchronized
     fun releaseStage1Sessions() {
         releaseWd14Session()
+        releaseFortunaSideSession()
         releaseNudeSession()
         releaseNsfwSession()
         releaseC2Session()
@@ -467,6 +537,7 @@ open class AutoTagger(private val context: Context) {
     @Synchronized
     fun releaseAuxSessionsOnly() {
         releaseCamieSession()
+        releaseFortunaSideSession()
         releaseNudeSession()
         releaseNsfwSession()
         releaseC2Session()
@@ -582,6 +653,100 @@ open class AutoTagger(private val context: Context) {
         old?.requestClose()
     }
 
+    /**
+     * 释放命运之轮侧挂适配器（14 MB）。
+     *
+     * 换视觉档位、Stage 1 整体释放、内存告警时都会走这里；正在推理的调用由
+     * [ManagedCloseable] 的 in-flight 计数兜底，不会在推理中途关会话。
+     */
+    @Synchronized
+    fun releaseFortunaSideSession() {
+        val old = fortunaSideSlot
+        fortunaSideSlot = null
+        old?.requestClose()
+    }
+
+    /**
+     * 懒加载侧挂适配器会话。
+     *
+     * 资产缺失、哈希不符或 ORT 建会话失败时返回 null 并释放半成品，
+     * 调用方按"侧挂不可用"降级——绝不因为一个可选分支把整张图的打标搞失败。
+     */
+    @Synchronized
+    private fun ensureFortunaSideLoaded(): ManagedOrtSession? {
+        fortunaSideSlot?.takeIf { it.isActive }?.let { return it }
+        return runCatching {
+            val mapped = mapAssetBuffer(ASSET_FORTUNA_SIDE, FORTUNA_SIDE_SHA256) ?: return null
+            // 侧挂只有 14 MB、算子少，2 线程足够；给主干留出线程预算。
+            val created = createPlainSessionFromBuffer(mapped, lastThreads.coerceIn(1, 2))
+            ManagedOrtSession(created, mapped, created.inputNames.first()).also { fortunaSideSlot = it }
+        }.onFailure {
+            AppLogger.e("AutoTagger", "Fortuna 侧挂适配器加载失败", it)
+            releaseFortunaSideSession()
+        }.getOrNull()
+    }
+
+    /** 当前温控状态（API < 29 或取不到时按 NONE 处理，不影响主链路）。 */
+    private fun currentThermalStatus(): Int = runCatching {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return@runCatching ThermalThrottle.STATUS_NONE
+        }
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+            ?: return@runCatching ThermalThrottle.STATUS_NONE
+        pm.currentThermalStatus
+    }.getOrDefault(ThermalThrottle.STATUS_NONE)
+
+    /**
+     * 本次打标是否应该跑命运之轮侧挂分支。
+     *
+     * 只看档位/内存/温控三条纯条件（[FortunaTierGate]），不看资产是否存在——
+     * 资产缺失由 [ensureFortunaSideLoaded] 返回 null 兜底，两者职责分开才好测。
+     */
+    internal fun shouldRunFortunaSide(): Boolean = FortunaTierGate.shouldRunSideAdapter(
+        engineId = visualEngineId,
+        memoryTierGb = options.memoryTierGb,
+        thermalStatus = currentThermalStatus(),
+    )
+
+    /** 诊断页/日志用：侧挂分支当前为什么跑或不跑。 */
+    internal fun fortunaSideStatus(): String {
+        val reason = FortunaTierGate.skipReason(
+            engineId = visualEngineId,
+            memoryTierGb = options.memoryTierGb,
+            thermalStatus = currentThermalStatus(),
+        )
+        return reason ?: "命运之轮侧挂分支启用（${AiEngineRegistry.ID_FORTUNA_V1}）"
+    }
+
+    /**
+     * 把主干的 4 个中间张量喂给侧挂适配器。
+     *
+     * 主干输出名是图节点名而不是 `s2/s3/s4/pooled`，必须按契约映射；
+     * 任何一个缺失就直接返回 null（说明当前档位根本没有这些张量）。
+     */
+    private fun runFortunaSideFrom(result: OrtSession.Result): FortunaSideOutputs? {
+        val s2 = (result.get(FORTUNA_TAP_S2).orElse(null) as? OnnxTensor) ?: return null
+        val s3 = (result.get(FORTUNA_TAP_S3).orElse(null) as? OnnxTensor) ?: return null
+        val s4 = (result.get(FORTUNA_TAP_S4).orElse(null) as? OnnxTensor) ?: return null
+        val pooled = (result.get(FORTUNA_TAP_POOLED).orElse(null) as? OnnxTensor) ?: return null
+        val slot = ensureFortunaSideLoaded() ?: return null
+        return runCatching {
+            slot.useSession { session, _ ->
+                session.run(
+                    mapOf("s2" to s2, "s3" to s3, "s4" to s4, "pooled" to pooled),
+                ).use { out ->
+                    FortunaSideOutputs(
+                        sp14 = readTensorFloats(out, "sp_14"),
+                        embChar = readTensorFloats(out, "emb_char"),
+                        embStyle = readTensorFloats(out, "emb_style"),
+                        embComp = readTensorFloats(out, "emb_comp"),
+                    )
+                }
+            }
+        }.onFailure {
+            AppLogger.e("AutoTagger", "Fortuna 侧挂推理失败", it)
+        }.getOrNull()
+    }
 
     @Synchronized
     fun releaseAllSessions() {
@@ -940,6 +1105,7 @@ open class AutoTagger(private val context: Context) {
                 faceCount = c4Result.faceCount,
                 aestheticScore = aestheticScore,
                 textRatio = c2Result.textRatio,
+                fortuna = wd.fortuna,
             )
         } finally {
             bitmap.recycle()
@@ -1859,7 +2025,7 @@ open class AutoTagger(private val context: Context) {
             tagCount = wdTagNames.size,
             modelStatus = modelStatus,
             filenameTags = filenameMatches.map { it.first.zh },
-            rawStats = lastRawStats,
+            rawStats = lastRawStats + " | " + fortunaSideStatus(),
             thresholdSample = listOf("solo", "multiple", "gag", "white_pantyhose")
                 .mapNotNull { id ->
                     catalog?.byId?.get(id)?.let { "${it.id}=${it.threshold}/${it.excludeThreshold}" }
@@ -1908,6 +2074,9 @@ open class AutoTagger(private val context: Context) {
         val input = wdConvNextInput(bitmap)
         var jtpOut: FloatArray = FloatArray(0)
         var aestheticOut: Float = 0f
+        // 门控在推理前判定一次：门控不过就不读中间张量、不加载侧挂会话。
+        val fortunaWanted = shouldRunFortunaSide()
+        var fortunaOut: FortunaSideOutputs? = null
         val flat = slot.useSession { session, inputName ->
             val tensor = OnnxTensor.createTensor(
                 env,
@@ -1924,6 +2093,8 @@ open class AutoTagger(private val context: Context) {
                         t.floatBuffer.rewind()
                         if (t.floatBuffer.remaining() > 0) aestheticOut = t.floatBuffer.get(0)
                     }
+                    // 命运之轮：同一份 Result 里顺带取 s2/s3/s4/pooled，喂给侧挂适配器。
+                    if (fortunaWanted) fortunaOut = runFortunaSideFrom(result)
                     val output = (result.get("logits_d").orElse(null) as? OnnxTensor)
                         ?: (result.get(0) as OnnxTensor)
                     readProbabilityBuffer(output, wdSuppressed)
@@ -1973,7 +2144,14 @@ open class AutoTagger(private val context: Context) {
                 scores[name] = flat[index]
             }
         }
-        return StudentHeads(probs = flat, scores = scores, jtp = jtpOut, gate = gate, aesthetic = aestheticOut)
+        return StudentHeads(
+            probs = flat,
+            scores = scores,
+            jtp = jtpOut,
+            gate = gate,
+            aesthetic = aestheticOut,
+            fortuna = fortunaOut,
+        )
     }
 
     /** 读取一个 float 输出并就地做 sigmoid；[suppress] 命中的列强清零（mask_d=0 / R18 黑名单）。 */
@@ -2796,6 +2974,20 @@ open class AutoTagger(private val context: Context) {
         private const val ASSET_WD = "models/student_v3_2_2_q8.onnx"
         private const val WD_SHA256 =
             "91595d6545e0c46963fa04d2aa686def08311de843591b36392545977f74bcd1"
+
+        // Wave2 命运之轮（Fortuna）：同一 448 主干 + 14 MB Ladder Side-Adapter。
+        // 主干把 s2/s3/s4/pooled 挂在 graph output 上，但输出名是图节点名，
+        // 不能直接叫 "s2"——侧挂适配器的输入名才是 s2/s3/s4/pooled，两者在 runFortunaSideFrom 里映射。
+        private const val ASSET_FORTUNA_SIDE = "models/fortuna_side_adapter_q8.onnx"
+        private const val FORTUNA_SIDE_SHA256 =
+            "8eb6cb09a117093d7a8ab290b5843c1fea1e336aba9ed426ae81958941c6ac1b"
+        private const val FORTUNA_TAP_S2 =
+            "/stages/stages.2/downsample/downsample.0/Transpose_1_output_0"
+        private const val FORTUNA_TAP_S3 =
+            "/stages/stages.3/downsample/downsample.0/Transpose_1_output_0"
+        private const val FORTUNA_TAP_S4 =
+            "/stages/stages.3/blocks/blocks.2/Add_output_0"
+        private const val FORTUNA_TAP_POOLED = "/head/flatten/Flatten_output_0"
 
         // v3.2.2 统一词表（taxonomy.json 冻结版）：[name, mask_d, category] + R18 黑名单
         private const val ASSET_WD_CSV = "models/pictag_v322_wd_tags.json"

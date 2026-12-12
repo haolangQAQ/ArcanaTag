@@ -70,6 +70,10 @@ object AiEngineRegistry {
     // ── 视觉 ────────────────────────────────────────────────────────────────
     const val ID_MATTO_V1 = "matto_v1_v322_q8"
     const val ID_MATTO_V21 = "matto_v21_q8"
+    const val ID_FORTUNA_V1 = "fortuna_v1_q8"
+
+    /** 侧挂适配器文件名（与 [fortunaV1] 的第二个资产一致）。 */
+    const val FORTUNA_SIDE_ADAPTER_FILE = "fortuna_side_adapter_q8.onnx"
 
     // ── 文本 ────────────────────────────────────────────────────────────────
     const val ID_MAGO_V1 = "mago_v1_q8"
@@ -120,6 +124,42 @@ object AiEngineRegistry {
         limitations = listOf(
             "同协议 F1 尚未追上 v3.2.2（0.30362 vs 0.63386），仅供低内存/极速场景手动切换",
             "输入 384×384，与标准档的 448×448 不同，切换后语义/视觉向量需重算",
+        ),
+    )
+
+    /**
+     * 命运之轮（Fortuna）：冻结的 v3.2.2 主干 + 14 MB Ladder Side-Adapter。
+     *
+     * 主干比标准档多暴露 4 个中间输出（s2 256×56×56 / s3 512×28×28 / s4 1024×14×14 / pooled 1024），
+     * 侧挂适配器吃这 4 个张量，产出 `sp_14` 局部空间特征 + 角色/画风/构图三个 128-d 解耦向量。
+     */
+    val fortunaV1 = AiEngine(
+        id = ID_FORTUNA_V1,
+        tarotName = "命运之轮",
+        displayName = "命运之轮 · 解耦视觉（Wave2）",
+        role = AiEngineRole.VISUAL,
+        version = "v1",
+        license = "Apache-2.0（v3.2.2 蒸馏学生主干 + Ladder Side-Adapter）",
+        inputSpec = "448×448 BGR，白底等比居中，[-1,1]（与标准档同一套预处理）",
+        outputSpec = "主干 10 输出（含 s2/s3/s4/pooled 中间张量）+ 侧挂 sp_14 64×14×14 / " +
+            "emb_char 128 / emb_style 128 / emb_comp 128（均 L2 归一，sp_14 未归一）",
+        assets = listOf(
+            EngineAsset(
+                assetPath = "models/student_v3_2_2_fortuna_q8.onnx",
+                bytes = 138_235_070L,
+                sha256 = "478a2c0d0c746bdce18a40c17795dff8d46acc54b1e37fad96c28170236289c8",
+            ),
+            EngineAsset(
+                assetPath = "models/fortuna_side_adapter_q8.onnx",
+                bytes = 13_990_158L,
+                sha256 = "8eb6cb09a117093d7a8ab290b5843c1fea1e336aba9ed426ae81958941c6ac1b",
+            ),
+        ),
+        selectable = true,
+        limitations = listOf(
+            "标签/语义向量与标准档同源，切换只为拿到 4 个中间张量与三维解耦向量，不提升标签精度",
+            "侧挂适配器只支持 448 档；极速档（v2.1 384）不暴露 s2/s3/s4/pooled，门控会自动跳过",
+            "OC 白化矩阵（W_char 32 KB）与图文融合头未接入，角色/构图向量当前只做诊断输出",
         ),
     )
 
@@ -225,6 +265,7 @@ object AiEngineRegistry {
     fun all(): List<AiEngine> = listOf(
         mattoV1,
         mattoV21,
+        fortunaV1,
         magoV1,
         ppocrV4,
         nsfwCurrent,
@@ -259,6 +300,18 @@ object AiEngineRegistry {
         ID_MATTO_V21 -> 384
         else -> 448
     }
+
+    /**
+     * 该引擎的主干是否暴露 Fortuna 侧挂所需的 4 个中间张量（s2/s3/s4/pooled）。
+     *
+     * 只有 [ID_FORTUNA_V1] 的 `student_v3_2_2_fortuna_q8.onnx` 把它们挂在 graph output 上；
+     * 标准档与 v2.1 极速档都没有，因此侧挂分支必须靠这里判定，不能只看"资产是否存在"。
+     */
+    fun exposesFortunaTaps(engine: AiEngine?): Boolean = engine?.id == ID_FORTUNA_V1
+
+    /** 侧挂适配器资产（未登记时返回 null，链路按"不可用"降级）。 */
+    fun fortunaSideAdapterAsset(): EngineAsset? =
+        byId(ID_FORTUNA_V1)?.assets?.firstOrNull { it.assetPath.endsWith(FORTUNA_SIDE_ADAPTER_FILE) }
 
     /**
      * 探测资产是否真的在包内。
