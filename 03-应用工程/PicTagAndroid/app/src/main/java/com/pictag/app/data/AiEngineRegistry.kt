@@ -262,10 +262,19 @@ object AiEngineRegistry {
      */
     fun installedIds(context: Context): Set<String> {
         val assets = context.assets
+        val listings = HashMap<String, Set<String>>()
+        fun entriesOf(dir: String): Set<String> = listings.getOrPut(dir) {
+            runCatching { assets.list(dir)?.toSet() ?: emptySet() }.getOrDefault(emptySet())
+        }
+        // 只做目录列举，不 open：assets 里现在有 450MB+ 模型，逐个 open 会把测试 JVM 拖进 OOM。
+        fun exists(path: String): Boolean {
+            val slash = path.lastIndexOf('/')
+            val dir = if (slash >= 0) path.substring(0, slash) else ""
+            val name = if (slash >= 0) path.substring(slash + 1) else path
+            return name in entriesOf(dir)
+        }
         return all().filter { engine ->
-            engine.assets.isNotEmpty() && engine.assets.all { asset ->
-                runCatching { assets.open(asset.assetPath).close() }.isSuccess
-            }
+            engine.assets.isNotEmpty() && engine.assets.all { exists(it.assetPath) }
         }.mapTo(HashSet()) { it.id }
     }
 }

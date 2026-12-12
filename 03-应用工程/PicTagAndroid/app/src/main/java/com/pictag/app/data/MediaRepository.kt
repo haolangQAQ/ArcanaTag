@@ -4096,6 +4096,12 @@ class MediaRepository(
                 base.copy(
                     siglipVec = siglipOut,
                     dinov2Vec = dinoOut,
+                    // 记录产出本行向量的引擎：切换引擎后靠它判断哪些行需要重算。
+                    visualEngineId = if (siglipOut != null || dinoOut != null) {
+                        autoTagger.visualEngineId
+                    } else {
+                        base.visualEngineId
+                    },
                     stageMask = base.stageMask or
                         STAGE_SIGLIP_ATTEMPTED or
                         (if (siglipOut != null) STAGE_SIGLIP else 0) or
@@ -4353,6 +4359,25 @@ class MediaRepository(
     }
 
     /** Backfills Stage 2 (SigLIP2) and Stage 3 (JTP-3) AI features for legacy v1.1 items. */
+    /**
+     * 视觉引擎切换后的向量重算（Wave2）。
+     *
+     * 只作废旧引擎产出的向量，不动标签与稀疏特征；随后由回填链路按新引擎重算。
+     * 返回作废行数——0 表示无需重算（例如用户切回原引擎）。
+     */
+    suspend fun invalidateVectorsForVisualEngine(engineId: String): Int = withContext(Dispatchers.IO) {
+        val safe = AiEngineRegistry.byId(engineId)
+            ?.takeIf { it.role == AiEngineRole.VISUAL }
+            ?.id
+            ?: return@withContext 0
+        val affected = mediaDao.invalidateVectorsForEngineChange(safe)
+        if (affected > 0) {
+            invalidateAiCaches()
+            AppLogger.i("AiEngine", "视觉引擎切换为 $safe，作废 $affected 行旧向量")
+        }
+        affected
+    }
+
     suspend fun backfillAiFeaturesIfNeeded(
         options: TaggingOptions = TaggingOptions(),
         onProgress: (TaggingProgress) -> Unit = {},

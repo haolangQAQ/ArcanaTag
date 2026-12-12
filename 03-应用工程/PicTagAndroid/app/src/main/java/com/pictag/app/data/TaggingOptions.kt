@@ -101,6 +101,12 @@ data class TaggingOptions(
      * 只有用户在单图上主动点精标时才置 true，此时才启用 TTA。
      */
     val manualPrecise: Boolean = false,
+    /**
+     * 视觉引擎 id（见 [AiEngineRegistry]）。空串 = 默认档（愚者 · 标准视觉）。
+     *
+     * 输入尺寸、模型资产都由它决定，预处理不能再写死 448。
+     */
+    val visualEngineId: String = "",
 ) {
     val clampedMaxTags: Int
         get() = maxTags.coerceIn(1, 34)
@@ -243,5 +249,6 @@ fun AppSettings.toTaggingOptions(memoryTierGb: Int = 8): TaggingOptions {
         thresholdOverrides = tagThresholds,
         memoryTierGb = memoryTierGb,
         serialHighPrecision = serialHighPrecision,
+        visualEngineId = visualEngineId,
     )
 }

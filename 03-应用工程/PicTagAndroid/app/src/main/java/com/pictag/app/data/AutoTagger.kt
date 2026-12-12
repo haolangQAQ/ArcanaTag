@@ -291,6 +291,8 @@ open class AutoTagger(private val context: Context) {
 
     // On-Demand Text Search
     @Volatile private var siglipTextSlot: ManagedOrtSession? = null
+
+    @Volatile private var magoTokenizer: MagoTokenizer.Model? = null
     private var tokenizer: BertWordPieceTokenizer? = null
     private val textQueryCache = LruCache<String, FloatArray>(64)
     private val textReleaseLock = Any()
@@ -323,7 +325,35 @@ open class AutoTagger(private val context: Context) {
 
     open fun configure(options: TaggingOptions) {
         this.options = options
+        val requested = AiEngineRegistry.byId(options.visualEngineId)
+            ?.takeIf { it.role == AiEngineRole.VISUAL }
+            ?.id
+            ?: AiEngineRegistry.ID_MATTO_V1
+        if (requested != visualEngineId) {
+            // 换引擎必须释放旧会话：否则会用旧模型继续推理，产出的向量与设置不一致。
+            visualEngineId = requested
+            runCatching { releaseWd14Session() }
+        }
     }
+
+    /** 当前视觉引擎 id（默认「愚者 · 标准视觉」）。 */
+    @Volatile
+    internal var visualEngineId: String = AiEngineRegistry.ID_MATTO_V1
+        private set
+
+    /** 当前引擎的输入边长：384（极速档）/ 448（标准档）。 */
+    internal val visualInputSide: Int
+        get() = AiEngineRegistry.visualInputSide(AiEngineRegistry.byId(visualEngineId))
+
+    /** 当前引擎的模型资产路径与期望哈希。 */
+    private val wdAssetPath: String
+        get() = AiEngineRegistry.byId(visualEngineId)?.assets?.firstOrNull()?.assetPath
+            ?: ASSET_WD
+
+    private val wdAssetSha: String
+        get() = AiEngineRegistry.byId(visualEngineId)?.assets?.firstOrNull()
+            ?.sha256?.takeIf { it.isNotBlank() }
+            ?: WD_SHA256
 
     /**
      * 当前 in-flight 推理数（WP1 4.5）：资源终态必须以真实计数为准，
@@ -353,7 +383,7 @@ open class AutoTagger(private val context: Context) {
 
         ensureWdMetadataLoaded()
 
-        val wdMapped = requireMappedAsset(ASSET_WD, WD_SHA256, "主识别模型 ConvNeXt v3")
+        val wdMapped = requireMappedAsset(wdAssetPath, wdAssetSha, "主识别模型（${visualEngineId}）")
 
         onStatus("正在初始化本地多模型引擎…")
         // 线程档位：8G=3、12G/16G+=4（骁龙/天玑/麒麟统一按物理内存分档，不依赖 SoC 型号）
@@ -598,6 +628,12 @@ open class AutoTagger(private val context: Context) {
             scheduleTextSessionIdleRelease()
             return it
         }
+        // Wave2：优先走魔术师（Mago）文本塔，768 维与图像 emb_sem 同空间。
+        encodeWithMago(trimmed)?.let { vec ->
+            textQueryCache.put(normalizedKey, vec)
+            scheduleTextSessionIdleRelease()
+            return vec
+        }
         return try {
             val tok = tokenizer ?: BertWordPieceTokenizer.load(context).also { tokenizer = it }
             if (siglipTextSlot?.isActive != true) {
@@ -639,6 +675,53 @@ open class AutoTagger(private val context: Context) {
             textQueryCache.put(normalizedKey, normed)
             scheduleTextSessionIdleRelease()
             normed
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** 魔术师（Mago）文本塔编码；资产缺失或推理失败返回 null，由调用方降级为标签搜索。 */
+    @Synchronized
+    private fun encodeWithMago(query: String): FloatArray? {
+        val model = magoTokenizer ?: MagoTokenizer.load(context)?.also { magoTokenizer = it } ?: return null
+        val ids = MagoTokenizer.encode(model, query)
+        val mask = MagoTokenizer.attentionMask(ids)
+        return try {
+            if (siglipTextSlot?.isActive != true) {
+                val mapped = mapAssetBuffer(ASSET_MAGO_TEXT, MAGO_TEXT_SHA256) ?: return null
+                val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
+                val created = createPlainSessionFromBuffer(mapped, threads)
+                siglipTextSlot = ManagedOrtSession(created, mapped, "input_ids")
+            }
+            val slot = siglipTextSlot ?: return null
+            slot.useSession { session, _ ->
+                val idsTensor = OnnxTensor.createTensor(
+                    env,
+                    LongBuffer.wrap(ids),
+                    longArrayOf(1, ids.size.toLong()),
+                )
+                val maskTensor = OnnxTensor.createTensor(
+                    env,
+                    LongBuffer.wrap(mask),
+                    longArrayOf(1, mask.size.toLong()),
+                )
+                try {
+                    session.run(
+                        mapOf("input_ids" to idsTensor, "attention_mask" to maskTensor),
+                        setOf("emb_sem"),
+                    ).use { result ->
+                        val outTensor = result.get("emb_sem").orElse(result.get(0)) as OnnxTensor
+                        val buf = outTensor.floatBuffer
+                        buf.rewind()
+                        val vec = FloatArray(buf.remaining()).also { buf.get(it) }
+                        // 模型输出已 L2 归一，这里再归一一次以抵消量化误差
+                        AiFeatureCodec.l2Normalize(vec)
+                    }
+                } finally {
+                    idsTensor.close()
+                    maskTensor.close()
+                }
+            }
         } catch (_: Throwable) {
             null
         }
@@ -1795,7 +1878,7 @@ open class AutoTagger(private val context: Context) {
             val tensor = OnnxTensor.createTensor(
                 env,
                 FloatBuffer.wrap(input),
-                longArrayOf(1, 3, 448, 448),
+                longArrayOf(1, 3, visualInputSide.toLong(), visualInputSide.toLong()),
             )
             try {
                 session.run(mapOf(inputName to tensor)).use { result ->
@@ -2201,7 +2284,7 @@ open class AutoTagger(private val context: Context) {
                 val tensor = OnnxTensor.createTensor(
                     env,
                     FloatBuffer.wrap(input),
-                    longArrayOf(1, 3, 448, 448),
+                    longArrayOf(1, 3, visualInputSide.toLong(), visualInputSide.toLong()),
                 )
                 try {
                     session.run(mapOf(inputName to tensor)).use { res ->
@@ -2389,30 +2472,32 @@ open class AutoTagger(private val context: Context) {
     internal fun wdConvNextInput(bitmap: Bitmap): FloatArray {
         val width = bitmap.width
         val height = bitmap.height
-        val side = maxOf(width, height).coerceAtLeast(1)
+        val sourceSide = maxOf(width, height).coerceAtLeast(1)
+        // 输入边长由视觉引擎决定：标准档 448，Wave2 极速档 384（不能写死）。
+        val side = visualInputSide
         bitmap.density = Bitmap.DENSITY_NONE
-        val scaled = Bitmap.createBitmap(448, 448, Bitmap.Config.ARGB_8888)
+        val scaled = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
         scaled.density = Bitmap.DENSITY_NONE
         val canvas = Canvas(scaled)
         canvas.drawColor(Color.WHITE)
-        val scale = 448f / side.toFloat()
+        val scale = side.toFloat() / sourceSide.toFloat()
         val drawW = width * scale
         val drawH = height * scale
-        val left = (448f - drawW) / 2f
-        val top = (448f - drawH) / 2f
+        val left = (side - drawW) / 2f
+        val top = (side - drawH) / 2f
         canvas.drawBitmap(
             bitmap,
             Rect(0, 0, width, height),
             RectF(left, top, left + drawW, top + drawH),
             Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG),
         )
-        val pixels = IntArray(448 * 448)
-        scaled.getPixels(pixels, 0, 448, 0, 0, 448, 448)
+        val pixels = IntArray(side * side)
+        scaled.getPixels(pixels, 0, side, 0, 0, side, side)
         scaled.recycle()
 
-        val data = FloatArray(3 * 448 * 448)
-        // v3.2.2 student_v3_2_2_q8：NCHW、BGR、[-1,1]，白底等比居中（与 Phase 4 导出契约严格一致）
-        val plane = 448 * 448
+        val data = FloatArray(3 * side * side)
+        // NCHW、BGR、[-1,1]，白底等比居中（v3.2.2 与 Wave2 v2.1 契约一致，仅边长不同）
+        val plane = side * side
         var offset = 0
         for (pixel in pixels) {
             data[offset] = (pixel and 0xFF) / 127.5f - 1f
@@ -2630,6 +2715,10 @@ open class AutoTagger(private val context: Context) {
         private const val CAMIE_SIZE = 512
 
         private const val ASSET_SIGLIP_TEXT = "models/semantic_text_q8.onnx"
+        // Wave2：魔术师文本塔（768 维，与图像 emb_sem 同空间）
+        private const val ASSET_MAGO_TEXT = "models/arcana_mago_v1_q8.onnx"
+        private const val MAGO_TEXT_SHA256 =
+            "038375cd97804a60ac2d543ba552ca3e14eeacfafe725bee396d5fa238ae72d4"
         private const val SIGLIP_TEXT_SHA256 =
             "217af5632fef11d24516aa1353d2d9953cab13e3a2bea3c87f3ed9907b1d0555"
 

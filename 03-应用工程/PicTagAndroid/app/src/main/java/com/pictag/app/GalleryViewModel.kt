@@ -436,6 +436,21 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
      * - 任务挂在 viewModelScope，关闭弹层不会取消；
      * - 成功后才由界面移除候选，失败保留候选并展示原因。
      */
+    /**
+     * 视觉引擎切换：作废旧引擎产出的向量，后续由回填链路按新引擎重算（Wave2）。
+     *
+     * 只作废不自动全量重算——大库重算属于用户可见的长任务，由用户主动触发回填。
+     */
+    fun onVisualEngineChanged(engineId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val affected = runCatching { repository.invalidateVectorsForVisualEngine(engineId) }
+                .getOrDefault(0)
+            if (affected > 0) {
+                AppLogger.i("AiEngine", "视觉引擎切换，作废 $affected 项旧向量")
+            }
+        }
+    }
+
     fun mergeSimilarIntoAlbum(
         targetAlbumId: Long?,
         name: String,

@@ -34,6 +34,13 @@ class AppLoggerRotationTest {
         val current = File(dir, "pictag.log")
         val one = File(dir, "pictag.1.log")
         val two = File(dir, "pictag.2.log")
+        // 写盘是异步的：并发跑整套用例时 flush() 返回后落盘可能还差一拍，
+        // 这里给轮转文件一个有界等待，避免用固定时序断言异步行为。
+        val deadline = System.currentTimeMillis() + 5_000
+        while (System.currentTimeMillis() < deadline && !two.exists()) {
+            AppLogger.flush()
+            Thread.sleep(20)
+        }
         assertTrue("当前日志必须存在", current.exists())
         assertTrue("必须产生第一份轮转", one.exists())
         assertTrue("必须产生第二份轮转", two.exists())

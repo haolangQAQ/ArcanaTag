@@ -96,3 +96,6 @@ Thumbs.db
 
 # === 已移除的 AGPL 模型归档（不进 APK）===
 /03-应用工程/PicTagAndroid/_archive/
+
+# === Wave2 AutoDL 产物（不入库，等单独接翻译链路）===
+/arcana_wave2_release/

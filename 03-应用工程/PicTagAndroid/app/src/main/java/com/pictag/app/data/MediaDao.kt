@@ -382,6 +382,22 @@ interface MediaDao {
     )
     suspend fun mediaMissingFeatureStage(requiredMask: Int, attemptedMask: Int = 0): List<MediaEntity>
 
+    /**
+     * 视觉引擎切换后作废旧向量（Wave2）。
+     *
+     * 只清"不属于当前引擎"的行：`siglipVec`/`dinov2Vec` 置空、来源标记归零、
+     * 抹掉与向量相关的阶段位（SIGLIP=2 / SIGLIP_ATTEMPTED=8 / DINO=32 / DINO_ATTEMPTED=64），
+     * 保留 `wdJtpSparse` 与轻量阶段（标签不受视觉引擎影响）。
+     *
+     * 返回受影响行数，供上层决定是否提示"需要重新建立索引"。
+     */
+    @Query(
+        "UPDATE media_ai_features SET siglipVec = NULL, dinov2Vec = NULL, " +
+            "stageMask = stageMask & ~2 & ~8 & ~32 & ~64, visualEngineId = '' " +
+            "WHERE visualEngineId != :engineId",
+    )
+    suspend fun invalidateVectorsForEngineChange(engineId: String): Int
+
     @Query("DELETE FROM media_ai_features WHERE mediaId = :mediaId")
     suspend fun deleteAiFeature(mediaId: Long)
 

@@ -998,7 +998,10 @@ fun PicTagApp(
                                 onSerialHighPrecisionChange = onSerialHighPrecisionChange,
                                 onPerformanceTierChange = onPerformanceTierChange,
                                 visualEngineId = visualEngineId,
-                                onVisualEngineChange = onVisualEngineChange,
+                                onVisualEngineChange = { engineId ->
+                                    onVisualEngineChange(engineId)
+                                    viewModel.onVisualEngineChanged(engineId)
+                                },
                                 onBiometricUnlockChange = onBiometricUnlockChange,
                                 onFlagSecureChange = onFlagSecureChange,
                                 onSetPin = onSetPin,
