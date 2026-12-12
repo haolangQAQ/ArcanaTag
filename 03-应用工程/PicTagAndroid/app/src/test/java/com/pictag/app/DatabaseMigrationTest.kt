@@ -91,6 +91,7 @@ class DatabaseMigrationTest {
                 // Room 会一路升到当前版本（13），链路缺一环即整体失败。
                 AppDatabase.MIGRATION_11_12,
                 AppDatabase.MIGRATION_12_13,
+                AppDatabase.MIGRATION_13_14,
             )
             .allowMainThreadQueries()
             .build()

@@ -93,3 +93,6 @@ Thumbs.db
 
 # === Agent 本地数据（不入库）===
 /.workbuddy-ai/
+
+# === 已移除的 AGPL 模型归档（不进 APK）===
+/03-应用工程/PicTagAndroid/_archive/

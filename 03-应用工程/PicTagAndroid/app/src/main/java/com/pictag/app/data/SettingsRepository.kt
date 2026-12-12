@@ -66,6 +66,16 @@ data class AppSettings(
      * 落库为字符串而不是 Int，是为了以后加减档位不会把老用户的值读成别的档。
      */
     val performanceTier: String = PerformanceTier.AUTO.key,
+
+    /**
+     * 视觉引擎选择（见 [AiEngineRegistry]）。空串 = 该角色默认档。
+     *
+     * 存 id 而不是下标，档位增删不会把老用户的值读成别的引擎。
+     */
+    val visualEngineId: String = "",
+
+    /** 文本塔选择。空串 = 默认（当前即 Mago v1）。 */
+    val textEngineId: String = "",
     /** 相册主列表排版模式：grid / list。 */
     val albumsMainLayout: String = "grid",
     /** 相册主列表列数：1 列表 / 2~4 网格。 */
@@ -120,6 +130,8 @@ class SettingsRepository(private val context: Context) {
         val AUTO_STACK_ALBUMS = booleanPreferencesKey("auto_stack_albums_in_gallery")
         val ALBUM_STACK_DISABLED_IDS = stringPreferencesKey("album_stack_disabled_ids")
         val GRID_QUICK_FAVORITE = booleanPreferencesKey("grid_quick_favorite")
+        val VISUAL_ENGINE_ID = stringPreferencesKey("visual_engine_id")
+        val TEXT_ENGINE_ID = stringPreferencesKey("text_engine_id")
     }
 
     val settings: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -170,6 +182,8 @@ class SettingsRepository(private val context: Context) {
             autoStackAlbumsInGallery = prefs[Keys.AUTO_STACK_ALBUMS] ?: true,
             albumStackDisabledIds = decodeIds(prefs[Keys.ALBUM_STACK_DISABLED_IDS]).toSet(),
             gridQuickFavorite = prefs[Keys.GRID_QUICK_FAVORITE] ?: false,
+            visualEngineId = prefs[Keys.VISUAL_ENGINE_ID] ?: "",
+            textEngineId = prefs[Keys.TEXT_ENGINE_ID] ?: "",
         )
     }
 
@@ -181,6 +195,23 @@ class SettingsRepository(private val context: Context) {
     suspend fun setPerformanceTier(value: String) {
         val safe = PerformanceTier.fromKey(value).key
         context.settingsDataStore.edit { it[Keys.PERFORMANCE_TIER] = safe }
+    }
+
+    /** 切换视觉引擎。只接受注册表里真实存在且可切换的 id，其余写入空串（回落默认档）。 */
+    suspend fun setVisualEngineId(engineId: String) {
+        val safe = AiEngineRegistry.byId(engineId)
+            ?.takeIf { it.role == AiEngineRole.VISUAL && it.selectable }
+            ?.id
+            ?: ""
+        context.settingsDataStore.edit { it[Keys.VISUAL_ENGINE_ID] = safe }
+    }
+
+    suspend fun setTextEngineId(engineId: String) {
+        val safe = AiEngineRegistry.byId(engineId)
+            ?.takeIf { it.role == AiEngineRole.TEXT }
+            ?.id
+            ?: ""
+        context.settingsDataStore.edit { it[Keys.TEXT_ENGINE_ID] = safe }
     }
 
     suspend fun setSerialHighPrecision(enabled: Boolean) {

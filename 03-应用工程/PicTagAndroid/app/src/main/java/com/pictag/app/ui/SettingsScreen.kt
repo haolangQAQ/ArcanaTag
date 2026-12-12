@@ -123,6 +123,9 @@ import com.pictag.app.BuildConfig
 import com.pictag.app.LauncherIconManager
 import com.pictag.app.PickerGuard
 import com.pictag.app.TransferUiState
+import com.pictag.app.data.AiEngine
+import com.pictag.app.data.AiEngineRegistry
+import com.pictag.app.data.AiEngineRole
 import com.pictag.app.data.AppSettings
 import com.pictag.app.data.PerformanceTier
 import com.pictag.app.data.SettingsRepository
@@ -170,6 +173,8 @@ internal fun SettingsScreen(
     onClearDepthCache: () -> Long = { 0L },
     onSerialHighPrecisionChange: (Boolean) -> Unit = {},
     onPerformanceTierChange: (String) -> Unit = {},
+    visualEngineId: String = "",
+    onVisualEngineChange: (String) -> Unit = {},
     onBiometricUnlockChange: (Boolean) -> Unit = {},
     onFlagSecureChange: (Boolean) -> Unit,
     onSetPin: (String) -> Unit,
@@ -576,6 +581,10 @@ internal fun SettingsScreen(
                         vaultStats.pendingCount > 0 -> "待处理 ${vaultStats.pendingCount}"
                         else -> "已就绪"
                     }
+                    LocalAiEngineCard(
+                        selectedVisualId = visualEngineId,
+                        onVisualEngineChange = onVisualEngineChange,
+                    )
                     CollapsibleSettingsCard(
                         icon = Icons.Default.AutoAwesome,
                         title = "AI 自动打标",
@@ -607,18 +616,8 @@ internal fun SettingsScreen(
                         },
                         modifier = Modifier.padding(top = 8.dp, start = 2.dp, end = 2.dp),
                     )
-                    val serialAvailable = activeTier != PerformanceTier.HIGH
-                    SettingsSwitchRow(
-                        title = "串行高精模式（8G/12G）",
-                        subtitle = if (serialAvailable) {
-                            "开启后 8G/12G 也 100% 跑 Student+Camie 双模型融合，精度对齐 16G，速度变慢"
-                        } else {
-                            "当前已是全量双模型（高挡位），无需再开启串行模式"
-                        },
-                        checked = settings.serialHighPrecision && serialAvailable,
-                        enabled = serialAvailable,
-                        onCheckedChange = onSerialHighPrecisionChange,
-                    )
+                    // 二级补标模型（Camie，GPL-3.0）已在 1.2.9 移除，"串行高精"开关不再产生任何行为，
+                    // 这里只保留设置项以兼容老用户，不再展示无效开关。
                         val failSuffix = if (taggingState.failedCount > 0) {
                             " · 失败 ${taggingState.failedCount} 项"
                         } else {
@@ -3047,5 +3046,124 @@ private fun openBatteryUnrestrictedSettings(context: Context, isXiaomi: Boolean)
                 Uri.parse("package:${context.packageName}"),
             ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         )
+    }
+}
+
+/**
+ * 本地 AI 引擎面板（Wave2）。
+ *
+ * 只读展示：引擎、版本、体积、许可、输入输出契约、安装状态与已知限制。
+ * 可切换的档位用单选；未安装的档位不可选，且会在摘要里直接说明。
+ */
+@Composable
+private fun LocalAiEngineCard(
+    selectedVisualId: String,
+    onVisualEngineChange: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    val installed = remember { AiEngineRegistry.installedIds(context) }
+    val all = remember { AiEngineRegistry.all() }
+    val visualEngines = remember { AiEngineRegistry.forRole(AiEngineRole.VISUAL) }
+    val activeVisual = AiEngineRegistry.resolve(AiEngineRole.VISUAL, selectedVisualId, installed)
+    val others = all.filter { it.role != AiEngineRole.VISUAL }
+
+    CollapsibleSettingsCard(
+        icon = Icons.Default.Storage,
+        title = "本地 AI 引擎",
+        summary = "${activeVisual?.displayName ?: "未安装"} · ${installed.size}/${all.size} 已就绪",
+    ) {
+        Text(
+            "视觉引擎",
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 4.dp, bottom = 6.dp),
+        )
+        visualEngines.forEach { engine ->
+            EngineRow(
+                engine = engine,
+                selected = engine.id == activeVisual?.id,
+                installed = engine.id in installed,
+                onSelect = { onVisualEngineChange(engine.id) },
+            )
+        }
+
+        HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+
+        Text(
+            "其他引擎",
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(bottom = 6.dp),
+        )
+        others.forEach { engine ->
+            EngineRow(
+                engine = engine,
+                selected = false,
+                installed = engine.id in installed,
+                onSelect = null,
+            )
+        }
+
+        Text(
+            text = "面板只做展示与切换，不会自动下载模型；标为「未安装」的引擎不参与任何计算。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 10.dp, start = 2.dp, end = 2.dp),
+        )
+    }
+}
+
+@Composable
+private fun EngineRow(
+    engine: AiEngine,
+    selected: Boolean,
+    installed: Boolean,
+    onSelect: (() -> Unit)?,
+) {
+    val canSelect = onSelect != null && engine.selectable && installed
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (engine.selectable) {
+            RadioButton(
+                selected = selected,
+                enabled = canSelect,
+                onClick = { if (canSelect) onSelect?.invoke() },
+            )
+        } else {
+            Spacer(modifier = Modifier.width(40.dp))
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = engine.displayName,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (installed) {
+                    MaterialTheme.colorScheme.onSurface
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            )
+            Text(
+                text = "${engine.role.label} · ${engine.version} · ${engine.sizeLabel} · ${if (installed) "已就绪" else "未安装"}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = engine.license,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            engine.limitations.forEach { note ->
+                Text(
+                    text = "· $note",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.tertiary,
+                )
+            }
+        }
     }
 }

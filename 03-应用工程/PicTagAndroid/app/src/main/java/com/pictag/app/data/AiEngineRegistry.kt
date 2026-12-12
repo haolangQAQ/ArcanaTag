@@ -1,0 +1,271 @@
+package com.pictag.app.data
+
+import android.content.Context
+
+/**
+ * 本地 AI 引擎注册表（Wave2）。
+ *
+ * 设计约束：
+ * 1. **唯一事实来源**：设置页「本地 AI 引擎」面板、诊断页、打标/检索链路都从这里读，
+ *    不允许再在业务代码里散落 `student_v3_2_2`、`P0/P1/P2/P3a` 这类内部代号；
+ * 2. **命名对外用塔罗体系**：愚者（Matto 视觉）、魔术师（Mago 文本）、
+ *    命运之轮（Fortuna 角色）、世界（Mondo 桌面旗舰）；
+ * 3. **资产可缺失**：`assets` 为空或文件不存在时必须显式显示「未安装」，不能假装可用；
+ * 4. **许可必须写清**：面板要能直接回答「这个包里有 GPL 吗」。
+ */
+enum class AiEngineRole(val label: String) {
+    VISUAL("视觉引擎"),
+    TEXT("文本引擎"),
+    OCR("文字识别"),
+    NSFW("内容安全"),
+    FACE("人脸焦点"),
+    DEPTH("景深"),
+}
+
+/**
+ * 一个引擎需要的资产文件。
+ *
+ * [bytes] 用于面板展示体积，[sha256] 用于发布前核对（为空表示尚未登记）。
+ */
+data class EngineAsset(
+    val assetPath: String,
+    val bytes: Long,
+    val sha256: String = "",
+)
+
+/**
+ * 引擎描述。全部为不可变静态数据，可在 Compose 里直接渲染。
+ */
+data class AiEngine(
+    val id: String,
+    val tarotName: String,
+    val displayName: String,
+    val role: AiEngineRole,
+    val version: String,
+    val license: String,
+    val inputSpec: String,
+    val outputSpec: String,
+    val assets: List<EngineAsset>,
+    /** 是否允许用户在设置页切换（只有同角色、同向量空间的引擎才可切）。 */
+    val selectable: Boolean = false,
+    /** 该角色的默认引擎。 */
+    val isDefault: Boolean = false,
+    /** 已知限制 / 未验证项，面板原样展示，不允许藏起来。 */
+    val limitations: List<String> = emptyList(),
+) {
+    val totalBytes: Long get() = assets.sumOf { it.bytes }
+
+    val sizeLabel: String
+        get() = if (totalBytes <= 0) "—" else String.format(java.util.Locale.US, "%.1f MB", totalBytes / 1048576.0)
+}
+
+/**
+ * Wave2 引擎清单。
+ *
+ * 资产哈希与 `docs/Wave2-模型契约扫描.md` 一致；未产出的资产在这里登记为空 assets，
+ * 面板会显示「未安装（待补）」，不会因为缺失而崩溃。
+ */
+object AiEngineRegistry {
+
+    // ── 视觉 ────────────────────────────────────────────────────────────────
+    const val ID_MATTO_V1 = "matto_v1_v322_q8"
+    const val ID_MATTO_V21 = "matto_v21_q8"
+
+    // ── 文本 ────────────────────────────────────────────────────────────────
+    const val ID_MAGO_V1 = "mago_v1_q8"
+
+    // ── 其他角色 ────────────────────────────────────────────────────────────
+    const val ID_PPOCR_V4 = "ppocr_v4"
+    const val ID_NSFW_CURRENT = "nsfw_mobilenet_v2"
+    const val ID_FACE_YV11S = "face_yv11s_q8"
+    const val ID_DEPTH_V2 = "depth_v2_small_q8"
+
+    val mattoV1 = AiEngine(
+        id = ID_MATTO_V1,
+        tarotName = "愚者",
+        displayName = "愚者 · 标准视觉",
+        role = AiEngineRole.VISUAL,
+        version = "v3.2.2",
+        license = "Apache-2.0（wd-convnext-tagger-v3 蒸馏学生）",
+        inputSpec = "448×448 BGR，白底等比居中，[-1,1]",
+        outputSpec = "logits_d 22000 / logits_j 8886 / aes 1 / emb_sem 768 / emb_vis 1024 / sp_64",
+        assets = listOf(
+            EngineAsset(
+                assetPath = "models/student_v3_2_2_q8.onnx",
+                bytes = 138_234_745L,
+                sha256 = "91595d6545e0c46963fa04d2aa686def08311de843591b36392545977f74bcd1",
+            ),
+        ),
+        selectable = true,
+        isDefault = true,
+    )
+
+    val mattoV21 = AiEngine(
+        id = ID_MATTO_V21,
+        tarotName = "愚者",
+        displayName = "愚者 · 极速轻量（Wave2）",
+        role = AiEngineRole.VISUAL,
+        version = "v2.1",
+        license = "Apache-2.0",
+        inputSpec = "384×384 BGR，白底等比居中，[-1,1]",
+        outputSpec = "logits_d 22000 / logits_j 8886 / aes 1 / emb_sem 768 / emb_vis 1024 / sp_64",
+        assets = listOf(
+            EngineAsset(
+                assetPath = "models/arcana_matto_v2_1_q8.onnx",
+                bytes = 32_192_094L,
+                sha256 = "b7cd8b1965bf49bebed2cd5fb7cd18897d09e81f35fec33afb373c51fa817838",
+            ),
+        ),
+        selectable = true,
+        limitations = listOf(
+            "同协议 F1 尚未追上 v3.2.2（0.30362 vs 0.63386），仅供低内存/极速场景手动切换",
+            "输入 384×384，与标准档的 448×448 不同，切换后语义/视觉向量需重算",
+        ),
+    )
+
+    val magoV1 = AiEngine(
+        id = ID_MAGO_V1,
+        tarotName = "魔术师",
+        displayName = "魔术师 · 文本塔（Wave2）",
+        role = AiEngineRole.TEXT,
+        version = "v1",
+        license = "MIT（intfloat/multilingual-e5-small 学生）+ Apache-2.0（fg-clip2-base 教师）",
+        inputSpec = "input_ids / attention_mask int64，T ≤ 64",
+        outputSpec = "emb_sem 768（已 L2 归一，与图像 emb_sem 同空间）",
+        assets = listOf(
+            EngineAsset(
+                assetPath = "models/arcana_mago_v1_q8.onnx",
+                bytes = 37_994_454L,
+                sha256 = "038375cd97804a60ac2d543ba552ca3e14eeacfafe725bee396d5fa238ae72d4",
+            ),
+            EngineAsset(assetPath = "models/tokenizer.json", bytes = 2_837_126L),
+            EngineAsset(assetPath = "models/mago_top8k_emb.bin", bytes = 6_176_012L),
+            EngineAsset(assetPath = "models/mago_top8k_tags.txt", bytes = 102_358L),
+        ),
+        selectable = false,
+        isDefault = true,
+        limitations = listOf(
+            "语料为英文 Danbooru 标签及其组合；上游 corpus_stats 明确 multilingual_claim = NOT CLAIMED",
+            "中文/日文自然语言检索为实验性，未跑 cross-modal R@10",
+        ),
+    )
+
+    val ppocrV4 = AiEngine(
+        id = ID_PPOCR_V4,
+        tarotName = "世界",
+        displayName = "PP-OCRv4 · 通用文字识别",
+        role = AiEngineRole.OCR,
+        version = "v4",
+        license = "Apache-2.0（PaddleOCR / RapidOCR）",
+        inputSpec = "det 动态 NCHW / rec 动态高×宽 / cls 动态 NCHW",
+        outputSpec = "det sigmoid 概率图 / rec softmax 6625 类 CTC / cls 2 类",
+        assets = listOf(
+            EngineAsset(assetPath = "models/ocr/det_infer.onnx", bytes = 4_745_517L),
+            EngineAsset(assetPath = "models/ocr/rec_infer.onnx", bytes = 10_857_958L),
+            EngineAsset(assetPath = "models/ocr/cls_infer.onnx", bytes = 585_532L),
+            EngineAsset(assetPath = "models/ocr/ppocr_keys_v1.txt", bytes = 26_250L),
+        ),
+        isDefault = true,
+        limitations = listOf(
+            "日文竖排评测 0 框（end_to_end_pass = false），竖排依赖专用链路",
+            "中文横排 / 描边漫画字 / 大图 字符召回均为 1.0",
+        ),
+    )
+
+    val nsfwCurrent = AiEngine(
+        id = ID_NSFW_CURRENT,
+        tarotName = "—",
+        displayName = "内容安全 · 现役 5 类分类器",
+        role = AiEngineRole.NSFW,
+        version = "v2",
+        license = "未标注（待核实；规划中的 Marqo NSFW 本地暂无资产）",
+        inputSpec = "224×224 RGB NCHW",
+        outputSpec = "dense_3 5 类",
+        assets = listOf(EngineAsset(assetPath = "models/nsfw_mobilenet_v2.onnx", bytes = 10_318_774L)),
+        isDefault = true,
+        limitations = listOf("Wave2 规划的 Marqo NSFW（6.51MB / Apache-2.0）资产未产出，本轮沿用现役模型"),
+    )
+
+    val faceYv11s = AiEngine(
+        id = ID_FACE_YV11S,
+        tarotName = "—",
+        displayName = "人脸焦点 · 已移除（AGPL）",
+        role = AiEngineRole.FACE,
+        version = "v11s（已下架）",
+        license = "AGPL-3.0（Ultralytics）—— 已从 assets 移除并归档到 _archive/agpl-models/",
+        inputSpec = "—（不再加载）",
+        outputSpec = "—（不再推理）",
+        // 空资产：面板显示「未安装」，且不会被任何链路加载。
+        assets = emptyList(),
+        isDefault = true,
+        limitations = listOf(
+            "为零 GPL/AGPL 合规，模型已移出 APK；人脸焦点恒为空结果，裁剪走默认居中",
+            "恢复需法务复核 + 补齐 YOLOv11 解码，仅放回文件不会生效",
+        ),
+    )
+
+    val depthV2 = AiEngine(
+        id = ID_DEPTH_V2,
+        tarotName = "—",
+        displayName = "景深 · Depth Anything V2 Small",
+        role = AiEngineRole.DEPTH,
+        version = "v2-small",
+        license = "Apache-2.0",
+        inputSpec = "动态 NCHW（14 的倍数对齐）",
+        outputSpec = "predicted_depth 单通道",
+        assets = listOf(EngineAsset(assetPath = "models/depth_anything_v2_small_q8.onnx", bytes = 27_285_044L)),
+        isDefault = true,
+    )
+
+    fun all(): List<AiEngine> = listOf(
+        mattoV1,
+        mattoV21,
+        magoV1,
+        ppocrV4,
+        nsfwCurrent,
+        faceYv11s,
+        depthV2,
+    )
+
+    fun byId(id: String?): AiEngine? = all().firstOrNull { it.id == id }
+
+    fun forRole(role: AiEngineRole): List<AiEngine> = all().filter { it.role == role }
+
+    fun defaultOf(role: AiEngineRole): AiEngine? =
+        forRole(role).firstOrNull { it.isDefault } ?: forRole(role).firstOrNull()
+
+    /** 该角色的可选档位（面板只在多于一个时显示切换器）。 */
+    fun selectableOf(role: AiEngineRole): List<AiEngine> = forRole(role).filter { it.selectable }
+
+    /**
+     * 解析用户选择：未设置、或指向不存在/未安装的引擎时回落到该角色默认档。
+     *
+     * 这条回落必须存在——用户切换后删了资产、或老版本存了已下线的 id，都不能让打标直接崩。
+     */
+    fun resolve(role: AiEngineRole, selectedId: String?, installed: Set<String>): AiEngine? {
+        val candidate = byId(selectedId)?.takeIf { it.role == role && it.id in installed }
+        if (candidate != null) return candidate
+        val fallback = defaultOf(role) ?: return null
+        return fallback.takeIf { it.id in installed } ?: forRole(role).firstOrNull { it.id in installed }
+    }
+
+    /** 视觉输入边长：不同档位输入尺寸不同，预处理必须读这里而不是写死常量。 */
+    fun visualInputSide(engine: AiEngine?): Int = when (engine?.id) {
+        ID_MATTO_V21 -> 384
+        else -> 448
+    }
+
+    /**
+     * 探测资产是否真的在包内。
+     *
+     * 只做一次 `open` 探测，不读内容；缺失的引擎在面板显示「未安装」。
+     */
+    fun installedIds(context: Context): Set<String> {
+        val assets = context.assets
+        return all().filter { engine ->
+            engine.assets.isNotEmpty() && engine.assets.all { asset ->
+                runCatching { assets.open(asset.assetPath).close() }.isSuccess
+            }
+        }.mapTo(HashSet()) { it.id }
+    }
+}

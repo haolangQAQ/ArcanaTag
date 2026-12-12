@@ -21,7 +21,7 @@ import org.json.JSONArray
         ViewHistoryEntity::class,
         SeriesGroupEntity::class,
     ],
-    version = 13,
+    version = 14,
     exportSchema = true,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -377,6 +377,42 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * v13 → v14：Wave2 引擎来源标记（唯一一条 v14 迁移，禁止拆成多条同名）。
+         *
+         * 只加两列 + 一个索引，**不动** v12→v13 已锁定的内容：
+         * - `visualEngineId` / `textEngineId` 记录本行向量由哪个引擎产出；
+         * - 旧行取 `''`（来源未知）；切换引擎后这些行会被判定为"需重算"，
+         *   不会把两个模型的向量混在同一空间里比较；
+         * - 不在这里清空任何向量：是否重算由用户切换动作触发，迁移只做标记。
+         */
+        val MIGRATION_13_14 = object : Migration(13, 14) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                val started = android.os.SystemClock.elapsedRealtime()
+                AppLogger.database("migration", "start 13->14")
+                try {
+                    db.execSQL(
+                        "ALTER TABLE `media_ai_features` ADD COLUMN `visualEngineId` TEXT NOT NULL DEFAULT ''",
+                    )
+                    db.execSQL(
+                        "ALTER TABLE `media_ai_features` ADD COLUMN `textEngineId` TEXT NOT NULL DEFAULT ''",
+                    )
+                    db.execSQL(
+                        "CREATE INDEX IF NOT EXISTS `index_media_ai_features_visualEngineId` " +
+                            "ON `media_ai_features` (`visualEngineId`)",
+                    )
+                } catch (e: Exception) {
+                    AppLogger.database("migration", "failed 13->14", e)
+                    throw e
+                } finally {
+                    AppLogger.database(
+                        "migration",
+                        "done 13->14 elapsed=${android.os.SystemClock.elapsedRealtime() - started}ms",
+                    )
+                }
+            }
+        }
+
         fun open(context: Context, passphrase: ByteArray): AppDatabase {
             val factory = SupportOpenHelperFactory(passphrase)
             return Room.databaseBuilder(
@@ -398,6 +434,7 @@ abstract class AppDatabase : RoomDatabase() {
                     MIGRATION_10_11,
                     MIGRATION_11_12,
                     MIGRATION_12_13,
+                    MIGRATION_13_14,
                 )
                 .build()
         }

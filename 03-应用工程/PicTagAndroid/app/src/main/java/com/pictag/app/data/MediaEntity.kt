@@ -147,6 +147,7 @@ data class ViewHistoryEntity(
     indices = [
         Index("aestheticScore"),
         Index("faceCount"),
+        Index("visualEngineId"),
     ],
 )
 data class MediaAiFeatureEntity(
@@ -174,6 +175,15 @@ data class MediaAiFeatureEntity(
     @ColumnInfo(defaultValue = "0.0") val textRatio: Float = 0f,
     @ColumnInfo(defaultValue = "0") val stageMask: Int = 0,
     @ColumnInfo(defaultValue = "0") val updatedAt: Long = 0L,
+    /**
+     * 产出本行 `siglipVec`/`dinov2Vec` 的视觉引擎 id（见 [AiEngineRegistry]）。
+     *
+     * `''` = v14 之前的旧口径，来源未知。切换引擎后，旧 id 的行必须视为"向量需重算"，
+     * 否则会把两个不同模型产出的向量混在一个空间里比较。
+     */
+    @ColumnInfo(defaultValue = "") val visualEngineId: String = "",
+    /** 产出本行 `siglipVec` 的文本引擎 id；`''` = 旧 512 维链路或未使用文本塔。 */
+    @ColumnInfo(defaultValue = "") val textEngineId: String = "",
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -190,7 +200,9 @@ data class MediaAiFeatureEntity(
             aestheticScore == other.aestheticScore &&
             textRatio == other.textRatio &&
             stageMask == other.stageMask &&
-            updatedAt == other.updatedAt
+            updatedAt == other.updatedAt &&
+            visualEngineId == other.visualEngineId &&
+            textEngineId == other.textEngineId
     }
 
     override fun hashCode(): Int {
@@ -207,6 +219,8 @@ data class MediaAiFeatureEntity(
         result = 31 * result + textRatio.hashCode()
         result = 31 * result + stageMask
         result = 31 * result + updatedAt.hashCode()
+        result = 31 * result + visualEngineId.hashCode()
+        result = 31 * result + textEngineId.hashCode()
         return result
     }
 }
