@@ -22,19 +22,26 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 
 # (相对路径, 期望字节数, 说明)
-# 期望值按 1 MB = 1024*1024 从需求里给出的大小换算
+# 期望值 = Drive 下载产物的真实字节数 (2026-12-12 基准), 非四舍五入的 "约 X MB"
 EXPECTED = [
-    ("exports/arcana_p0/arcana_binary_512_proj.onnx", 3_670_016, "P0 二值投影头"),
-    ("exports/arcana_p0/idf_weights_22k.npy", 83_886, "P0 IDF 权重 (22k)"),
-    ("exports/arcana_aux/marqo_nsfw_384_q8.onnx", 6_826_230, "AUX NSFW 分类器 (q8)"),
-    ("exports/arcana_fortuna/fortuna_side_adapter_q8.onnx", 13_988_004, "Fortuna side adapter (q8)"),
-    ("exports/arcana_fortuna/W_char_128x128_fp16.npy", 32_768, "Fortuna char embedding (fp16)"),
-    ("exports/arcana_fortuna/fortuna_compose_head.onnx", 5_924_864, "Fortuna compose head"),
+    ("exports/arcana_p0/arcana_binary_512_proj.onnx", 3_674_676, "P0 二值投影头"),
+    ("exports/arcana_p0/idf_weights_22k.npy", 88_128, "P0 IDF 权重 (22k)"),
+    ("exports/arcana_aux/marqo_nsfw_384_q8.onnx", 6_823_013, "AUX NSFW 分类器 (q8)"),
+    ("exports/arcana_fortuna/fortuna_side_adapter_q8.onnx", 13_990_158, "Fortuna side adapter (q8)"),
+    ("exports/arcana_fortuna/W_char_128x128_fp16.npy", 32_896, "Fortuna char embedding (fp16)"),
+    ("exports/arcana_fortuna/fortuna_compose_head.onnx", 5_922_753, "Fortuna compose head"),
+]
+
+# 白名单之外的已知可选产物 (存在则记录, 不参与合格判定)
+OPTIONAL = [
+    "arcana_binary_512_proj.pt",
+    "top8k_tag_text_int8.npz",
+    "fortuna_side_adapter_fp32.onnx",
 ]
 
 EXCLUDED = ["fg_clip2_text_q8.onnx"]  # 833 MB, 已淘汰, 不应出现
-TOLERANCE = 0.08
-MIN_TOL_BYTES = 4096
+TOLERANCE = 0.02
+MIN_TOL_BYTES = 0
 
 
 def sha256_of(path: Path, chunk: int = 1 << 20) -> str:
@@ -102,12 +109,23 @@ def main() -> int:
             }
         )
 
-    # 淘汰文件检查
+    # 淘汰文件 / 可选附件检查
     excluded_found = [
         str(p.relative_to(ROOT)).replace("\\", "/")
         for name in EXCLUDED
         for p in ROOT.rglob(name)
     ]
+    optional_found = []
+    for name in OPTIONAL:
+        for p in ROOT.rglob(name):
+            optional_found.append(
+                {
+                    "name": name,
+                    "local_path": str(p.relative_to(ROOT)).replace("\\", "/"),
+                    "size_bytes": p.stat().st_size,
+                    "sha256": sha256_of(p),
+                }
+            )
 
     total = sum(e.get("size_bytes", 0) for e in entries)
     all_ok = not missing and not bad_size
@@ -128,6 +146,7 @@ def main() -> int:
             "excluded_files_found": excluded_found,
         },
         "files": entries,
+        "optional_extras": optional_found,
     }
 
     out = ROOT / "SHA256SUMS.json"

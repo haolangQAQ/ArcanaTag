@@ -2110,9 +2110,16 @@ open class AutoTagger(private val context: Context) {
         return out
     }
 
+    /**
+     * 内容安全：Marqo NSFW（Apache-2.0，384×384 二分类）。
+     *
+     * 预处理按 ViT-base/384 的通用契约：短边缩到 384 → 中心裁 384 → RGB → /255 →
+     * mean/std 全 0.5。旧 NudeNet 的 22 类细粒度（buttocks/feet/armpits）已无对应输出，
+     * 只保留 `explicitMax = p(nsfw)`，其余细类一律 0——宁可少打细分标签，也不伪造分数。
+     */
     private fun runNudeDetections(bitmap: Bitmap): NudeDetections {
         val slot = ensureNudeLoaded() ?: return NudeDetections()
-        val input = topLeftSquareInput(bitmap, NUDE_SIZE, Color.BLACK)
+        val input = nsfwInput(bitmap)
         val flat = slot.useSession { session, inputName ->
             val tensor = OnnxTensor.createTensor(
                 env,
@@ -2130,7 +2137,45 @@ open class AutoTagger(private val context: Context) {
                 tensor.close()
             }
         } ?: return NudeDetections()
-        return parseNudeOutput(flat)
+        return parseNsfwLogits(flat)
+    }
+
+    /** Marqo NSFW 预处理：短边 384 → 中心裁 384 → RGB /255 → (x-0.5)/0.5，NCHW。 */
+    private fun nsfwInput(bitmap: Bitmap): FloatArray {
+        bitmap.density = Bitmap.DENSITY_NONE
+        val side = NUDE_SIZE
+        val scale = side.toFloat() / minOf(bitmap.width, bitmap.height).coerceAtLeast(1)
+        val scaledW = maxOf(side, (bitmap.width * scale).roundToInt())
+        val scaledH = maxOf(side, (bitmap.height * scale).roundToInt())
+        val scaled = Bitmap.createScaledBitmap(bitmap, scaledW, scaledH, true)
+        val left = ((scaledW - side) / 2).coerceAtLeast(0)
+        val top = ((scaledH - side) / 2).coerceAtLeast(0)
+        val cropped = Bitmap.createBitmap(scaled, left, top, side, side)
+        val pixels = IntArray(side * side)
+        cropped.getPixels(pixels, 0, side, 0, 0, side, side)
+        if (cropped !== bitmap) cropped.recycle()
+        if (scaled !== bitmap && scaled !== cropped) scaled.recycle()
+        val plane = side * side
+        val out = FloatArray(3 * plane)
+        for (i in 0 until plane) {
+            val px = pixels[i]
+            out[i] = (((px ushr 16) and 0xFF) / 255f - 0.5f) / 0.5f
+            out[plane + i] = (((px ushr 8) and 0xFF) / 255f - 0.5f) / 0.5f
+            out[plane * 2 + i] = ((px and 0xFF) / 255f - 0.5f) / 0.5f
+        }
+        return out
+    }
+
+    /** 解析 Marqo 二分类 logits：softmax 后取 nsfw 类概率。 */
+    internal fun parseNsfwLogits(flat: FloatArray): NudeDetections {
+        if (flat.size < 2) return NudeDetections()
+        val a = flat[0]
+        val b = flat[1]
+        val maxV = maxOf(a, b)
+        val ea = kotlin.math.exp((a - maxV).toDouble())
+        val eb = kotlin.math.exp((b - maxV).toDouble())
+        val p = (eb / (ea + eb)).toFloat().coerceIn(0f, 1f)
+        return NudeDetections(explicitMax = p)
     }
 
     /** 解析 NudeNet 输出 [22, anchors]（按类连续布局），供单测直接喂合成张量。 */
@@ -2740,8 +2785,9 @@ open class AutoTagger(private val context: Context) {
     }
 
     companion object {
-        private const val NUDE_CLASSES = 22
-        private const val NUDE_SIZE = 640
+        private const val NUDE_CLASSES = 22 // 旧 NudeNet 布局（保留解析兼容）
+        /** Marqo NSFW（Apache-2.0）：384×384 二分类，输出 [1,2] logits。 */
+        private const val NUDE_SIZE = 384
         private const val WD_TAG_COUNT = 22000
         private const val JTP_TAG_COUNT = 8886
         private const val CASCADE_THRESHOLD = 0.62f
@@ -2756,9 +2802,9 @@ open class AutoTagger(private val context: Context) {
         private const val WD_CSV_SHA256 =
             "32c34ce5cf4629238f7783fbf903bbd4f7ca2ba3b492236ef0dd7f7d0bfba382"
 
-        private const val ASSET_A6 = "models/nsfw_mobilenet_v2.onnx"
+        private const val ASSET_A6 = "models/marqo_nsfw_384_q8.onnx"
         private const val A6_SHA256 =
-            "510dce55edcd1cf8281cbe906dedb3f4963f8814bc1edfbd42d3bf261148df2d"
+            "916f610fd7f706f85669f020a2e2e2f22b1b14c86b23c544dadeb14be26ad850"
 
         private const val ASSET_C2 = "models/c2_text_det_q8.onnx"
         private const val C2_SHA256 =

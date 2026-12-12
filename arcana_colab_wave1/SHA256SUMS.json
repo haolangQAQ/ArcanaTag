@@ -1,61 +1,79 @@
 {
   "manifest_version": 1,
-  "generated_at": "2026-12-12T21:17:37+08:00",
+  "generated_at": "2026-12-12T21:28:21+08:00",
   "root": "C:\\PicTagArchive\\arcana_colab_wave1",
   "algorithm": "sha256",
   "summary": {
     "expected_files": 6,
-    "present_files": 0,
-    "total_bytes": 0,
-    "total_human": "0 B",
-    "all_ok": false,
-    "missing": [
-      "exports/arcana_p0/arcana_binary_512_proj.onnx",
-      "exports/arcana_p0/idf_weights_22k.npy",
-      "exports/arcana_aux/marqo_nsfw_384_q8.onnx",
-      "exports/arcana_fortuna/fortuna_side_adapter_q8.onnx",
-      "exports/arcana_fortuna/W_char_128x128_fp16.npy",
-      "exports/arcana_fortuna/fortuna_compose_head.onnx"
-    ],
+    "present_files": 6,
+    "total_bytes": 30531624,
+    "total_human": "29.12 MB",
+    "all_ok": true,
+    "missing": [],
     "size_mismatch": [],
     "excluded_files_found": []
   },
   "files": [
     {
       "path": "exports/arcana_p0/arcana_binary_512_proj.onnx",
-      "status": "MISSING",
-      "expected_size": 3670016,
-      "description": "P0 二值投影头"
+      "local_path": "exports/arcana_p0/arcana_binary_512_proj.onnx",
+      "status": "OK",
+      "size_bytes": 3674676,
+      "size_human": "3.50 MB",
+      "expected_size": 3674676,
+      "description": "P0 二值投影头",
+      "sha256": "d4913e0cb69c57194f5c273c90897f64142e8ca19abb7ce52795fa7e2e6a175b"
     },
     {
       "path": "exports/arcana_p0/idf_weights_22k.npy",
-      "status": "MISSING",
-      "expected_size": 83886,
-      "description": "P0 IDF 权重 (22k)"
+      "local_path": "exports/arcana_p0/idf_weights_22k.npy",
+      "status": "OK",
+      "size_bytes": 88128,
+      "size_human": "86.06 KB",
+      "expected_size": 88128,
+      "description": "P0 IDF 权重 (22k)",
+      "sha256": "f0f7e0836cd2d9b98353f18b91616a8c02cfc3ffba1016e70ad5b2fbd3fecd3c"
     },
     {
       "path": "exports/arcana_aux/marqo_nsfw_384_q8.onnx",
-      "status": "MISSING",
-      "expected_size": 6826230,
-      "description": "AUX NSFW 分类器 (q8)"
+      "local_path": "exports/arcana_aux/marqo_nsfw_384_q8.onnx",
+      "status": "OK",
+      "size_bytes": 6823013,
+      "size_human": "6.51 MB",
+      "expected_size": 6823013,
+      "description": "AUX NSFW 分类器 (q8)",
+      "sha256": "916f610fd7f706f85669f020a2e2e2f22b1b14c86b23c544dadeb14be26ad850"
     },
     {
       "path": "exports/arcana_fortuna/fortuna_side_adapter_q8.onnx",
-      "status": "MISSING",
-      "expected_size": 13988004,
-      "description": "Fortuna side adapter (q8)"
+      "local_path": "exports/arcana_fortuna/fortuna_side_adapter_q8.onnx",
+      "status": "OK",
+      "size_bytes": 13990158,
+      "size_human": "13.34 MB",
+      "expected_size": 13990158,
+      "description": "Fortuna side adapter (q8)",
+      "sha256": "8eb6cb09a117093d7a8ab290b5843c1fea1e336aba9ed426ae81958941c6ac1b"
     },
     {
       "path": "exports/arcana_fortuna/W_char_128x128_fp16.npy",
-      "status": "MISSING",
-      "expected_size": 32768,
-      "description": "Fortuna char embedding (fp16)"
+      "local_path": "exports/arcana_fortuna/W_char_128x128_fp16.npy",
+      "status": "OK",
+      "size_bytes": 32896,
+      "size_human": "32.12 KB",
+      "expected_size": 32896,
+      "description": "Fortuna char embedding (fp16)",
+      "sha256": "ff8a74006b4bbaf28fa441ebce1bf096ffc163c312355b6cca82789443277db5"
     },
     {
       "path": "exports/arcana_fortuna/fortuna_compose_head.onnx",
-      "status": "MISSING",
-      "expected_size": 5924864,
-      "description": "Fortuna compose head"
+      "local_path": "exports/arcana_fortuna/fortuna_compose_head.onnx",
+      "status": "OK",
+      "size_bytes": 5922753,
+      "size_human": "5.65 MB",
+      "expected_size": 5922753,
+      "description": "Fortuna compose head",
+      "sha256": "33ed076f53742f2c483ef8b9927ef90b817b6302657a243bdcc55ebb2ba0cfc2"
     }
-  ]
+  ],
+  "optional_extras": []
 }

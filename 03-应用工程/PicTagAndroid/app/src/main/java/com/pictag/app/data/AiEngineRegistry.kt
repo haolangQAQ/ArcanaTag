@@ -76,7 +76,7 @@ object AiEngineRegistry {
 
     // ── 其他角色 ────────────────────────────────────────────────────────────
     const val ID_PPOCR_V4 = "ppocr_v4"
-    const val ID_NSFW_CURRENT = "nsfw_mobilenet_v2"
+    const val ID_NSFW_CURRENT = "marqo_nsfw_384_q8"
     const val ID_FACE_YV11S = "face_yv11s_q8"
     const val ID_DEPTH_V2 = "depth_v2_small_q8"
 
@@ -175,15 +175,20 @@ object AiEngineRegistry {
     val nsfwCurrent = AiEngine(
         id = ID_NSFW_CURRENT,
         tarotName = "—",
-        displayName = "内容安全 · 现役 5 类分类器",
+        displayName = "内容安全 · Marqo NSFW（Wave2）",
         role = AiEngineRole.NSFW,
-        version = "v2",
-        license = "未标注（待核实；规划中的 Marqo NSFW 本地暂无资产）",
-        inputSpec = "224×224 RGB NCHW",
-        outputSpec = "dense_3 5 类",
-        assets = listOf(EngineAsset(assetPath = "models/nsfw_mobilenet_v2.onnx", bytes = 10_318_774L)),
+        version = "v1",
+        license = "Apache-2.0",
+        inputSpec = "384×384 中心裁切，RGB，(x/255-0.5)/0.5",
+        outputSpec = "logits 2 类（safe / nsfw，softmax 后取 nsfw）",
+        assets = listOf(
+            EngineAsset(assetPath = "models/marqo_nsfw_384_q8.onnx", bytes = 6_823_013L),
+        ),
         isDefault = true,
-        limitations = listOf("Wave2 规划的 Marqo NSFW（6.51MB / Apache-2.0）资产未产出，本轮沿用现役模型"),
+        limitations = listOf(
+            "二分类：只有 nsfw 总分，不再有 NudeNet 的 buttocks/feet/armpits 细类",
+            "预处理按 ViT-base/384 通用契约（中心裁切 + 0.5 归一），未在真机标定阈值",
+        ),
     )
 
     val faceYv11s = AiEngine(

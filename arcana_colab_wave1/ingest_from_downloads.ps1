@@ -43,16 +43,23 @@ if (Test-Path $Source -PathType Leaf) {
     throw "路径不存在: $Source"
 }
 
-# 2) 收集候选文件 (含 zip 自动解压)
+# 2) 收集候选文件: 只展开"确实含有目标文件"的 zip, 避免误扫下载目录里的无关压缩包
 $candidates = @()
 $candidates += Get-ChildItem -Path $searchRoot -Recurse -File -ErrorAction SilentlyContinue
-foreach ($z in ($candidates | Where-Object { $_.Extension -eq ".zip" })) {
-    $tmp = Join-Path $env:TEMP ("pictag_ingest_" + [guid]::NewGuid().ToString("N"))
+$wanted = @($Targets.Keys)
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+foreach ($z in @($candidates | Where-Object { $_.Extension -eq ".zip" })) {
     try {
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($z.FullName)
+        $names = @($zip.Entries | ForEach-Object { [System.IO.Path]::GetFileName($_.FullName) })
+        $hit = @($names | Where-Object { $wanted -contains $_ })
+        if ($hit.Count -eq 0) { $zip.Dispose(); continue }
+        $tmp = Join-Path $env:TEMP ("pictag_ingest_" + [guid]::NewGuid().ToString("N"))
+        $zip.Dispose()
         Expand-Archive -Path $z.FullName -DestinationPath $tmp -Force
         $candidates += Get-ChildItem -Path $tmp -Recurse -File -ErrorAction SilentlyContinue
-        Write-Host "  展开嵌套 zip: $($z.Name)" -ForegroundColor DarkGray
-    } catch { Write-Host "  跳过无法解压的 $($z.Name)" -ForegroundColor DarkYellow }
+        Write-Host "  展开 zip: $($z.Name)  (命中 $($hit.Count) 个目标)" -ForegroundColor DarkGray
+    } catch { Write-Host "  跳过无法读取的 $($z.Name)" -ForegroundColor DarkYellow }
 }
 
 # 3) 按 basename 归位
