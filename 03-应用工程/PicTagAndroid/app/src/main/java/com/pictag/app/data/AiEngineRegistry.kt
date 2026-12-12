@@ -95,9 +95,10 @@ object AiEngineRegistry {
         outputSpec = "logits_d 22000 / logits_j 8886 / aes 1 / emb_sem 768 / emb_vis 1024 / sp_64",
         assets = listOf(
             EngineAsset(
-                assetPath = "models/student_v3_2_2_q8.onnx",
-                bytes = 138_234_745L,
-                sha256 = "91595d6545e0c46963fa04d2aa686def08311de843591b36392545977f74bcd1",
+                // v1 与 Fortuna 共用同一份带中间层引出的图，避免重复打包 138 MB
+                assetPath = "models/student_v3_2_2_fortuna_q8.onnx",
+                bytes = 138235070L,
+                sha256 = "478a2c0d0c746bdce18a40c17795dff8d46acc54b1e37fad96c28170236289c8",
             ),
         ),
         selectable = true,

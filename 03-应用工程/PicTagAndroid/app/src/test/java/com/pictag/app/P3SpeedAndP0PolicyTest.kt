@@ -298,7 +298,10 @@ class P3SpeedAndP0PolicyTest {
             val text = source.readText()
             assertFalse("AutoTagger 不应再引用 c6 模型路径", text.contains("models/c6_aesthetic_q8.onnx"))
             assertFalse("AutoTagger 不应再保留 c6 SHA 常量", text.contains("C6_SHA256"))
-            assertTrue("student_v3_2_2 仍是主模型", text.contains("models/student_v3_2_2_q8.onnx"))
+            assertTrue(
+                "student_v3_2_2 仍是主模型（带中间层引出版本）",
+                text.contains("models/student_v3_2_2_fortuna_q8.onnx"),
+            )
         }
         assertTrue(true)
     }

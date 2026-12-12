@@ -29,7 +29,10 @@ class B2P6BugFixRegressionTest {
         val translatorText = translator.readText()
         assertFalse("AutoTagger must not call addXnnpack(", taggerText.contains("addXnnpack("))
         assertFalse("MarianTranslator must not call addXnnpack(", translatorText.contains("addXnnpack("))
-        assertTrue("AutoTagger must keep student_v3_2_2_q8", taggerText.contains("models/student_v3_2_2_q8.onnx"))
+        assertTrue(
+            "AutoTagger 必须指向带中间层引出的 v3.2.2 主模型（v1/Fortuna 共用同一份）",
+            taggerText.contains("models/student_v3_2_2_fortuna_q8.onnx"),
+        )
     }
 
     @Test

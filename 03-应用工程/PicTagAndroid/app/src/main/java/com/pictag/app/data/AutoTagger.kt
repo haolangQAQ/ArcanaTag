@@ -2971,9 +2971,9 @@ open class AutoTagger(private val context: Context) {
         private const val CASCADE_THRESHOLD = 0.62f
 
         // v3.2.2 蒸馏学生模型（Arcana-Matto v1）：6 输出头，448x448 BGR[-1,1] 白底居中
-        private const val ASSET_WD = "models/student_v3_2_2_q8.onnx"
+        private const val ASSET_WD = "models/student_v3_2_2_fortuna_q8.onnx"
         private const val WD_SHA256 =
-            "91595d6545e0c46963fa04d2aa686def08311de843591b36392545977f74bcd1"
+            "478a2c0d0c746bdce18a40c17795dff8d46acc54b1e37fad96c28170236289c8"
 
         // Wave2 命运之轮（Fortuna）：同一 448 主干 + 14 MB Ladder Side-Adapter。
         // 主干把 s2/s3/s4/pooled 挂在 graph output 上，但输出名是图节点名，
