@@ -16,7 +16,7 @@ data class MediaFilterState(
     val excludedTags: List<String> = emptyList(), // NOT tags
     val tagCountMode: String = "all", // all / untagged / sparse (<2 tags)
     val query: String = "",
-    val sortBy: String = "time", // time / name / aesthetic / shuffle
+    val sortBy: String = "time", // time / name / aesthetic / shuffle / tagged
     val sortAsc: Boolean = false,
     val shuffleSeed: Int = 1,
     val collapseClusterStacks: Boolean = false,
@@ -103,7 +103,7 @@ data class MediaFilterState(
                     .let { if (it in setOf("untagged", "sparse")) it else "all" },
                 query = obj.optString("query", ""),
                 sortBy = obj.optString("sortBy", "time").let {
-                    if (it in setOf("name", "aesthetic", "shuffle")) it else "time"
+                    if (it in setOf("name", "aesthetic", "shuffle", "tagged")) it else "time"
                 },
                 sortAsc = obj.optBoolean("sortAsc", false),
                 shuffleSeed = obj.optInt("shuffleSeed", 1),
@@ -281,6 +281,8 @@ object MediaQueryBuilder {
         return when (filter.sortBy) {
             "name" -> "m.displayName COLLATE NOCASE $dir, m.id DESC"
             "aesthetic" -> "COALESCE(af.aestheticScore, 0.0) $dir, m.takenAt DESC, m.id DESC"
+            // 打标顺序：永远「最新打标在前」，不看 sortAsc（升序在这里没有产品含义）。
+            "tagged" -> "m.taggedAt DESC, m.id DESC"
             "shuffle" -> {
                 val seed = (filter.shuffleSeed.toLong() and 0x7FFFFFFFL).coerceAtLeast(1L)
                 "((m.id * 1103515245 + $seed * 12345) & 2147483647) ASC, m.id DESC"

@@ -99,18 +99,21 @@ internal fun DrawScope.drawTranslationLayer(
         val availH = (h - innerPad * 2f).coerceAtLeast(1f)
 
         // 字号上限：参考原框尺寸估计「原文字号」——横排看框高、竖排看框宽，
-        // 且绝不超过可用宽高（CJK 单字宽度 ≈ 字号）。
-        val maxSize = estimateMaxFontSize(availW, availH, blk.translation.length)
-        val layout = fitLayout(blk.translation, textPaint, availW, availH, maxSize)
+        // 且绝不超过可用宽高（CJK 单字宽度 ≈ 字号）；再乘 1.15 上限并夹到 22sp 硬顶，
+        // 避免「大框 + 少量译文」被二分吹成巨字。
+        val maxSize = estimateMaxFontSize(availW, availH, blk.translation.length, density)
+        val longText = blk.translation.length > 24
+        val layout = fitLayout(blk.translation, textPaint, availW, availH, maxSize, alignLeft = longText)
             ?: return@forEach
 
         // 第二层硬裁剪：即使字号已收敛，个别字体/字形仍可能溢出，逐框再夹一次。
         canvas.save()
         canvas.clipRect(left + innerPad, top + innerPad, left + w - innerPad, top + h - innerPad)
-        canvas.translate(
-            left + (w - layout.width) / 2f,
-            top + (h - layout.height) / 2f,
-        )
+        // 长译文按左对齐 / 顶对齐紧凑排版（居中会在下方留出大片空白，看着像被放大的短句）；
+        // 短译文保持居中，观感更接近原气泡。
+        val dx = if (longText) left + innerPad else left + (w - layout.width) / 2f
+        val dy = if (longText) top + innerPad else top + (h - layout.height) / 2f
+        canvas.translate(dx, dy)
         layout.draw(canvas)
         canvas.restore()
     }
@@ -121,18 +124,37 @@ internal fun DrawScope.drawTranslationLayer(
 private const val MIN_FONT_SIZE = 7f
 
 /**
+ * 字号相对「估算原文字号」的最大倍率。
+ *
+ * 译文比原文短时不需要为了填满空白而放大：超过 1.15 倍就会明显大于原排版，
+ * 看起来像「把译文吹大了」。
+ */
+private const val MAX_FONT_SCALE = 1.15f
+
+/** 单字硬上限（sp），由调用方按 density 折算成 px 传入。 */
+internal const val MAX_FONT_SP = 22f
+
+/**
  * 估算原文字号上限（画布 px）。
  *
  * - 横排（宽 >= 高）：原文字号通常接近行高，取 0.92 倍框高；
  * - 竖排/窄栏（高 > 宽）：竖排原文的字号接近列宽，取 0.92 倍框宽；
  * - 两者都不超过可用宽高，避免单字就撑破框。
  */
-internal fun estimateMaxFontSize(availW: Float, availH: Float, textLength: Int): Float {
+internal fun estimateMaxFontSize(
+    availW: Float,
+    availH: Float,
+    textLength: Int,
+    density: Float = 1f,
+): Float {
     if (availW <= 1f || availH <= 1f) return MIN_FONT_SIZE
     val base = if (availW >= availH) availH * 0.92f else availW * 0.92f
     // 极长文本（一句话塞进很扁的框）先压一半，给换行留出空间，二分只需在附近收敛。
     val pressure = if (textLength > 0 && base * textLength > availW * 6f) 0.5f else 1f
-    return (base * pressure).coerceIn(MIN_FONT_SIZE, minOf(availW, availH))
+    // 上限：估算原文字号 × 1.15，且不超过 22sp（按 density 折算成 px）。
+    val hardCap = (MAX_FONT_SP * density.coerceAtLeast(0.5f))
+    val scaled = base * pressure * MAX_FONT_SCALE
+    return scaled.coerceIn(MIN_FONT_SIZE, minOf(availW, availH, hardCap))
 }
 
 /**
@@ -148,6 +170,7 @@ internal fun fitLayout(
     availW: Float,
     availH: Float,
     maxSize: Float,
+    alignLeft: Boolean = false,
 ): StaticLayout? {
     if (text.isEmpty() || availW <= 0f || availH <= 0f) return null
     val width = availW.toInt().coerceAtLeast(1)
@@ -156,7 +179,7 @@ internal fun fitLayout(
     var best: StaticLayout? = null
     repeat(10) {
         val mid = (lo + hi) / 2f
-        val candidate = buildLayout(text, paint, width, mid)
+        val candidate = buildLayout(text, paint, width, mid, alignLeft)
         if (candidate.height <= availH) {
             best = candidate
             lo = mid
@@ -165,14 +188,20 @@ internal fun fitLayout(
         }
     }
     // 兜底：一次都没通过（框比最小字号的一行还矮）→ 用最小字号 + 硬裁剪。
-    return best ?: buildLayout(text, paint, width, MIN_FONT_SIZE)
+    return best ?: buildLayout(text, paint, width, MIN_FONT_SIZE, alignLeft)
 }
 
-private fun buildLayout(text: String, paint: TextPaint, width: Int, size: Float): StaticLayout {
+private fun buildLayout(
+    text: String,
+    paint: TextPaint,
+    width: Int,
+    size: Float,
+    alignLeft: Boolean = false,
+): StaticLayout {
     paint.textSize = size
     return StaticLayout.Builder
         .obtain(text, 0, text.length, paint, width)
-        .setAlignment(Layout.Alignment.ALIGN_CENTER)
+        .setAlignment(if (alignLeft) Layout.Alignment.ALIGN_NORMAL else Layout.Alignment.ALIGN_CENTER)
         .setMaxLines(64)
         .setLineSpacing(0f, 1.02f)
         .setIncludePad(false)
@@ -288,12 +317,15 @@ internal fun TranslationDim(isVisible: Boolean) {
 private fun unusedMin(a: Int, b: Int) = min(a, b)
 
 /**
- * 看图页的译文层（自带手势）：
- * - **长按**：临时隐藏译文看原图，松手恢复；
- * - **点击某个译文框**：弹出「原文 / 译文」小卡片，可一键复制；
- * - 点击空白：关闭卡片。
+ * 看图页的译文层（**纯绘制，不接任何手势**）。
  *
- * 只在翻译开启时挂载，因此不会影响未开启时的看图手势。
+ * 手势全部留在看图页本体：
+ * - 单击空白 / 普通区域 → 只切换沉浸模式（顶/底栏显隐）；
+ * - 单击命中某个译文框 → 弹出「原文 / 译文」卡片；
+ * - 长按 → 临时隐藏译文看原图（[peeking]）。
+ *
+ * 关键约束：这一层**绝不拦截全屏单击**。旧实现把整个覆盖层当成可点区域，
+ * 于是「点空白想唤出菜单」被吃掉，翻译开关也只能从顶部工具栏关。
  */
 @Composable
 internal fun TranslationPageOverlay(
@@ -301,26 +333,12 @@ internal fun TranslationPageOverlay(
     imageWidth: Int,
     imageHeight: Int,
     modifier: Modifier = Modifier,
-    onConsumeTap: () -> Unit = {},
+    peeking: Boolean = false,
+    selected: TranslatedBlock? = null,
+    onDismissSelected: () -> Unit = {},
 ) {
-    var peeking by remember { mutableStateOf(false) }
-    var selected by remember { mutableStateOf<TranslatedBlock?>(null) }
-
     Box(modifier = modifier) {
-        androidx.compose.foundation.Canvas(
-            modifier = Modifier
-                .fillMaxSize()
-                .pointerInputTranslation(
-                    onPeekChange = { peeking = it },
-                    onTapAt = { x, y, rect ->
-                        val hit = hitTestBlock(translation, rect, x, y)
-                        selected = hit
-                        if (hit != null) onConsumeTap()
-                    },
-                    imageWidth = imageWidth,
-                    imageHeight = imageHeight,
-                ),
-        ) {
+        androidx.compose.foundation.Canvas(modifier = Modifier.fillMaxSize()) {
             if (!peeking) {
                 val rect = SpatialGeometry.fitRect(
                     size.width,
@@ -333,38 +351,9 @@ internal fun TranslationPageOverlay(
         }
         selected?.let { blk ->
             Box(modifier = Modifier.align(Alignment.BottomCenter)) {
-                TranslationBlockCard(block = blk, onDismiss = { selected = null })
+                TranslationBlockCard(block = blk, onDismiss = onDismissSelected)
             }
         }
     }
 }
-
-/** 手势封装：长按 peek + 点击命中测试。 */
-private fun Modifier.pointerInputTranslation(
-    onPeekChange: (Boolean) -> Unit,
-    onTapAt: (Float, Float, SpatialGeometry.FitRect) -> Unit,
-    imageWidth: Int,
-    imageHeight: Int,
-): Modifier = this.then(
-    pointerInput(imageWidth, imageHeight) {
-        detectTapGestures(
-            onPress = {
-                onPeekChange(true)
-                tryAwaitRelease()
-                onPeekChange(false)
-            },
-            onTap = { offset ->
-                // 注意：这里需要画布尺寸才能反算原图坐标，交给外层在 draw 里已算过，
-                // 因此这里用 size 直接换算。
-                val rect = SpatialGeometry.fitRect(
-                    size.width.toFloat(),
-                    size.height.toFloat(),
-                    imageWidth.coerceAtLeast(1),
-                    imageHeight.coerceAtLeast(1),
-                )
-                onTapAt(offset.x, offset.y, rect)
-            },
-        )
-    }
-)
 

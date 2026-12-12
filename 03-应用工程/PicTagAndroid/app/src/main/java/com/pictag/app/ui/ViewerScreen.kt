@@ -170,6 +170,7 @@ import com.pictag.app.data.toUi
 import com.pictag.app.ui.theme.LocalPicTagAccents
 import com.pictag.app.ui.theme.PicTagTokens
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -2463,6 +2464,10 @@ internal fun ImageViewerPage(
         }
     }
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
+    // 译文层的交互状态全部收在图页本体：覆盖层只负责画，不接手势。
+    var translationPeek by remember(item.id) { mutableStateOf(false) }
+    var selectedTranslationBlock by remember(item.id) { mutableStateOf<com.pictag.app.data.TranslatedBlock?>(null) }
+    val currentTranslation by rememberUpdatedState(translation)
     val zoomScope = rememberCoroutineScope()
     val currentOnTap by rememberUpdatedState(onTap)
     val currentOnEdgePrev by rememberUpdatedState(onEdgePrev)
@@ -2600,19 +2605,51 @@ internal fun ImageViewerPage(
                 mangaRtlEdges,
             ) {
                 detectTapGestures(
+                    onPress = {
+                        // 长按才临时看原图（短按不能闪一下译文层）。
+                        val peekJob = zoomScope.launch {
+                            delay(280)
+                            if (currentTranslation != null) translationPeek = true
+                        }
+                        tryAwaitRelease()
+                        peekJob.cancel()
+                        translationPeek = false
+                    },
                     onTap = { tap ->
-                        if (mangaRtlEdges && activeScale <= 1.01f && size.width > 0) {
-                            val ratioX = tap.x / size.width.toFloat()
-                            when {
-                                ratioX >= 0.72f -> currentOnEdgeNext()
-                                ratioX <= 0.28f -> currentOnEdgePrev()
-                                else -> currentOnTap()
-                            }
+                        // 先判译文框：只有**点进气泡内部**才弹对照卡片，
+                        // 其它任何位置一律走「切换沉浸模式」的原逻辑。
+                        val tr = currentTranslation
+                        val hit = tr?.let { t ->
+                            hitTestBlock(
+                                translation = t,
+                                imageRect = SpatialGeometry.fitRect(
+                                    size.width.toFloat(),
+                                    size.height.toFloat(),
+                                    t.imageWidth.coerceAtLeast(1),
+                                    t.imageHeight.coerceAtLeast(1),
+                                ),
+                                x = tap.x,
+                                y = tap.y,
+                            )
+                        }
+                        if (hit != null) {
+                            selectedTranslationBlock = hit
                         } else {
-                            currentOnTap()
+                            selectedTranslationBlock = null
+                            if (mangaRtlEdges && activeScale <= 1.01f && size.width > 0) {
+                                val ratioX = tap.x / size.width.toFloat()
+                                when {
+                                    ratioX >= 0.72f -> currentOnEdgeNext()
+                                    ratioX <= 0.28f -> currentOnEdgePrev()
+                                    else -> currentOnTap()
+                                }
+                            } else {
+                                currentOnTap()
+                            }
                         }
                     },
                     onDoubleTap = { tap ->
+                        selectedTranslationBlock = null
                         // 必须读最新值：activeScale 是组合期算出的普通 val，
                         // 而 pointerInput 的协程只会在 key 变化时重建，直接读会拿到旧值。
                         val nowScale = latestActiveScale
@@ -2720,17 +2757,10 @@ internal fun ImageViewerPage(
                 // 而且拖动比晃动更容易让人「看到」前后景错位。
                 val tiltX = (gyroTilt.shiftXFraction + dragTilt.x).coerceIn(-1f, 1f)
                 val tiltY = (gyroTilt.shiftYFraction + dragTilt.y).coerceIn(-1f, 1f)
-                val spatialConfig = remember(tiltX, tiltY, fittedW, fittedH, densityPx) {
-                    // 视差强度按显示区短边 3.5% 给：1080p 竖图约 24~30px，
-                    // 前景与背景的最大错位 ≈ 2 倍强度，肉眼能立刻看出层次。
-                    val shortSide = minOf(fittedW, fittedH).takeIf { it > 1f }
-                        ?: (640f * densityPx)
-                    SpatialRenderConfig(
-                        tiltX = tiltX,
-                        tiltY = tiltY,
-                        parallaxPx = shortSide * 0.035f,
-                        edgeZoom = 1f,
-                    )
+                val spatialConfig = remember(tiltX, tiltY) {
+                    // 位移不再由「视差像素量」控制：倾斜 → 轨道角（±6°），
+                    // 深度 → 顶点 Z 隆起，透视投影自然产生前后景分离。
+                    SpatialRenderConfig(tiltX = tiltX, tiltY = tiltY)
                 }
                 // 内部已做三重兜底（API/编译/绘制异常），任何失败都会退回原图，不会黑屏。
                 SpatialImageView(
@@ -2773,7 +2803,7 @@ internal fun ImageViewerPage(
                     modifier = Modifier.align(Alignment.Center).size(32.dp),
                 )
             }
-            // 第 6 批：原位译文层（自带长按透视 / 点击卡片手势）
+            // 第 6 批：原位译文层（纯绘制；点击/长按由本页手势统一处理）
             val activeTranslation = translation
             if (activeTranslation != null && activeTranslation.blocks.isNotEmpty() &&
                 !lockedDiffActive && isCurrent
@@ -2783,6 +2813,9 @@ internal fun ImageViewerPage(
                     imageWidth = imageBitmap.width,
                     imageHeight = imageBitmap.height,
                     modifier = Modifier.fillMaxSize(),
+                    peeking = translationPeek,
+                    selected = selectedTranslationBlock,
+                    onDismissSelected = { selectedTranslationBlock = null },
                 )
             }
         } else if (loading) {

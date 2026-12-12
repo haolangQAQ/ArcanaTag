@@ -23,7 +23,8 @@ import java.io.File
  *
  * Prompt 契约来自 P3b 训练侧 `manga_prompt_contract.json`（v=p3b-chat-v1），
  * 不是猜的：system 固定、user 分「有前文/无前文」两种布局、thinking 关闭、
- * max_new_tokens=96、stop=["<|im_end|>","<|endoftext|>"]、temperature=0/top_k=1。
+ * max_new_tokens=96 为**下界**（长句按 `clamp(字数×2, 96, 320)` 动态放宽）、
+ * stop=["<|im_end|>","<|endoftext|>"]、temperature=0/top_k=1。
  */
 object MangaGgufTranslator {
 
@@ -42,8 +43,15 @@ object MangaGgufTranslator {
         LOADED("已加载"),
     }
 
+    /**
+     * 生成上限的下界（P3b 契约 `max_new_tokens=96`）。
+     *
+     * 短句仍按 96 给足余量；长句按输入字数动态放宽到 [MAX_NEW_TOKENS_CEIL]，
+     * 否则 200 字的台词会被 96 token 硬截断成半句话。
+     */
     private const val MAX_NEW_TOKENS = 96
-    private const val MAX_CONTEXT_TOKENS = 256
+    private const val MAX_NEW_TOKENS_CEIL = 320
+    private const val MAX_CONTEXT_TOKENS = 768
     private const val MAX_TAGS = 6
     private const val IDLE_RELEASE_MS = 30_000L
 
@@ -134,9 +142,9 @@ object MangaGgufTranslator {
                     m,
                     prompt,
                     STOP_SEQUENCE,
-                    MAX_NEW_TOKENS,
+                    maxNewTokensFor(line.length),
                 )
-                val text = cleanOutput(result.text)
+                val text = cleanOutput(result.text).let { cutRepeatingLoop(it) }
                 scheduleIdleRelease()
                 text.takeIf { it.isNotBlank() }
             }.onFailure {
@@ -144,6 +152,42 @@ object MangaGgufTranslator {
                 scope.launch { release() }
             }.getOrNull()
         }
+    }
+
+    /**
+     * 按输入长度动态放宽生成上限：`clamp(字数 × 2, 96, 320)`。
+     *
+     * 中文译文长度约为日文原文的 0.6~1.0 倍，但 token 数按 BPE 算通常更多，
+     * 乘 2 是留足余量的经验系数。纯函数，单测直接钉住边界。
+     */
+    internal fun maxNewTokensFor(inputChars: Int): Int =
+        (inputChars * 2).coerceIn(MAX_NEW_TOKENS, MAX_NEW_TOKENS_CEIL)
+
+    /**
+     * 输出复读检测：把「同一短语连续重复 3 次以上」的尾巴砍掉。
+     *
+     * Qwen3 0.6b 在长输入上偶尔会陷入「和继续和继续和继续…」，
+     * 这类输出比截断更糟（整块译文不可读）。这里只砍重复尾巴，不猜内容。
+     */
+    internal fun cutRepeatingLoop(text: String): String {
+        val n = text.length
+        if (n < 12) return text
+        // 从短到长试重复单元（2~16 字），找到「连续重复 >= 3 次且延续到结尾」的最长匹配
+        var bestStart = n
+        for (unit in 2..16) {
+            if (unit * 3 > n) break
+            val tail = text.substring(n - unit)
+            if (tail.isBlank()) continue
+            var start = n - unit
+            var repeats = 1
+            while (start - unit >= 0 && text.regionMatches(start - unit, text, start, unit)) {
+                start -= unit
+                repeats++
+            }
+            if (repeats >= 3 && start < bestStart) bestStart = start
+        }
+        if (bestStart >= n) return text
+        return text.substring(0, bestStart).trimEnd('、', '，', ',', ' ', '和', '、')
     }
 
     /** 按契约渲染 prompt：thinking 关闭、标签截断 6 个、先丢最旧前文。 */

@@ -71,6 +71,23 @@ class MediaQueryBuilderTest {
     }
 
     @Test
+    fun taggedSortIsAlwaysNewestTaggedFirst() {
+        val desc = MediaQueryBuilder.buildPagedQuery(MediaFilterState(sortBy = "tagged")).sql
+        assertTrue(desc.contains("ORDER BY m.taggedAt DESC, m.id DESC"))
+        // 升序在这里没有产品含义：即使 sortAsc=true 也必须保持「最新在前」
+        val asc = MediaQueryBuilder.buildPagedQuery(
+            MediaFilterState(sortBy = "tagged", sortAsc = true),
+        ).sql
+        assertTrue(asc.contains("ORDER BY m.taggedAt DESC, m.id DESC"))
+
+        // 持久化往返不能把它降级回 time
+        val filter = MediaFilterState(sortBy = "tagged")
+        assertEquals("tagged", MediaFilterState.fromJson(filter.toJson()).sortBy)
+        // 未打标的图（taggedAt=0）不能插到已打标的图前面：DESC + id DESC 保证
+        assertTrue(desc.indexOf("m.taggedAt DESC") < desc.indexOf("m.id DESC"))
+    }
+
+    @Test
     fun collapseClusterStacksGeneratesExclusionSubqueryAndRoundTripsJson() {
         val defaultFilter = MediaFilterState()
         val defaultSql = MediaQueryBuilder.buildPagedQuery(defaultFilter).sql

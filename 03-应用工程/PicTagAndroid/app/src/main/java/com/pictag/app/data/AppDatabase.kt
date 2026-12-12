@@ -21,7 +21,7 @@ import org.json.JSONArray
         ViewHistoryEntity::class,
         SeriesGroupEntity::class,
     ],
-    version = 14,
+    version = 15,
     exportSchema = true,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -413,6 +413,42 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * v14 → v15：新增 `media.taggedAt`（「按打标顺序（最新优先）」排序）。
+         *
+         * **纯增量、无损**：只加一列 + 一个索引，不动任何既有列、不重建表，
+         * 因此加密图库、收藏、相册分组、加密库结构在覆盖安装后 100% 保留。
+         * 老数据的 `taggedAt` 取 0（= 从未打标），排在新打标的图之后。
+         */
+        val MIGRATION_14_15 = object : Migration(14, 15) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                val started = android.os.SystemClock.elapsedRealtime()
+                AppLogger.database("migration", "start 14->15")
+                try {
+                    db.execSQL(
+                        "ALTER TABLE `media` ADD COLUMN `taggedAt` INTEGER NOT NULL DEFAULT 0",
+                    )
+                    db.execSQL(
+                        "CREATE INDEX IF NOT EXISTS `index_media_taggedAt` ON `media` (`taggedAt`)",
+                    )
+                    // 老数据回填：已打标（done）的图用 tagsUpdatedAt 兜底，
+                    // 让升级后第一次点「打标顺序」就能看到有意义的顺序，而不是全 0。
+                    db.execSQL(
+                        "UPDATE `media` SET `taggedAt` = `tagsUpdatedAt` " +
+                            "WHERE `taggedAt` = 0 AND `tagsUpdatedAt` > 0",
+                    )
+                } catch (e: Exception) {
+                    AppLogger.database("migration", "failed 14->15", e)
+                    throw e
+                } finally {
+                    AppLogger.database(
+                        "migration",
+                        "done 14->15 elapsed=${android.os.SystemClock.elapsedRealtime() - started}ms",
+                    )
+                }
+            }
+        }
+
         fun open(context: Context, passphrase: ByteArray): AppDatabase {
             val factory = SupportOpenHelperFactory(passphrase)
             return Room.databaseBuilder(
@@ -435,6 +471,7 @@ abstract class AppDatabase : RoomDatabase() {
                     MIGRATION_11_12,
                     MIGRATION_12_13,
                     MIGRATION_13_14,
+                    MIGRATION_14_15,
                 )
                 .build()
         }

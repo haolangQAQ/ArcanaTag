@@ -443,6 +443,7 @@ internal fun SettingsScreen(
                         options = listOf(
                             "time" to "时间",
                             "name" to "名称",
+                            "tagged" to "打标",
                             "aesthetic" to "画质",
                             "shuffle" to "随机",
                         ),
@@ -454,12 +455,17 @@ internal fun SettingsScreen(
                                     onReshuffle()
                                 }
                                 "aesthetic" -> onSortChange("aesthetic", false)
+                                "tagged" -> onSortChange("tagged", false)
                                 else -> onSortChange(selected, settings.sortAsc)
                             }
                         },
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    AnimatedVisibility(visible = settings.sortBy != "shuffle" && settings.sortBy != "aesthetic") {
+                    AnimatedVisibility(
+                        visible = settings.sortBy != "shuffle" &&
+                            settings.sortBy != "aesthetic" &&
+                            settings.sortBy != "tagged",
+                    ) {
                         AntigravitySegmentedTrack(
                             options = listOf(
                                 false to "最新优先",
@@ -588,12 +594,27 @@ internal fun SettingsScreen(
                     val activeTier = remember(settings.performanceTier) {
                         PerformanceTier.fromKey(settings.performanceTier)
                     }
-                    Text(
-                        "性能分级",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 14.dp, bottom = 6.dp),
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 14.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "性能分级",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                        // 档位 → 模型展示名（Arcana-Matto Lite / Arcana-Matto / +Fortuna）
+                        Text(
+                            activeTier.displayName(),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     AntigravitySegmentedTrack(
                         options = PerformanceTier.ordered.map { it.key to it.label },
                         selected = activeTier.key,
@@ -899,7 +920,7 @@ internal fun SettingsScreen(
                                 }
                             }
                             DangerZone(
-                                description = "重新识别全部作品，保留手动标签、已屏蔽标签和现有分级。",
+                                description = "清空全部图片的现有标签后重新识别；图片、收藏与相册不受影响。",
                             ) {
                                 OutlinedButton(
                                     onClick = { showResetDialog = true },
@@ -1731,7 +1752,7 @@ internal fun SettingsScreen(
             title = { Text("重新自动打标全部") },
             text = {
                 Text(
-                    "会重新识别图库中的作品。每项识别成功后更新 AI 标签，保留手动标签、已屏蔽标签和现有分级。",
+                    "将先清空所有图片的现有标签并重新自动打标，图片、收藏与相册不受影响。",
                 )
             },
             confirmButton = {
@@ -1740,7 +1761,7 @@ internal fun SettingsScreen(
                         showResetDialog = false
                         onResetAndRetag()
                     },
-                ) { Text("重新打标") }
+                ) { Text("清空并重新打标") }
             },
             dismissButton = {
                 TextButton(onClick = { showResetDialog = false }) { Text("取消") }

@@ -1143,6 +1143,48 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun retagAll(options: TaggingOptions = lastTaggingOptions) = enqueueRetag(null, options)
 
+    /**
+     * 「重新自动打标全部」：**先清空所有图片的现有标签，再全部重新入队**。
+     *
+     * 为什么必须先清空：旧模型的脏标签会通过 `applyAutomaticTags` 的「manual 合并」
+     * 逻辑保留下来，于是换模型重打之后仍能看到一批过时标签。
+     *
+     * 清空范围严格限定在**标签语义**内（`tagsJson` / `media_tag` / 打标状态 / R18 判定），
+     * 图片本体、收藏、相册分组、加密库结构、AI 特征向量一律不动。
+     */
+    fun resetAndRetagAll(options: TaggingOptions = lastTaggingOptions) {
+        if (_decoyMode.value) return
+        if (TaggingSessionController.hasActiveSession()) {
+            _taggingState.value = _taggingState.value.copy(
+                message = "已有打标任务进行中，请等待完成或先停止",
+            )
+            return
+        }
+        viewModelScope.launch {
+            try {
+                // 1) 事务内清空（单条 SQL + 关联表删除，失败整体回滚）
+                repository.resetTagging()
+                // 2) 全部重新入队（清空后所有行都是 pending，这里保证状态机口径一致）
+                repository.queueRetagging(null)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                AppLogger.e("Tagging", "清空标签后重新打标失败", e)
+                publishTaggingAlert(
+                    TaggingAlertState(
+                        kind = TaggingAlertKind.FATAL_ERROR,
+                        title = "无法重新打标",
+                        message = "清空标签时出错：${e.message ?: e.javaClass.simpleName}",
+                        canRetryFailed = false,
+                        errorReportLogged = true,
+                    ),
+                )
+                return@launch
+            }
+            tagPending(options)
+        }
+    }
+
     fun diagnoseLatest() {
         if (_decoyMode.value) return
         // WP2 5.1：诊断与打标必须互斥，不能交叉写共享推理状态。

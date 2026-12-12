@@ -1446,6 +1446,7 @@ class MediaRepository(
             id = id,
             tagsJson = tagsToJson(tags),
             updatedAt = now,
+            taggedAt = now,
             tagEntities = refs,
             suppressedTagsJson = tagsToJson(suppressed),
         )
@@ -1668,6 +1669,7 @@ class MediaRepository(
                 tagStatus = if (tags.isNotEmpty()) "done" else "pending",
                 contentHash = contentHash,
                 tagsUpdatedAt = if (tags.isNotEmpty()) now else 0L,
+                taggedAt = if (tags.isNotEmpty()) now else 0L,
                 perceptualHash = pHash,
                 collectionsUpdatedAt = now,
                 suppressedTagsJson = source.suppressedTagsJson,
@@ -2557,6 +2559,7 @@ class MediaRepository(
                         tagStatus = entity.tagStatus,
                         contentHash = contentHash,
                         tagsUpdatedAt = entity.tagsUpdatedAt,
+                        taggedAt = entity.taggedAt,
                         perceptualHash = pHash,
                         collectionsUpdatedAt = now,
                         suppressedTagsJson = entity.suppressedTagsJson,
@@ -3071,6 +3074,7 @@ class MediaRepository(
                 isR18 = latest.isR18,
                 tagsJson = tagsToJson(merged),
                 updatedAt = now,
+                taggedAt = now,
                 status = latest.tagStatus,
                 needsReview = latest.needsReview,
                 lowConfidenceTagsJson = latest.lowConfidenceTagsJson,
@@ -3984,6 +3988,7 @@ class MediaRepository(
             isR18 = rating,
             tagsJson = tagsToJson(merged),
             updatedAt = now,
+            taggedAt = now,
             tagEntities = merged.map { tag ->
                 if (tag in manualSet) {
                     MediaTagEntity(latest.id, tag, confidence = 1f, source = "manual")
@@ -4329,6 +4334,8 @@ class MediaRepository(
                         id = entity.id,
                         tagsJson = tagsToJson(newTags),
                         updatedAt = entity.tagsUpdatedAt.takeIf { it > 0L } ?: fallbackNow,
+                        taggedAt = entity.taggedAt.takeIf { it > 0L }
+                            ?: (entity.tagsUpdatedAt.takeIf { it > 0L } ?: fallbackNow),
                         tagEntities = mergedByTag.values.toList(),
                         needsReview = entity.needsReview,
                         lowConfidenceTagsJson = lowConfidenceTagsToJson(newLow),

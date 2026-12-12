@@ -54,17 +54,21 @@ class P8RealDeviceFixesTest {
     fun performanceTierDescriptionsAreVerbatim() {
         assertEquals("根据设备内存与温控自动匹配最佳模型", PerformanceTier.AUTO.description())
         assertEquals(
-            "使用 Arcana-Matto v2.1，极致轻量省电，适合快速批量打标",
+            "使用 Arcana-Matto Lite，极致轻量省电，适合快速批量打标",
             PerformanceTier.LOW.description(),
         )
         assertEquals(
-            "使用 Arcana-Matto v1，精度与速度均衡（推荐）",
+            "使用 Arcana-Matto，精度与速度均衡（推荐）",
             PerformanceTier.MID.description(),
         )
         assertEquals(
-            "使用 Arcana-Matto v1 + Arcana-Fortuna，启用完整视觉特征解析",
+            "使用 Arcana-Matto + Arcana-Fortuna，启用完整视觉特征解析",
             PerformanceTier.HIGH.description(),
         )
+        // 展示名：不暴露内部版本号（低档底层仍是 v2.1，中档底层仍是 v1）
+        assertEquals("Arcana-Matto Lite", PerformanceTier.LOW.displayName())
+        assertEquals("Arcana-Matto", PerformanceTier.MID.displayName())
+        assertEquals("Arcana-Matto + Arcana-Fortuna", PerformanceTier.HIGH.displayName())
     }
 
     @Test
@@ -98,8 +102,8 @@ class P8RealDeviceFixesTest {
         val labels = rows.map { "${it.name} · ${it.detail} · ${it.license}" }
         assertEquals(
             listOf(
-                "Arcana-Matto v1 · 视觉标签与语义检索主力 · Apache-2.0",
-                "Arcana-Matto v2.1 · 轻量快速视觉标签 · Apache-2.0",
+                "Arcana-Matto · 视觉标签与语义检索主力 · Apache-2.0",
+                "Arcana-Matto Lite · 轻量快速视觉标签 · Apache-2.0",
                 "Arcana-Fortuna · 解耦视觉特征适配 · Apache-2.0",
                 "Arcana-Mago · 离线文本检索 · MIT / Apache-2.0",
                 "PP-OCRv4 · 图像与漫画文字识别 · Apache-2.0",
@@ -175,26 +179,28 @@ class P8RealDeviceFixesTest {
 
     @Test
     fun maxFontSizeFollowsBoxShape() {
-        // 宽框：字号跟着框高走
+        // 3x 密度（≈xxhdpi）：22sp 硬顶 = 66px
         val wide = estimateMaxFontSizeForTest(200f, 40f, 5)
-        assertEquals(40f * 0.92f, wide, 0.01f)
+        // 宽框：估算原文字号 40×0.92=36.8，×1.15 后超过框高 → 夹到框高 40
+        assertEquals(40f, wide, 0.01f)
         // 窄高竖框：字号跟着框宽走（否则会横向溢出）
         val tall = estimateMaxFontSizeForTest(30f, 200f, 5)
-        assertEquals(30f * 0.92f, tall, 0.01f)
+        assertEquals(30f, tall, 0.01f)
         // 长文本塞进扁框：先压一半给换行留空间
         val long = estimateMaxFontSizeForTest(200f, 40f, 100)
         assertTrue("长文本必须更小，实际=$long", long < wide)
-        // 字号永不超过可用宽高
+        // 字号永不超过可用宽高，也不超过 22sp 硬顶
         assertTrue(tall <= 30f)
         assertTrue(wide <= 40f)
+        assertTrue(long <= 22f * 3f)
     }
 
     private fun estimateMaxFontSizeForTest(w: Float, h: Float, len: Int): Float =
-        com.pictag.app.ui.estimateMaxFontSize(w, h, len)
+        com.pictag.app.ui.estimateMaxFontSize(w, h, len, density = 3f)
 
     @Test
     fun translationCacheKeepsTextColor() {
-        assertEquals(3, ImageTranslator.CACHE_VERSION)
+        assertEquals(4, ImageTranslator.CACHE_VERSION)
         val blocks = listOf(
             com.pictag.app.data.TranslatedBlock(
                 left = 1, top = 2, right = 30, bottom = 40,

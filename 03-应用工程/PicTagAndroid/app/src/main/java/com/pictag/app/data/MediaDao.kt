@@ -198,7 +198,7 @@ interface MediaDao {
     suspend fun trashedBefore(cutoff: Long): List<MediaEntity>
 
     @Query(
-        "UPDATE media SET tagsJson = :tagsJson, tagsUpdatedAt = :updatedAt, " +
+        "UPDATE media SET tagsJson = :tagsJson, tagsUpdatedAt = :updatedAt, taggedAt = :taggedAt, " +
             "needsReview = :needsReview, lowConfidenceTagsJson = :lowConfidenceTagsJson " +
             "WHERE id = :id",
     )
@@ -206,6 +206,7 @@ interface MediaDao {
         id: Long,
         tagsJson: String,
         updatedAt: Long,
+        taggedAt: Long,
         needsReview: Boolean = false,
         lowConfidenceTagsJson: String = "[]",
     )
@@ -219,11 +220,12 @@ interface MediaDao {
         tagsJson: String,
         updatedAt: Long,
         tagEntities: List<MediaTagEntity>,
+        taggedAt: Long = updatedAt,
         needsReview: Boolean = false,
         lowConfidenceTagsJson: String = "[]",
         suppressedTagsJson: String? = null,
     ) {
-        setTags(id, tagsJson, updatedAt, needsReview, lowConfidenceTagsJson)
+        setTags(id, tagsJson, updatedAt, taggedAt, needsReview, lowConfidenceTagsJson)
         if (suppressedTagsJson != null) {
             setSuppressedTags(id, suppressedTagsJson)
         }
@@ -232,7 +234,7 @@ interface MediaDao {
 
     @Query(
         "UPDATE media SET isR18 = :isR18, tagsJson = :tagsJson, tagStatus = :status, " +
-            "tagsUpdatedAt = :updatedAt, needsReview = :needsReview, " +
+            "tagsUpdatedAt = :updatedAt, taggedAt = :taggedAt, needsReview = :needsReview, " +
             "lowConfidenceTagsJson = :lowConfidenceTagsJson WHERE id = :id",
     )
     suspend fun setTagResult(
@@ -240,6 +242,7 @@ interface MediaDao {
         isR18: Boolean,
         tagsJson: String,
         updatedAt: Long,
+        taggedAt: Long,
         status: String = "done",
         needsReview: Boolean = false,
         lowConfidenceTagsJson: String = "[]",
@@ -251,12 +254,13 @@ interface MediaDao {
         isR18: Boolean,
         tagsJson: String,
         updatedAt: Long,
+        taggedAt: Long,
         status: String = "done",
         needsReview: Boolean = false,
         lowConfidenceTagsJson: String = "[]",
         tagEntities: List<MediaTagEntity>,
     ) {
-        setTagResult(id, isR18, tagsJson, updatedAt, status, needsReview, lowConfidenceTagsJson)
+        setTagResult(id, isR18, tagsJson, updatedAt, taggedAt, status, needsReview, lowConfidenceTagsJson)
         replaceMediaTags(id, tagEntities)
     }
 
@@ -306,7 +310,7 @@ interface MediaDao {
     suspend fun updateDisplayName(id: Long, displayName: String)
 
     @Query(
-        "UPDATE media SET tagStatus='pending', tagsJson='[]', tagsUpdatedAt=0, isR18=0, " +
+        "UPDATE media SET tagStatus='pending', tagsJson='[]', tagsUpdatedAt=0, taggedAt=0, isR18=0, " +
             "needsReview=0, lowConfidenceTagsJson='[]' WHERE trashedAt = 0",
     )
     suspend fun resetTagging()
@@ -318,7 +322,7 @@ interface MediaDao {
     }
 
     @Query(
-        "UPDATE media SET tagStatus='pending', tagsJson='[]', tagsUpdatedAt=0, isR18=0, " +
+        "UPDATE media SET tagStatus='pending', tagsJson='[]', tagsUpdatedAt=0, taggedAt=0, isR18=0, " +
             "needsReview=0, lowConfidenceTagsJson='[]' WHERE id IN (:ids)",
     )
     suspend fun resetTagging(ids: List<Long>)

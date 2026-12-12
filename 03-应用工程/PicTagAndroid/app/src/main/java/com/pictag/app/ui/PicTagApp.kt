@@ -1012,7 +1012,7 @@ fun PicTagApp(
                                 onClearDiagnostics = { viewModel.clearDiagnostics() },
                                 diagnostics = diagnostics,
                                 onResetAndRetag = {
-                                    viewModel.retagAll(taggingDefaults)
+                                    viewModel.resetAndRetagAll(taggingDefaults)
                                 },
                                 bottomNavSpace = navSpace,
                                 isActivePage = settledNavPage == page,

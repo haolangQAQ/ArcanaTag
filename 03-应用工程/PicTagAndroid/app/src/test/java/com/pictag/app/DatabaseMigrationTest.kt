@@ -92,6 +92,7 @@ class DatabaseMigrationTest {
                 AppDatabase.MIGRATION_11_12,
                 AppDatabase.MIGRATION_12_13,
                 AppDatabase.MIGRATION_13_14,
+                AppDatabase.MIGRATION_14_15,
             )
             .allowMainThreadQueries()
             .build()
@@ -606,6 +607,100 @@ class DatabaseMigrationTest {
 
             val schema10 = loadSchema(10)
             assertEquals(10, schema10.getInt("version"))
+        } finally {
+            roomDb.close()
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    /**
+     * v14 → v15：`media.taggedAt`（「按打标顺序（最新优先）」）。
+     *
+     * 断言三件事：
+     * 1. 迁移**无损**——图片本体、收藏、相册分组、标签、加密文件名全部原样保留；
+     * 2. 老数据按 `tagsUpdatedAt` 回填，升级后立刻能排出有意义的顺序；
+     * 3. 新写入的 `taggedAt` 能被排序 SQL 正确使用。
+     */
+    @Test
+    fun migrate14To15AddsTaggedAtAndKeepsUserData() = runBlocking {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val dbName = "pictag-migration-14-15-test.db"
+        createDatabaseAtVersion(context, dbName, 14) { db ->
+            db.execSQL(
+                """
+                INSERT INTO media(
+                    id, displayName, mimeType, mediaType, encryptedName, encryptedThumbName,
+                    sizeBytes, width, height, durationMs, takenAt, importedAt,
+                    isR18, favorite, tagsJson, tagStatus, contentHash, tagsUpdatedAt, trashedAt,
+                    needsReview, lowConfidenceTagsJson, perceptualHash, collectionsUpdatedAt,
+                    suppressedTagsJson, sourceUri
+                ) VALUES(
+                    1, 'old_tagged.jpg', 'image/jpeg', 'image', 'e1.bin', 'e1.thumb.bin',
+                    2048, 800, 1200, NULL, 1000, 2000,
+                    0, 1, '["兽人","单人"]', 'done', 'hash-1', 7777, 0,
+                    0, '[]', 'ph1', 0, '[]', NULL
+                )
+                """.trimIndent(),
+            )
+            db.execSQL(
+                """
+                INSERT INTO media(
+                    id, displayName, mimeType, mediaType, encryptedName, encryptedThumbName,
+                    sizeBytes, width, height, durationMs, takenAt, importedAt,
+                    isR18, favorite, tagsJson, tagStatus, contentHash, tagsUpdatedAt, trashedAt,
+                    needsReview, lowConfidenceTagsJson, perceptualHash, collectionsUpdatedAt,
+                    suppressedTagsJson, sourceUri
+                ) VALUES(
+                    2, 'never_tagged.jpg', 'image/jpeg', 'image', 'e2.bin', NULL,
+                    2048, 800, 1200, NULL, 1500, 2500,
+                    0, 0, '[]', 'pending', 'hash-2', 0, 0,
+                    0, '[]', NULL, 0, '[]', NULL
+                )
+                """.trimIndent(),
+            )
+            db.execSQL("INSERT INTO media_tag(mediaId, tag, confidence, source) VALUES(1, '兽人', 1.0, 'auto')")
+            db.execSQL("INSERT INTO albums(id, name, createdAt, coverMediaId) VALUES(9, '加密相册', 5000, 1)")
+            db.execSQL("INSERT INTO album_media(albumId, mediaId, addedAt) VALUES(9, 1, 5000)")
+        }
+
+        val roomDb = openMigrated(context, dbName)
+        try {
+            val mediaDao = roomDb.mediaDao()
+            val albumDao = roomDb.albumDao()
+
+            // 1) 无损：收藏 / 标签 / 加密文件名 / 相册分组全部还在
+            val tagged = mediaDao.get(1L)
+            assertNotNull(tagged)
+            assertEquals("e1.bin", tagged!!.encryptedName)
+            assertTrue("收藏必须保留", tagged.favorite)
+            assertEquals(listOf("兽人", "单人"), tagged.tagList())
+            assertEquals("done", tagged.tagStatus)
+            // 2) 回填：老数据的 taggedAt 取 tagsUpdatedAt
+            assertEquals(7777L, tagged.taggedAt)
+
+            val pending = mediaDao.get(2L)
+            assertEquals(0L, pending!!.taggedAt)
+
+            val album = albumDao.allAlbumsOnce().first { it.id == 9L }
+            assertEquals("加密相册", album.name)
+            assertEquals(1L, album.coverMediaId)
+            assertEquals(1, albumDao.allAlbumsWithItemsOnce().first().items.size)
+
+            // 3) 新写入的 taggedAt 参与排序
+            mediaDao.setTagResult(
+                id = 2L,
+                isR18 = false,
+                tagsJson = "[]",
+                updatedAt = 9000L,
+                taggedAt = 9000L,
+            )
+            val ordered = mediaDao.filteredIds(
+                MediaQueryBuilder.buildIdsQuery(MediaFilterState(sortBy = "tagged")),
+            )
+            assertEquals("最新打标（2）必须排在旧打标（1）前面", listOf(2L, 1L), ordered)
+
+            val schema15 = loadSchema(15)
+            assertEquals(15, schema15.getInt("version"))
         } finally {
             roomDb.close()
             context.deleteDatabase(dbName)

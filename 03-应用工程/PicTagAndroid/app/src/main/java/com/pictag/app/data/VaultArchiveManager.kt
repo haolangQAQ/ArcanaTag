@@ -168,6 +168,7 @@ object VaultArchiveManager {
                         put("tagStatus", e.tagStatus)
                         if (!e.contentHash.isNullOrBlank()) put("contentHash", e.contentHash)
                         put("tagsUpdatedAt", e.tagsUpdatedAt)
+                        put("taggedAt", e.taggedAt)
                         put("trashedAt", e.trashedAt)
                         if (!e.perceptualHash.isNullOrBlank()) put("perceptualHash", e.perceptualHash)
                     },
@@ -293,6 +294,7 @@ object VaultArchiveManager {
             val tagStatus: String,
             val contentHash: String?,
             val tagsUpdatedAt: Long,
+            val taggedAt: Long,
             val trashedAt: Long,
             val perceptualHash: String?,
             val pcAiFeatures: ParsedPcAiFeatures? = null,
@@ -369,6 +371,7 @@ object VaultArchiveManager {
                                         tagStatus = o.optString("tagStatus", "done"),
                                         contentHash = o.optString("contentHash", "").takeIf { it.isNotBlank() },
                                         tagsUpdatedAt = o.optLong("tagsUpdatedAt", 0L),
+                                        taggedAt = o.optLong("taggedAt", 0L),
                                         trashedAt = o.optLong("trashedAt", 0L),
                                         perceptualHash = o.optString("perceptualHash", "").takeIf { it.isNotBlank() },
                                         pcAiFeatures = parsedAi,
@@ -461,6 +464,7 @@ object VaultArchiveManager {
                                 id = existing.id,
                                 tagsJson = tagsToJson(mergedTags),
                                 updatedAt = now,
+                                taggedAt = maxOf(existing.taggedAt, meta.taggedAt),
                                 tagEntities = refs,
                                 suppressedTagsJson = tagsToJson(mergedSuppressed),
                             )
@@ -525,6 +529,7 @@ object VaultArchiveManager {
                             tagStatus = meta.tagStatus,
                             contentHash = meta.contentHash,
                             tagsUpdatedAt = meta.tagsUpdatedAt,
+                            taggedAt = if (meta.taggedAt > 0L) meta.taggedAt else meta.tagsUpdatedAt,
                             trashedAt = meta.trashedAt,
                             perceptualHash = meta.perceptualHash,
                             suppressedTagsJson = tagsToJson(meta.suppressedTags),

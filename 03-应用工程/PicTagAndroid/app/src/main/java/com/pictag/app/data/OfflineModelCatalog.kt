@@ -20,8 +20,8 @@ object OfflineModelCatalog {
     )
 
     val rows: List<Row> = listOf(
-        Row("Arcana-Matto v1", "视觉标签与语义检索主力", "Apache-2.0"),
-        Row("Arcana-Matto v2.1", "轻量快速视觉标签", "Apache-2.0"),
+        Row("Arcana-Matto", "视觉标签与语义检索主力", "Apache-2.0"),
+        Row("Arcana-Matto Lite", "轻量快速视觉标签", "Apache-2.0"),
         Row("Arcana-Fortuna", "解耦视觉特征适配", "Apache-2.0"),
         Row("Arcana-Mago", "离线文本检索", "MIT / Apache-2.0"),
         Row("PP-OCRv4", "图像与漫画文字识别", "Apache-2.0"),

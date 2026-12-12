@@ -5,7 +5,7 @@ import com.pictag.app.ui.MAX_TILT_DEGREES
 import com.pictag.app.ui.RECENTER_RATE
 import com.pictag.app.ui.ROT_GAIN
 import com.pictag.app.ui.SMOOTH_ALPHA
-import com.pictag.app.ui.SpatialDepthRenderer
+import com.pictag.app.ui.SpatialMeshProjection
 import com.pictag.app.ui.isRecentered
 import com.pictag.app.ui.normalizeTilt
 import org.junit.Assert.assertEquals
@@ -21,7 +21,7 @@ import kotlin.math.abs
  *  2. ±18° 最大偏转角限幅
  *  3. 低通平滑（输出不跳变）
  *  4. 归一化倾斜对称性
- *  5. AGSL 渲染参数常量
+ *  5. 3D 网格渲染参数常量
  */
 class GyroSpatialTest {
 
@@ -184,10 +184,27 @@ class GyroSpatialTest {
     }
 
     @Test
-    fun `spatial renderer uses multiple depth steps`() {
+    fun `spatial renderer uses a dense displacement mesh`() {
+        // 单步 UV 偏移会沿前景轮廓撕裂；现在必须是高密度三角网格 + 透视相机。
         assertTrue(
-            "AGSL 必须做 4~6 步深度优先步进采样，实际 ${SpatialDepthRenderer.STEPS}",
-            SpatialDepthRenderer.STEPS in 4..6,
+            "网格密度必须在 96~128 段之间，实际 ${SpatialMeshProjection.GRID}",
+            SpatialMeshProjection.GRID in 96..128,
+        )
+        assertTrue(
+            "轨道摆角必须落在 4°~6°（苹果空间场景量级），实际 ${SpatialMeshProjection.MAX_ORBIT_DEG}",
+            SpatialMeshProjection.MAX_ORBIT_DEG in 4f..6f,
+        )
+        assertTrue(
+            "边缘安全缩放必须在 1.05~1.08，实际 ${SpatialMeshProjection.EDGE_ZOOM}",
+            SpatialMeshProjection.EDGE_ZOOM in 1.05f..1.08f,
+        )
+        assertEquals(
+            (SpatialMeshProjection.GRID + 1) * (SpatialMeshProjection.GRID + 1),
+            SpatialMeshProjection.vertexCount(),
+        )
+        assertEquals(
+            SpatialMeshProjection.GRID * SpatialMeshProjection.GRID * 6,
+            SpatialMeshProjection.indexCount(),
         )
     }
 }

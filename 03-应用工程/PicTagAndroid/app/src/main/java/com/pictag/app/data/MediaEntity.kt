@@ -26,6 +26,8 @@ import org.json.JSONObject
         Index("sourceUri"),
         // v13：精确像素证据按「算法版本 + 哈希值」归组。
         Index(value = ["pixelHashVersion", "pixelHash"]),
+        // v15：「按打标顺序（最新优先）」排序。
+        Index("taggedAt"),
     ],
 )
 data class MediaEntity(
@@ -67,6 +69,14 @@ data class MediaEntity(
     @ColumnInfo(defaultValue = "0") val pixelHashError: Int = 0,
     /** 计算时源内容的 [contentHash] 版本（内容变化后旧哈希自动失效）。 */
     @ColumnInfo(defaultValue = "0") val pixelHashSourceVersion: Long = 0,
+    /**
+     * 最近一次**完成打标**的时间戳（自动 / 手动都算）。
+     *
+     * 与 [tagsUpdatedAt] 的区别：后者参与跨端同步的新旧比较，会被导入/合并/清空反复写；
+     * 这里只关心「这张图什么时候被打过标」，专门用于「按打标顺序（最新优先）」排序。
+     * 0 = 从未打标。
+     */
+    @ColumnInfo(defaultValue = "0") val taggedAt: Long = 0,
 )
 
 val MediaEntity.isExternalLink: Boolean

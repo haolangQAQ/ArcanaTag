@@ -43,8 +43,10 @@ object DepthEstimator {
      *
      * v2：修了「归一化用输入尺寸而不是输出尺寸」的错位 bug，旧缓存里的深度图可能整体是平的，
      * 必须让它自然失效重算——否则已经看过 3D 的图会一直用旧文件，修复等于没生效。
+     * v3：平滑从「盒式 radius=2」换成「双边 radius=4」，前景轮廓不再是硬阶跃；
+     * 旧缓存的深度图会让网格出现一圈硬折痕，一并失效重算（只动 cacheDir）。
      */
-    const val CACHE_VERSION: Int = 2
+    const val CACHE_VERSION: Int = 3
 
     /** 缓存上限：100 MB。 */
     const val CACHE_MAX_BYTES: Long = 100L * 1024 * 1024
@@ -257,6 +259,85 @@ object DepthEstimator {
     }
 
     /**
+     * 双边滤波（可分离近似）：保边平滑，专门用来消除前景轮廓处的**尖锐深度阶跃**。
+     *
+     * 为什么必须是保边滤波而不是普通高斯：普通模糊会把主体轮廓糊掉，
+     * 网格位移时人物边缘会「化开」；双边滤波只在**值相近**的邻域内平均，
+     * 轮廓两侧的深度差仍然保留，但阶跃被抹成 3~5px 的缓坡 ——
+     * 这正是「耳尖/边缘撕裂一圈」消失的原因。
+     *
+     * @param radius 半径（3~5px 是实测最舒服的区间）
+     * @param rangeSigma 值域标准差（灰度级），越大越接近高斯模糊
+     */
+    fun smoothDepthBilateral(
+        data: ByteArray,
+        width: Int,
+        height: Int,
+        radius: Int = 4,
+        rangeSigma: Float = 22f,
+    ): ByteArray {
+        if (radius <= 0 || width <= 0 || height <= 0 || data.isEmpty()) return data
+        val r = radius.coerceIn(1, 8)
+        val spatial = FloatArray(r + 1) { i ->
+            kotlin.math.exp(-(i * i).toFloat() / (2f * (r / 2f).coerceAtLeast(0.5f) * (r / 2f).coerceAtLeast(0.5f)))
+        }
+        val rangeDenom = 2f * rangeSigma * rangeSigma
+        val tmp = IntArray(data.size)
+        // 水平
+        for (y in 0 until height) {
+            val row = y * width
+            for (x in 0 until width) {
+                val center = data[row + x].toInt() and 0xFF
+                var acc = 0f
+                var wsum = 0f
+                for (k in -r..r) {
+                    val xx = (x + k).coerceIn(0, width - 1)
+                    val v = data[row + xx].toInt() and 0xFF
+                    val d = (v - center).toFloat()
+                    val w = spatial[k.let { if (it < 0) -it else it }] * kotlin.math.exp(-(d * d) / rangeDenom)
+                    acc += v * w
+                    wsum += w
+                }
+                tmp[row + x] = (acc / wsum.coerceAtLeast(1e-4f)).toInt().coerceIn(0, 255)
+            }
+        }
+        // 垂直
+        val out = ByteArray(data.size)
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                val center = tmp[y * width + x]
+                var acc = 0f
+                var wsum = 0f
+                for (k in -r..r) {
+                    val yy = (y + k).coerceIn(0, height - 1)
+                    val v = tmp[yy * width + x]
+                    val d = (v - center).toFloat()
+                    val w = spatial[k.let { if (it < 0) -it else it }] * kotlin.math.exp(-(d * d) / rangeDenom)
+                    acc += v * w
+                    wsum += w
+                }
+                out[y * width + x] = (acc / wsum.coerceAtLeast(1e-4f)).toInt().coerceIn(0, 255).toByte()
+            }
+        }
+        return out
+    }
+
+    /**
+     * 3D 网格渲染用的深度预处理流水线（唯一入口，生产与单测共用）。
+     *
+     * 两步：
+     * 1. 双边滤波 radius=4：抹平前景轮廓的硬阶跃，同时保住轮廓两侧的深度差；
+     * 2. 极轻盒式平滑 radius=1：把上一步留下的缓坡再羽化 1px，
+     *    让网格顶点在轮廓处是**连续过渡**而不是折痕。
+     *
+     * 单步 UV 偏移时代最刺眼的「沿人物耳尖/边缘撕裂一圈」就是硬阶跃造成的。
+     */
+    fun smoothDepthForParallax(data: ByteArray, width: Int, height: Int): ByteArray {
+        val bilateral = smoothDepthBilateral(data, width, height, radius = 4)
+        return smoothDepth(bilateral, width, height, radius = 1)
+    }
+
+    /**
      * LRU 淘汰：返回需要删除的文件列表（保留最新的 [maxBytes] 容量）。
      * 纯函数，便于单测。
      *
@@ -386,7 +467,8 @@ object DepthEstimator {
             }
 
             val normalized = normalizeDepth(raw, outW, outH)
-            val smoothed = smoothDepth(normalized, outW, outH, radius = 2)
+            // 双边滤波 + 羽化：抹平前景轮廓的硬阶跃，但保留轮廓两侧的深度差。
+            val smoothed = smoothDepthForParallax(normalized, outW, outH)
 
             val png = encodeGrayPng(smoothed, outW, outH)
             val file = depthCacheFile(context, mediaId)

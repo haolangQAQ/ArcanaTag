@@ -295,15 +295,18 @@ class MangaGgufChainTest {
 
     @Test
     fun staleV1TranslationCacheIsIgnored() {
-        assertEquals(3, ImageTranslator.CACHE_VERSION)
+        assertEquals(4, ImageTranslator.CACHE_VERSION)
         val file = ImageTranslator.cacheFile(context, 4242L)
         file.parentFile?.mkdirs()
         file.writeText("""{"version":1,"w":10,"h":10,"blocks":[]}""")
         assertNull("v1 缓存（旧 ONNX 产物）必须失效重算", ImageTranslator.loadCache(context, 4242L))
 
         file.writeText("""{"version":3,"w":10,"h":10,"blocks":[]}""")
+        assertNull("v3 缓存（整段长文翻译）必须失效重算", ImageTranslator.loadCache(context, 4242L))
+
+        file.writeText("""{"version":4,"w":10,"h":10,"blocks":[]}""")
         val loaded = ImageTranslator.loadCache(context, 4242L)
-        assertNotNull("v3 缓存应正常命中", loaded)
+        assertNotNull("v4 缓存应正常命中", loaded)
         assertEquals(4242L, loaded!!.mediaId)
     }
 }

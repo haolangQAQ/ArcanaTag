@@ -194,12 +194,24 @@ enum class PerformanceTier(val key: String, val label: String, val tierGb: Int) 
      *
      * 文案由产品给定，**逐字对齐**：不再暴露内存档位、双模型调用比例这类内部口径，
      * 而是直接说清「这一档用哪个模型组合」。
+     *
+     * 注意：展示名与**底层加载的模型文件**解耦——低档仍加载 `arcana_matto_v2_1_q8.onnx`，
+     * 中档仍加载 `student_v3_2_2_fortuna_q8.onnx`，只是面向用户统一叫 Lite / 标准版，
+     * 避免「低档显示 v2.1、中档显示 v1」这种反直觉的版本号。
      */
     fun description(): String = when (this) {
         AUTO -> "根据设备内存与温控自动匹配最佳模型"
-        LOW -> "使用 Arcana-Matto v2.1，极致轻量省电，适合快速批量打标"
-        MID -> "使用 Arcana-Matto v1，精度与速度均衡（推荐）"
-        HIGH -> "使用 Arcana-Matto v1 + Arcana-Fortuna，启用完整视觉特征解析"
+        LOW -> "使用 Arcana-Matto Lite，极致轻量省电，适合快速批量打标"
+        MID -> "使用 Arcana-Matto，精度与速度均衡（推荐）"
+        HIGH -> "使用 Arcana-Matto + Arcana-Fortuna，启用完整视觉特征解析"
+    }
+
+    /** 该档位在设置页展示的模型名（不暴露内部版本号）。 */
+    fun displayName(): String = when (this) {
+        AUTO -> "自动匹配"
+        LOW -> "Arcana-Matto Lite"
+        MID -> "Arcana-Matto"
+        HIGH -> "Arcana-Matto + Arcana-Fortuna"
     }
 
     /**

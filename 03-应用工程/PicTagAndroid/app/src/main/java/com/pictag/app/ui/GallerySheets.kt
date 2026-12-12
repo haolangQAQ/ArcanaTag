@@ -413,10 +413,14 @@ internal fun DisplayOptionsSheet(
                     Triple("time", true, "按时间 · 最早在前"),
                     Triple("name", true, "按名称 · A → Z"),
                     Triple("name", false, "按名称 · Z → A"),
+                    Triple("tagged", false, "按打标顺序 · 最新打标在前"),
                     Triple("aesthetic", false, "✨ 精选画质 · AI 评分从高到低"),
                     Triple("shuffle", false, "🎲 随机漫游 · 每次发现不同佳作"),
                 ).forEach { (by, asc, label) ->
-                    val selected = if (by == "shuffle") sortBy == "shuffle" else (sortBy == by && sortAsc == asc)
+                    val selected = when (by) {
+                        "shuffle", "tagged" -> sortBy == by
+                        else -> sortBy == by && sortAsc == asc
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()

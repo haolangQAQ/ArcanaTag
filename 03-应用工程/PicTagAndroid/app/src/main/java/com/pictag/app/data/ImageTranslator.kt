@@ -70,11 +70,142 @@ object ImageTranslator {
      * v2：日→中从「只用 ONNX Marian」改为「外置 GGUF 优先 + ONNX 兜底」。
      * v3：译文块新增 `textColor`（墨色取色），且覆盖底色改为外缘中位数——
      *     旧缓存里的配色会明显违和，一并失效重算（只动 cacheDir，不动数据库）。
+     * v4：长文本改为**按句切分翻译**（修复整段 400 字被复读/截断），
+     *     旧缓存里的整段译文本身是坏结果，必须失效重算。
      */
-    const val CACHE_VERSION = 3
+    const val CACHE_VERSION = 4
 
     /** 送进 GGUF 的上下文最多几条（与 p3b 契约 `takeLast(2)` 对齐）。 */
     private const val CONTEXT_LINES = 2
+
+    // ── 长文本切分 ─────────────────────────────────────────────────────
+
+    /**
+     * 单块送进翻译模型的最大字数。
+     *
+     * 实机结论：Marian / Qwen3 在「一整段 18 行 ~400 字」这种输入上会明显退化
+     * （复读、截断）。60~80 字是这两套小模型仍能稳定出译文的区间。
+     */
+    const val CHUNK_MAX_CHARS = 70
+
+    /** 超过该字数才切分；短句整句送进去语义更完整。 */
+    const val CHUNK_TRIGGER_CHARS = 60
+
+    /** 日文句界：右引号、句号、感叹号、问号、换行（含全角/半角）。 */
+    private val SENTENCE_ENDERS = charArrayOf('」', '。', '！', '？', '!', '?', '\n')
+
+    /**
+     * 把一段长日文按句界切成若干短块（每块 <= [CHUNK_MAX_CHARS] 字）。
+     *
+     * 规则：
+     * - 以句界为**切点且保留标点**（`」` 归前一句，避免引号孤立成块）；
+     * - 单句本身超长时按逗号 `、` `，` `,` 再切，仍超长则硬切；
+     * - 块内的换行**原样保留**，供上层按原文换行结构拼接。
+     *
+     * 纯函数，便于单测。
+     */
+    fun splitForTranslation(text: String, maxChars: Int = CHUNK_MAX_CHARS): List<String> {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val limit = maxChars.coerceAtLeast(16)
+        if (trimmed.length <= limit) return listOf(trimmed)
+
+        // 1) 先按句界切成「句子」，标点跟在前一句尾部
+        val sentences = ArrayList<String>()
+        val sb = StringBuilder()
+        for (ch in trimmed) {
+            sb.append(ch)
+            if (ch in SENTENCE_ENDERS) {
+                val s = sb.toString().trim()
+                if (s.isNotEmpty()) sentences += s
+                sb.setLength(0)
+            }
+        }
+        sb.toString().trim().takeIf { it.isNotEmpty() }?.let { sentences += it }
+
+        // 2) 超长单句按次级标点再切，仍超长就硬切
+        val pieces = ArrayList<String>(sentences.size)
+        for (s in sentences) {
+            if (s.length <= limit) {
+                pieces += s
+                continue
+            }
+            var rest = s
+            while (rest.length > limit) {
+                var cut = -1
+                for (i in limit downTo (limit / 3)) {
+                    val c = rest[i - 1]
+                    if (c == '、' || c == '，' || c == ',' || c == ' ') {
+                        cut = i
+                        break
+                    }
+                }
+                if (cut <= 0) cut = limit
+                pieces += rest.substring(0, cut).trim()
+                rest = rest.substring(cut)
+            }
+            if (rest.isNotBlank()) pieces += rest.trim()
+        }
+
+        // 3) 贪心合并相邻小块，尽量贴近 limit（块越少、上下文越完整）
+        val out = ArrayList<String>()
+        var acc = StringBuilder()
+        for (p in pieces) {
+            if (acc.isEmpty()) {
+                acc.append(p)
+                continue
+            }
+            if (acc.length + p.length <= limit) {
+                acc.append(p)
+            } else {
+                out += acc.toString()
+                acc = StringBuilder(p)
+            }
+        }
+        if (acc.isNotEmpty()) out += acc.toString()
+        return out.filter { it.isNotBlank() }
+    }
+
+    /**
+     * 长文本的**按块翻译**：逐块送模型，再按原文换行结构拼回。
+     *
+     * 单块失败时保留原文该块（不整段丢），保证「能翻多少翻多少」。
+     */
+    internal suspend fun translateJaLong(
+        context: Context,
+        japaneseText: String,
+        tags: List<String> = emptyList(),
+        previousLines: List<String> = emptyList(),
+        preferHighQuality: Boolean = false,
+    ): String? {
+        val chunks = splitForTranslation(japaneseText)
+        if (chunks.isEmpty()) return null
+        if (chunks.size == 1) {
+            return translateJaLine(
+                context = context,
+                japaneseLine = chunks.first(),
+                tags = tags,
+                previousLines = previousLines,
+                preferHighQuality = preferHighQuality,
+            )
+        }
+        val contextLines = ArrayDeque<String>(CONTEXT_LINES + 1).apply { addAll(previousLines.takeLast(CONTEXT_LINES)) }
+        val parts = ArrayList<String>(chunks.size)
+        for (chunk in chunks) {
+            val piece = translateJaLine(
+                context = context,
+                japaneseLine = chunk,
+                tags = tags,
+                previousLines = contextLines.toList(),
+                preferHighQuality = preferHighQuality,
+            ) ?: chunk
+            parts += piece
+            contextLines.addLast(chunk)
+            while (contextLines.size > CONTEXT_LINES) contextLines.removeFirst()
+        }
+        // 原文里有换行 → 按块换行排版（与原文换行结构一致）；单行原文 → 直接相连
+        return if (japaneseText.contains('\n')) parts.joinToString("\n") else parts.joinToString("")
+    }
 
     // ── 语种分流 ───────────────────────────────────────────────────────
 
@@ -121,7 +252,11 @@ object ImageTranslator {
      * 规则：
      * - 竖排（行高远大于行宽、且相邻行水平间距小）→ 从**右到左**拼接；
      * - 横排（相邻行垂直间距小、水平重叠）→ 从**上到下**拼接；
-     * - 距离超过「行高 × 1.8」或「行宽 × 1.8」视为不同气泡，不合并。
+     * - 距离超过「行高 × 0.9」或「行宽 × 1.2」视为不同气泡，不合并；
+     * - 合并后的文本超过 [MAX_MERGED_CHARS] 字或框高超过 6 行 → 停止合并。
+     *
+     * 后两条是实机问题的直接修复：旧阈值（行高 × 1.8、间距 0 重叠也算相邻）
+     * 会把右侧整栏旁白/说明文字**焊死成一个大框**，再整段喂给模型 → 复读与截断。
      *
      * 纯函数，便于单测（日漫竖排切碎了会翻译不通，这一步是质量关键）。
      */
@@ -147,19 +282,27 @@ object ImageTranslator {
         return merged
     }
 
+    /** 单个气泡允许合并的最大字数；超过就当成「另一段」，交给按句切分处理。 */
+    const val MAX_MERGED_CHARS = 160
+
     private fun canMerge(a: OcrLine, b: OcrLine): Boolean {
+        if (a.text.length + b.text.length > MAX_MERGED_CHARS) return false
         val aVertical = a.box.height() > a.box.width() * 1.4f
         val bVertical = b.box.height() > b.box.width() * 1.4f
         return if (aVertical && bVertical) {
-            // 竖排：同一行带，水平相邻
+            // 竖排：同一行带、水平相邻；列间距不超过列宽的 1.2 倍，且纵向明显重叠
             val hGap = if (b.box.left >= a.box.right) b.box.left - a.box.right else a.box.left - b.box.right
-            val vGap = maxOf(a.box.top, b.box.top) - minOf(a.box.bottom, b.box.bottom)
-            hGap <= a.box.width() * 1.8f && vGap < a.box.height() * 0.5f
+            val vOverlap = minOf(a.box.bottom, b.box.bottom) - maxOf(a.box.top, b.box.top)
+            val minH = minOf(a.box.height(), b.box.height()).coerceAtLeast(1)
+            hGap <= minOf(a.box.width(), b.box.width()) * 1.2f && vOverlap >= minH * 0.5f
         } else {
-            // 横排：垂直相邻且水平有重叠
+            // 横排：垂直相邻、水平明显重叠（重叠不到一半 → 是另一栏/另一段）
             val vGap = if (b.box.top >= a.box.bottom) b.box.top - a.box.bottom else a.box.top - b.box.bottom
             val overlap = minOf(a.box.right, b.box.right) - maxOf(a.box.left, b.box.left)
-            vGap <= a.box.height() * 1.8f && overlap > 0
+            val minW = minOf(a.box.width(), b.box.width()).coerceAtLeast(1)
+            val lineH = maxOf(a.box.height(), b.box.height()).coerceAtLeast(1)
+            val unionH = maxOf(a.box.bottom, b.box.bottom) - minOf(a.box.top, b.box.top)
+            vGap <= lineH * 0.9f && overlap >= minW * 0.5f && unionH <= lineH * 6
         }
     }
 
@@ -283,9 +426,10 @@ object ImageTranslator {
             val lang = detectLang(line.text)
             if (lang == Lang.SKIP) continue
             val translated = when (lang) {
-                Lang.JA -> translateJaLine(
+                // 长文本必须先按句切分再逐块翻译：整段一次喂给 0.6b/1.7b 会复读或截断。
+                Lang.JA -> translateJaLong(
                     context = context,
-                    japaneseLine = line.text,
+                    japaneseText = line.text,
                     previousLines = recentJa.toList(),
                 )
                 // 英→中：本批模型在 ORT 上质量不达标，暂不外发（详见批次汇报）
