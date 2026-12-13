@@ -17,15 +17,15 @@
 
 ## 二、Arcana 模型家族总览
 
-| 模型 | 塔罗代号 | 职责 | 输入规格 | 体积 (INT8/Q4) | 核心指标 | 详细说明 |
-| :--- | :--- | :--- | :--- | ---: | :--- | :--- |
-| **Arcana-Matto** | 0 · 愚者 | 手机端视觉打标与语义检索主力 | `448×448` BGR `[-1,1]` | 131.83 MB | F1 `0.6339` | [Arcana-Matto.md](models/Arcana-Matto.md) |
-| **Arcana-Matto Lite** | 0-L · 愚者 | 低内存/极速视觉打标 | `384×384` BGR `[-1,1]` | 30.70 MB | F1 `0.3036` | [Arcana-Matto-Lite.md](models/Arcana-Matto-Lite.md) |
-| **Arcana-Fortuna** | X · 命运之轮 | 解耦视觉特征侧挂适配器 | 主干 4 中间张量 | 13.34 MB | 角色/画风/构图 128-d | [Arcana-Fortuna.md](models/Arcana-Fortuna.md) |
-| **Arcana-Mago** | I · 魔术师 | 离线三语搜图文本塔 | `T ≤ 64` int64 | 36.23 MB | 余弦一致性 `0.9920` | [Arcana-Mago.md](models/Arcana-Mago.md) |
-| **Arcana-Mondo** | XXI · 世界 | 桌面端旗舰视觉（PC） | `512×512` BGR `[-1,1]` | 209.72 MB | F1 `0.5204` | [Arcana-Mondo.md](models/Arcana-Mondo.md) |
-| **Qwen3 Manga Translate** | — | 离线漫画日译中大模型 | `chat-v1` GGUF | 378 MB / 1.03 GB | `Q4_K_M` 量化 | [Arcana-Manga-Qwen3.md](models/Arcana-Manga-Qwen3.md) |
-| **开源辅助组件** | — | 气泡检测 / OCR / NSFW / 景深 / 二值索引 | 见各模型卡片 | — | 零 GPL | [Auxiliary-Models.md](models/Auxiliary-Models.md) |
+| 模型 | 职责 | 输入规格 | 体积 (INT8/Q4) | 核心指标 |
+| :--- | :--- | :--- | ---: | :--- |
+| **[Arcana-Matto](models/Arcana-Matto.md)**<br><sub>愚者 · 0</sub> | 手机端视觉打标与语义检索主力 | `448×448` BGR `[-1,1]` | 131.83 MB | F1 `0.6339` |
+| **[Arcana-Matto Lite](models/Arcana-Matto-Lite.md)**<br><sub>愚者 · 轻量版</sub> | 低内存/极速视觉打标 | `384×384` BGR `[-1,1]` | 30.70 MB | F1 `0.3036` |
+| **[Arcana-Fortuna](models/Arcana-Fortuna.md)**<br><sub>命运之轮 · X</sub> | 解耦视觉特征侧挂适配器 | 主干 4 中间张量 | 13.34 MB | 角色/画风/构图 128-d |
+| **[Arcana-Mago](models/Arcana-Mago.md)**<br><sub>魔术师 · I</sub> | 离线三语搜图文本塔 | `T ≤ 64` int64 | 36.23 MB | 余弦一致性 `0.9920` |
+| **[Arcana-Mondo](models/Arcana-Mondo.md)**<br><sub>世界 · XXI</sub> | 桌面端旗舰视觉（PC） | `512×512` BGR `[-1,1]` | 209.72 MB | F1 `0.5204` |
+| **[Qwen3 Manga Translate](models/Arcana-Manga-Qwen3.md)**<br><sub>离线漫画翻译</sub> | 离线漫画日译中大模型 | `chat-v1` GGUF | 378 MB / 1.03 GB | `Q4_K_M` 量化 |
+| **[开源辅助组件](models/Auxiliary-Models.md)** | 气泡检测 / OCR / NSFW / 景深 / 二值索引 | 见各模型卡片 | — | 零 GPL |
 
 ---
 

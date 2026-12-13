@@ -12,13 +12,13 @@
 
 ## 一、Arcana 模型家族（自研，塔罗命名）
 
-| 塔罗 | 英文名 | 中文展示名 | 定位与职责 | 端侧文件 |
-| :--- | :--- | :--- | :--- | :--- |
-| 0 | **Arcana-Matto** | **愚者 · 视觉标签与语义检索主力** | 手机端主力：打标 + 检索向量 + 美学分 | `Arcana-Matto-v1-448-Q8.onnx` |
-| 0-L | **Arcana-Matto Lite** | **愚者 · 轻量快速视觉标签** | 手机端低内存/极速档（`384×384`） | `Arcana-Matto-Lite-v2.1-384-Q8.onnx` |
-| I | **Arcana-Mago** | **魔术师 · 离线文本检索** | 自研蒸馏中/日/英学生文本塔，离线自然语言搜图 | `Arcana-Mago-v1-Q8.onnx` |
-| X | **Arcana-Fortuna** | **命运之轮 · 解耦视觉特征适配** | 侧挂适配器，提取角色/画风/构图解耦特征 | `Arcana-Fortuna-v1-Adapter-Q8.onnx` |
-| XXI | **Arcana-Mondo** | **世界 · 桌面端旗舰视觉** | 桌面端高精度（`ConvNeXt-L@512`，PC 端） | `arcana_mondo_v2_q8.onnx` |
+| 模型 | 定位与职责 | 端侧文件 |
+| :--- | :--- | :--- |
+| **Arcana-Matto**<br><sub>愚者 · 0</sub> | 手机端主力：打标 + 检索向量 + 美学分 | `Arcana-Matto-v1-448-Q8.onnx` |
+| **Arcana-Matto Lite**<br><sub>愚者 · 轻量版</sub> | 手机端低内存/极速档（`384×384`） | `Arcana-Matto-Lite-v2.1-384-Q8.onnx` |
+| **Arcana-Mago**<br><sub>魔术师 · I</sub> | 自研蒸馏中/日/英学生文本塔，离线自然语言搜图 | `Arcana-Mago-v1-Q8.onnx` |
+| **Arcana-Fortuna**<br><sub>命运之轮 · X</sub> | 侧挂适配器，提取角色/画风/构图解耦特征 | `Arcana-Fortuna-v1-Adapter-Q8.onnx` |
+| **Arcana-Mondo**<br><sub>世界 · XXI</sub> | 桌面端高精度（`ConvNeXt-L@512`，PC 端） | `arcana_mondo_v2_q8.onnx` |
 
 配套索引组件：**极速检索索引**（`arcana_binary_512_proj.onnx` + `idf_weights_22k.bin`）。
 

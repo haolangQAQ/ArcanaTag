@@ -78,14 +78,14 @@ flowchart LR
 
 全部模型均基于 **Apache-2.0 / MIT** 上游教师联合蒸馏并经过端侧 INT8/Q4 量化验证，详细架构、I/O 契约与评测指标见 [`模型蒸馏/`](./模型蒸馏/README.md)。
 
-| 模型 | 塔罗代号 | 定位与职责 | 端侧文件名 | 体积 | 核心指标 | Model Card |
-| :--- | :--- | :--- | :--- | ---: | :--- | :--- |
-| **Arcana-Matto** | 0 · 愚者 | 手机端视觉打标与语义检索主力（448×448） | `Arcana-Matto-v1-448-Q8.onnx` | 131.83 MB | F1 `0.6339` | [查看卡片](./模型蒸馏/models/Arcana-Matto.md) |
-| **Arcana-Matto Lite** | 0-L · 愚者 | 低内存/极速视觉打标（HGNetv2-B4@384） | `Arcana-Matto-Lite-v2.1-384-Q8.onnx` | 30.70 MB | F1 `0.3036` | [查看卡片](./模型蒸馏/models/Arcana-Matto-Lite.md) |
-| **Arcana-Fortuna** | X · 命运之轮 | 解耦视觉特征侧挂适配器（角色/画风/构图） | `Arcana-Fortuna-v1-Adapter-Q8.onnx` | 13.34 MB | 3×128-d 解耦 | [查看卡片](./模型蒸馏/models/Arcana-Fortuna.md) |
-| **Arcana-Mago** | I · 魔术师 | 离线三语搜图文本塔（E5-small → 768-d） | `Arcana-Mago-v1-Q8.onnx` | 36.23 MB | 余弦 `0.9920` | [查看卡片](./模型蒸馏/models/Arcana-Mago.md) |
-| **Arcana-Mondo** | XXI · 世界 | 桌面端旗舰视觉引擎（ConvNeXt-L@512） | `arcana_mondo_v2_q8.onnx` | 209.72 MB | F1 `0.5204` | [查看卡片](./模型蒸馏/models/Arcana-Mondo.md) |
-| **Qwen3 Manga Translate** | — | 离线漫画翻译（内置 0.6B / 外置 1.7B） | `arcana_manga_qwen3_0.6b_q4_k_m.gguf` | 378 MB / 1.03 GB | `Q4_K_M` | [查看卡片](./模型蒸馏/models/Arcana-Manga-Qwen3.md) |
+| 模型 | 定位与职责 | 端侧文件与体积 | 核心指标 |
+| :--- | :--- | :--- | :--- |
+| **[Arcana-Matto](./模型蒸馏/models/Arcana-Matto.md)**<br><sub>愚者 · 0</sub> | 手机端视觉打标与语义检索主力（448×448） | `Arcana-Matto-v1-448-Q8.onnx`<br><sub>131.83 MB</sub> | F1 `0.6339` |
+| **[Arcana-Matto Lite](./模型蒸馏/models/Arcana-Matto-Lite.md)**<br><sub>愚者 · 轻量版</sub> | 低内存/极速视觉打标（HGNetv2-B4 @ 384） | `Arcana-Matto-Lite-v2.1-384-Q8.onnx`<br><sub>30.70 MB</sub> | F1 `0.3036` |
+| **[Arcana-Fortuna](./模型蒸馏/models/Arcana-Fortuna.md)**<br><sub>命运之轮 · X</sub> | 解耦视觉特征侧挂适配器（角色/画风/构图） | `Arcana-Fortuna-v1-Adapter-Q8.onnx`<br><sub>13.34 MB</sub> | `3×128-d` 解耦 |
+| **[Arcana-Mago](./模型蒸馏/models/Arcana-Mago.md)**<br><sub>魔术师 · I</sub> | 离线三语搜图文本塔（E5-small → 768-d） | `Arcana-Mago-v1-Q8.onnx`<br><sub>36.23 MB</sub> | 余弦 `0.9920` |
+| **[Arcana-Mondo](./模型蒸馏/models/Arcana-Mondo.md)**<br><sub>世界 · XXI</sub> | 桌面端旗舰视觉引擎（ConvNeXt-L @ 512） | `arcana_mondo_v2_q8.onnx`<br><sub>209.72 MB</sub> | F1 `0.5204` |
+| **[Qwen3 Manga Translate](./模型蒸馏/models/Arcana-Manga-Qwen3.md)**<br><sub>离线漫画翻译</sub> | 离线漫画日译中（内置 0.6B / 外置 1.7B） | `arcana_manga_qwen3_0.6b_q4_k_m.gguf`<br><sub>378 MB（0.6B）/ 1.03 GB（1.7B）</sub> | `Q4_K_M` |
 
 ---
 
