@@ -1,0 +1,47 @@
+{
+  "module": "text_tower",
+  "evaluation_type": "cloud x86 measurement",
+  "teacher": {
+    "repo": "qihoo360/fg-clip2-base",
+    "license": "apache-2.0",
+    "cache": {
+      "n": 249375,
+      "dim": 768,
+      "teacher": "qihoo360/fg-clip2-base",
+      "max_len": 64,
+      "l2_mean": 1.0,
+      "l2_min": 0.9998236894607544,
+      "l2_max": 1.0001908540725708
+    }
+  },
+  "student": {
+    "repo": "intfloat/multilingual-e5-small",
+    "license": "MIT",
+    "projection": "Linear(384->768) + L2 norm"
+  },
+  "training": {
+    "epochs": 10,
+    "batch": 512,
+    "lr": 0.0003,
+    "steps": 4300,
+    "elapsed_s": 549.5,
+    "best_score": 1.814849317073822,
+    "student": "intfloat/multilingual-e5-small",
+    "teacher": "qihoo360/fg-clip2-base"
+  },
+  "gates": {
+    "q8_size_mb": 36.23,
+    "q8_size_in_range_35_48mb": true,
+    "q8_size_le_55mb": true,
+    "conv_integer_zero": true,
+    "fp16_cast_zero": true,
+    "no_external_data": true,
+    "parity_cos": 0.9920239302515984,
+    "parity_pass_ge_0_990": true
+  },
+  "not_covered": [
+    "multilingual natural-language corpus (no licensed zh/ja tag-mapping asset was available; corpus is real English tag text + tag combinations only, 2344 CJK tokens retained in vocab)",
+    "cross-modal R@10 vs teacher on val_calib (not run)",
+    "Android ARM device latency (PENDING by design, AutoDL is x86 only)"
+  ]
+}

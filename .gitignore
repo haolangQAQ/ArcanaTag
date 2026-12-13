@@ -1,6 +1,6 @@
-# === 私人数据与图库缓存（严禁上传）===
-/03-应用工程/PicTagPC/data/
-/03-应用工程/PicTagDemo/data/
+﻿# === 私人数据与图库缓存（严禁上传）===
+/应用工程/PicTagPC/data/
+/应用工程/PicTagDemo/data/
 *.db
 *.db-journal
 *.db-shm
@@ -18,7 +18,7 @@ local.properties
 
 # === 模型权重与大文件（改走 GitHub Releases）===
 /01-模型权重/
-/03-应用工程/PicTagDemo/models/
+/应用工程/PicTagDemo/models/
 *.onnx
 *.onnx.data
 *.safetensors
@@ -46,8 +46,6 @@ local.properties
 # === 界面设计资源与非源码目录 ===
 /05-界面设计资源/
 /04-工具与环境/
-# /02-项目文档/ 是纯文档，允许入库
-# /01-模型权重/历史版本归档/ 已被上面的 /01-模型权重/ 覆盖
 
 # === 根目录媒体测试图 ===
 /*.jpg
@@ -76,13 +74,14 @@ build/
 *.jar
 *.spm
 *.bak*
-/03-应用工程/PicTagAndroid/tools/
-/03-应用工程/PicTagAndroid/app/src/main/assets/models/
-/03-应用工程/PicTagAndroid/app/libs/
-/03-应用工程/PicTagAndroid/.tmp-artifacts/
-/03-应用工程/PicTagAndroid/gpt_ui_build/
-/03-应用工程/PicTagAndroid/gpt_bundle/
-/03-应用工程/PicTagAndroid/ui_backup_0.17/
+/应用工程/PicTagAndroid/tools/
+/应用工程/PicTagAndroid/app/src/main/assets/models/
+/应用工程/PicTagAndroid/app/libs/
+/应用工程/PicTagAndroid/.tmp-artifacts/
+/应用工程/PicTagAndroid/gpt_ui_build/
+/应用工程/PicTagAndroid/gpt_bundle/
+/应用工程/PicTagAndroid/ui_backup_0.17/
+/应用工程/PicTagAndroid/_archive/
 
 # === IDE / 系统 / 日志 ===
 .idea/
@@ -91,18 +90,16 @@ build/
 Thumbs.db
 *.log
 
-# === Agent 本地数据（不入库）===
+# === Agent 与临时本地数据（不入库）===
 /.workbuddy-ai/
 /.workbuddy/
+/.dsh/
 
 # === 评测样图与内部临时文档（不入库）===
-/02-项目文档/manga_eval_samples/
+/项目文档/manga_eval_samples/
 /Arcana_P2_P3_AutoDL_全流程AI接手执行手册_最终版.md
-/03-应用工程/PicTagAndroid/docs/PicTag-v1.3.x-*.md
-/03-应用工程/PicTagAndroid/docs/v1.3.x-*.md
+/应用工程/PicTagAndroid/docs/PicTag-v1.3.x-*.md
+/应用工程/PicTagAndroid/docs/v1.3.x-*.md
 
-# === 已移除的 AGPL 模型归档（不进 APK）===
-/03-应用工程/PicTagAndroid/_archive/
-
-# === Wave2 AutoDL 产物（不入库，等单独接翻译链路）===
+# === Wave2 AutoDL 产物（不入库，改走 Release）===
 /arcana_wave2_release/

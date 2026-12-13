@@ -1,0 +1,55 @@
+{
+  "model": "arcana_text_tower_q8.onnx",
+  "version": "wave2-1",
+  "inputs": {
+    "input_ids": {
+      "shape": [
+        "B",
+        "T"
+      ],
+      "dtype": "int64",
+      "note": "padded to T<=64"
+    },
+    "attention_mask": {
+      "shape": [
+        "B",
+        "T"
+      ],
+      "dtype": "int64"
+    }
+  },
+  "outputs": {
+    "emb_sem": {
+      "shape": [
+        "B",
+        768
+      ],
+      "dtype": "float32",
+      "normalized": "L2"
+    }
+  },
+  "max_length": 64,
+  "tokenizer": {
+    "file": "tokenizer.json",
+    "vocab_size": 40000,
+    "source": "intfloat/multilingual-e5-small (MIT), Unigram model replaced",
+    "pruning": "corpus-used tokens + original-rank fill",
+    "canary": "198/200"
+  },
+  "attention_mask_required": true,
+  "runtime_requirements": {
+    "onnxruntime": ">=1.16",
+    "opset": 17
+  },
+  "mobile_constraints": {
+    "conv_integer": 0,
+    "fp16_cast": 0,
+    "external_data": 0
+  },
+  "vector_space": {
+    "dim": 768,
+    "normalized": true,
+    "teacher": "qihoo360/fg-clip2-base text encoder (apache-2.0)"
+  },
+  "best_weight_source": "distilled student, dev-selected epoch"
+}

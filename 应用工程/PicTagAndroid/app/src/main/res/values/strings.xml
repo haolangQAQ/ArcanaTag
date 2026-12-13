@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ArcanaTag</string>
+    <string name="launcher_album">相册</string>
+    <string name="launcher_files">文件管理</string>
+    <string name="launcher_toolbox">工具箱</string>
+    <string name="launcher_notes">备忘录</string>
+    <string name="launcher_calculator">计算器</string>
+    <string name="launcher_weather">天气</string>
+    <string name="launcher_music">音乐</string>
+</resources>

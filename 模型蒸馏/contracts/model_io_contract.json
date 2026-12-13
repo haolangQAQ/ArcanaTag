@@ -1,0 +1,543 @@
+{
+  "schema_version": 2,
+  "ort_android_target": "1.23.2 (arm64-v8a)",
+  "models": {
+    "anime_head_yv11s_q8.onnx": {
+      "size_bytes": 9801974,
+      "size_mb": 9.35,
+      "sha256": "4ebceaa9d44f735f18bf54c0b388a3dc9413fabaf5ad6fb6178cf17e2b0c7688",
+      "ir_version": 10,
+      "opsets": {
+        "ai.onnx": 14
+      },
+      "inputs": {
+        "images": {
+          "shape": [
+            "batch",
+            3,
+            "height",
+            "width"
+          ],
+          "type": "tensor(float)"
+        }
+      },
+      "outputs": {
+        "output0": {
+          "shape": [
+            "batch",
+            5,
+            "(floor(floor(floor(height/2 - 1/2)/2)/2) + 1)*(floor(floor(floor(width/2 - 1/2)/2)/2) + 1) + (floor(floor(floor(floor(height/2 - 1/2)/2)/2)/2) + 1)*(floor(floor(floor(floor(width/2 - 1/2)/2)/2)/2) + 1) + (floor(floor(floor(floor(floor(height/2 - 1/2)/2)/2)/2)/2) + 1)*(floor(floor(floor(floor(floor(width/2 - 1/2)/2)/2)/2)/2) + 1)"
+          ],
+          "type": "tensor(float)"
+        }
+      },
+      "preprocessing": {
+        "color_order": "RGB",
+        "range": "[0.0, 1.0] float32 NCHW",
+        "resize_pad": "top-left square letterbox on (114,114,114) to 640x640 NCHW"
+      }
+    },
+    "camie_v2_pruned_q8q4.onnx": {
+      "size_bytes": 110690404,
+      "size_mb": 105.56,
+      "sha256": "4112fb0a98b11235b282356595e01f4db44518b70015d260e266c5cfeca711f4",
+      "ir_version": 8,
+      "opsets": {
+        "ai.onnx": 17,
+        "com.microsoft": 1
+      },
+      "inputs": {
+        "input": {
+          "shape": [
+            "batch_size",
+            3,
+            512,
+            512
+          ],
+          "type": "tensor(float)"
+        }
+      },
+      "outputs": {
+        "initial_predictions": {
+          "shape": [
+            "batch_size",
+            10768
+          ],
+          "type": "tensor(float)"
+        },
+        "refined_predictions": {
+          "shape": [
+            "batch_size",
+            10768
+          ],
+          "type": "tensor(float)"
+        },
+        "selected_candidates": {
+          "shape": [
+            "batch_size",
+            256
+          ],
+          "type": "tensor(int64)"
+        }
+      },
+      "preprocessing": {
+        "color_order": "RGB",
+        "range": "ImageNet norm ((x - [0.485,0.456,0.406]*255) / ([0.229,0.224,0.225]*255)) NCHW",
+        "resize_pad": "aspect-preserving center pad on (124,116,104) to 512x512 NCHW, run output refined_predictions + sigmoid"
+      }
+    },
+    "dinov2_small_q8.onnx": {
+      "size_bytes": 24431219,
+      "size_mb": 23.3,
+      "sha256": "59c98e8b85b7ea395ad14c25b1f60e4f266111469d3e535344326606cae902bd",
+      "ir_version": 8,
+      "opsets": {
+        "ai.onnx": 17
+      },
+      "inputs": {
+        "pixel_values": {
+          "shape": [
+            "batch",
+            3,
+            224,
+            224
+          ],
+          "type": "tensor(float)"
+        }
+      },
+      "outputs": {
+        "cls_embedding": {
+          "shape": [
+            "batch",
+            384
+          ],
+          "type": "tensor(float)"
+        }
+      },
+      "preprocessing": {
+        "color_order": "RGB",
+        "range": "ImageNet norm float32 NCHW",
+        "resize_pad": "resize to 224x224 bicubic NCHW, output already L2-normalized 384-d"
+      }
+    },
+    "nudenet_640m_q8.onnx": {
+      "size_bytes": 26213123,
+      "size_mb": 25.0,
+      "sha256": "f1ded695533363896e85f5dd8001a628e447614a1f4b51e4948c684d19751136",
+      "ir_version": 9,
+      "opsets": {
+        "ai.onnx": 17
+      },
+      "inputs": {
+        "images": {
+          "shape": [
+            "batch",
+            3,
+            "height",
+            "width"
+          ],
+          "type": "tensor(float)"
+        }
+      },
+      "outputs": {
+        "output0": {
+          "shape": [
+            "batch",
+            22,
+            "(floor(floor(floor(height/2 - 1/2)/2)/2) + 1)*(floor(floor(floor(width/2 - 1/2)/2)/2) + 1) + (floor(floor(floor(floor(height/2 - 1/2)/2)/2)/2) + 1)*(floor(floor(floor(floor(width/2 - 1/2)/2)/2)/2) + 1) + (floor(floor(floor(floor(floor(height/2 - 1/2)/2)/2)/2)/2) + 1)*(floor(floor(floor(floor(floor(width/2 - 1/2)/2)/2)/2)/2) + 1)"
+          ],
+          "type": "tensor(float)"
+        }
+      },
+      "preprocessing": {}
+    },
+    "semantic_text_q8.onnx": {
+      "size_bytes": 97541859,
+      "size_mb": 93.02,
+      "sha256": "217af5632fef11d24516aa1353d2d9953cab13e3a2bea3c87f3ed9907b1d0555",
+      "ir_version": 8,
+      "opsets": {
+        "ai.onnx": 17,
+        "com.microsoft": 1
+      },
+      "inputs": {
+        "input_ids": {
+          "shape": [
+            "batch",
+            52
+          ],
+          "type": "tensor(int64)"
+        },
+        "attention_mask": {
+          "shape": [
+            "batch",
+            52
+          ],
+          "type": "tensor(int64)"
+        }
+      },
+      "outputs": {
+        "text_embeds": {
+          "shape": [
+            "batch",
+            512
+          ],
+          "type": "tensor(float)"
+        }
+      },
+      "preprocessing": {
+        "tokenizer": "BERT WordPiece (semantic_vocab.txt, lowercase, [CLS]..[SEP], max_length=52)",
+        "inputs": "input_ids int64 [1,52], attention_mask int64 [1,52]"
+      }
+    },
+    "semantic_vision_q8.onnx": {
+      "size_bytes": 87850353,
+      "size_mb": 83.78,
+      "sha256": "95867ce5328191cd3b48c9379ccf45d0fafd272096ce27ae74f0545d0f5001c8",
+      "ir_version": 8,
+      "opsets": {
+        "ai.onnx": 17
+      },
+      "inputs": {
+        "pixel_values": {
+          "shape": [
+            "batch",
+            3,
+            224,
+            224
+          ],
+          "type": "tensor(float)"
+        }
+      },
+      "outputs": {
+        "image_embeds": {
+          "shape": [
+            "batch",
+            512
+          ],
+          "type": "tensor(float)"
+        }
+      },
+      "preprocessing": {
+        "color_order": "RGB",
+        "range": "CLIP norm (mean=[0.48145466,0.4578275,0.40821073], std=[0.26862954,0.26130258,0.27577711]) NCHW",
+        "resize_pad": "resize 224x224 bicubic NCHW, output L2-normalized 512-d"
+      }
+    },
+    "student_pro_q8.onnx": {
+      "size_bytes": 123505785,
+      "size_mb": 117.78,
+      "sha256": "edfab3c9648c55e6f917ef607996c589437d99c6344ebbd573b8b0a03c20fad7",
+      "ir_version": 8,
+      "opsets": {
+        "ai.onnx": 17
+      },
+      "inputs": {
+        "pixel_values": {
+          "shape": [
+            "batch",
+            3,
+            448,
+            448
+          ],
+          "type": "tensor(float)"
+        }
+      },
+      "outputs": {
+        "danbooru_probs": {
+          "shape": [
+            "batch",
+            10866
+          ],
+          "type": "tensor(float)"
+        },
+        "jtp_probs": {
+          "shape": [
+            "batch",
+            3715
+          ],
+          "type": "tensor(float)"
+        },
+        "aesthetic_score": {
+          "shape": [
+            "batch",
+            1
+          ],
+          "type": "tensor(float)"
+        },
+        "gate_probs": {
+          "shape": [
+            "batch",
+            3
+          ],
+          "type": "tensor(float)"
+        }
+      },
+      "preprocessing": {
+        "color_order": "RGB",
+        "range": "[0.0, 1.0] float32 (RGB->BGR & [-1,1] baked inside graph)",
+        "resize_pad": "aspect-preserving center pad on white (255,255,255) to 448x448 NCHW"
+      }
+    },
+    "Arcana-Matto-v1-448-Q8.onnx": {
+      "size_bytes": 138235070,
+      "size_mb": 131.83,
+      "sha256": "478a2c0d0c746bdce18a40c17795dff8d46acc54b1e37fad96c28170236289c8",
+      "ir_version": 8,
+      "opsets": {
+        "ai.onnx": 17
+      },
+      "inputs": {
+        "input": {
+          "shape": [
+            "batch",
+            3,
+            448,
+            448
+          ],
+          "type": "tensor(float)"
+        }
+      },
+      "outputs": {
+        "logits_d": {
+          "shape": [
+            "batch",
+            22000
+          ],
+          "type": "tensor(float)"
+        },
+        "logits_j": {
+          "shape": [
+            "batch",
+            8886
+          ],
+          "type": "tensor(float)"
+        },
+        "aes": {
+          "shape": [
+            "batch"
+          ],
+          "type": "tensor(float)"
+        },
+        "emb_sem": {
+          "shape": [
+            "batch",
+            768
+          ],
+          "type": "tensor(float)"
+        },
+        "emb_vis": {
+          "shape": [
+            "batch",
+            1024
+          ],
+          "type": "tensor(float)"
+        },
+        "sp_64": {
+          "shape": [
+            "batch",
+            64,
+            7,
+            7
+          ],
+          "type": "tensor(float)"
+        },
+        "s2": {
+          "graph_name": "/stages/stages.2/downsample/downsample.0/Transpose_1_output_0",
+          "shape": [
+            "batch",
+            256,
+            56,
+            56
+          ],
+          "type": "tensor(float)"
+        },
+        "s3": {
+          "graph_name": "/stages/stages.3/downsample/downsample.0/Transpose_1_output_0",
+          "shape": [
+            "batch",
+            512,
+            28,
+            28
+          ],
+          "type": "tensor(float)"
+        },
+        "s4": {
+          "graph_name": "/stages/stages.3/blocks/blocks.2/Add_output_0",
+          "shape": [
+            "batch",
+            1024,
+            14,
+            14
+          ],
+          "type": "tensor(float)"
+        },
+        "pooled": {
+          "graph_name": "/head/flatten/Flatten_output_0",
+          "shape": [
+            "batch",
+            1024
+          ],
+          "type": "tensor(float)"
+        }
+      },
+      "preprocessing": {
+        "color_order": "RGB",
+        "range": "[0.0, 1.0] float32 (RGB->BGR & [-1,1] baked inside graph)",
+        "resize_pad": "aspect-preserving center pad on white (255,255,255) to 448x448 NCHW",
+        "note": "与 student_v3_2_2_q8 同预处理；额外暴露 s2/s3/s4/pooled 四个中间张量，输出名是图节点名，需按 graph_name 映射到侧挂适配器的 s2/s3/s4/pooled 输入"
+      },
+      "license": "Apache-2.0",
+      "source": "PicTag v3.2.2 Phase 2 蒸馏学生 + Ladder Side-Adapter tap 导出"
+    },
+    "Arcana-Fortuna-v1-Adapter-Q8.onnx": {
+      "size_bytes": 13990158,
+      "size_mb": 13.34,
+      "sha256": "8eb6cb09a117093d7a8ab290b5843c1fea1e336aba9ed426ae81958941c6ac1b",
+      "ir_version": 8,
+      "opsets": {
+        "ai.onnx": 17
+      },
+      "inputs": {
+        "s2": {
+          "shape": [
+            "batch",
+            256,
+            56,
+            56
+          ],
+          "type": "tensor(float)"
+        },
+        "s3": {
+          "shape": [
+            "batch",
+            512,
+            28,
+            28
+          ],
+          "type": "tensor(float)"
+        },
+        "s4": {
+          "shape": [
+            "batch",
+            1024,
+            14,
+            14
+          ],
+          "type": "tensor(float)"
+        },
+        "pooled": {
+          "shape": [
+            "batch",
+            1024
+          ],
+          "type": "tensor(float)"
+        }
+      },
+      "outputs": {
+        "sp_14": {
+          "shape": [
+            "batch",
+            64,
+            14,
+            14
+          ],
+          "type": "tensor(float)"
+        },
+        "emb_char": {
+          "shape": [
+            "batch",
+            128
+          ],
+          "type": "tensor(float)"
+        },
+        "emb_style": {
+          "shape": [
+            "batch",
+            128
+          ],
+          "type": "tensor(float)"
+        },
+        "emb_comp": {
+          "shape": [
+            "batch",
+            128
+          ],
+          "type": "tensor(float)"
+        }
+      },
+      "preprocessing": {
+        "note": "直接吃主干同一次前向的中间张量，无额外归一化；sp_14 未归一（L2≈14），emb_* 已 L2 归一（L2=1）",
+        "device_taps": "只有 448 档（student_v3_2_2_fortuna_q8.onnx）可用；v2.1 384 档不暴露 s2/s3/s4/pooled"
+      },
+      "license": "Apache-2.0",
+      "source": "arcana_colab_wave1/exports/arcana_fortuna（冻结主干 + Ladder Side-Adapter，INT8 dynamic quant）"
+    },
+    "depth_anything_v2_small_q8.onnx": {
+      "size_bytes": 27285044,
+      "size_mb": 26.02,
+      "sha256": "bac902913a1de7f57c5080f83a12105474b74a8e83a725427e749b10968e6211",
+      "ir_version": 9,
+      "opsets": {
+        "ai.onnx": 14
+      },
+      "inputs": {
+        "pixel_values": {
+          "shape": [
+            "batch_size",
+            3,
+            "height",
+            "width"
+          ],
+          "type": "tensor(float)"
+        }
+      },
+      "outputs": {
+        "predicted_depth": {
+          "shape": [
+            "floor(1.0*batch_size)",
+            "14*floor(height/14)",
+            "14*floor(width/14)"
+          ],
+          "type": "tensor(float)"
+        }
+      },
+      "preprocessing": {
+        "color_order": "RGB",
+        "range": "ImageNet norm ((x/255 - [0.485,0.456,0.406]) / [0.229,0.224,0.225]) float32 NCHW",
+        "resize": "keep_aspect_ratio, longest side 392, ensure_multiple_of=14, BICUBIC",
+        "device_input_size": 392,
+        "note": "输出为相对逆深度（近景数值大）；端侧按 2%~98% 分位归一化到 [0,255]"
+      },
+      "license": "Apache-2.0",
+      "source": "onnx-community/depth-anything-v2-small (onnx/model_int8.onnx)",
+      "depth_semantics": "inverse_depth (near = larger value)"
+    },
+    "ja_zh_encoder_q8.onnx": {
+      "size_bytes": 86183608,
+      "size_mb": 82.19,
+      "sha256": "8396ea9d16fc548a36f6bd00a36ae4979512b17249acdf2a5f606980e2fbc686",
+      "ir_version": 8,
+      "opsets": {
+        "ai.onnx": 18
+      },
+      "conv_integer": 0,
+      "input": "Marian encoder/decoder (input_ids, attention_mask) -> last_hidden_state / logits",
+      "license": "Apache-2.0",
+      "source": "ruozhi521/shiyin-mt-ja-zh-onnx (INT8 dynamic quant, MatMul/Gemm only)"
+    },
+    "ja_zh_decoder_q8.onnx": {
+      "size_bytes": 92854753,
+      "size_mb": 88.55,
+      "sha256": "f4f36d03497774807c584a062a70df6641bfdec454270382453cf1cc258d6783",
+      "ir_version": 8,
+      "opsets": {
+        "ai.onnx": 18
+      },
+      "conv_integer": 0,
+      "input": "Marian encoder/decoder (input_ids, attention_mask) -> last_hidden_state / logits",
+      "license": "Apache-2.0",
+      "source": "ruozhi521/shiyin-mt-ja-zh-onnx (INT8 dynamic quant, MatMul/Gemm only)"
+    }
+  }
+}
