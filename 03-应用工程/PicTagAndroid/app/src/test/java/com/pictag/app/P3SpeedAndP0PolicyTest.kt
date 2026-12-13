@@ -300,7 +300,7 @@ class P3SpeedAndP0PolicyTest {
             assertFalse("AutoTagger 不应再保留 c6 SHA 常量", text.contains("C6_SHA256"))
             assertTrue(
                 "student_v3_2_2 仍是主模型（带中间层引出版本）",
-                text.contains("models/student_v3_2_2_fortuna_q8.onnx"),
+                text.contains("models/Arcana-Matto-v1-448-Q8.onnx"),
             )
         }
         assertTrue(true)

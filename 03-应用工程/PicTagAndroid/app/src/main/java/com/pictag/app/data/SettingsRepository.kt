@@ -54,6 +54,7 @@ data class AppSettings(
     val trashRetentionDays: Int = 30,
     val enableFurryJtp: Boolean = true,
     val onboardingCompleted: Boolean = false,
+    val disclaimerAccepted: Boolean = false,
     val albumLayout: String = "grid",
     /**
      * 旧版「图片 3D 空间效果」开关的持久化位。
@@ -95,6 +96,12 @@ data class AppSettings(
     val albumStackDisabledIds: Set<Long> = emptySet(),
     /** 网格卡片快捷喜欢按钮（），默认关闭以避免误触。 */
     val gridQuickFavorite: Boolean = false,
+    /** 可选在线视觉翻译 API（默认关闭，纯离线）。 */
+    val translateApiEnabled: Boolean = false,
+    val translateApiBaseUrl: String = "",
+    val translateApiKey: String = "",
+    val translateApiModel: String = "",
+    val translateApiSavedKeys: Map<String, String> = emptyMap(),
 )
 
 class SettingsRepository(private val context: Context) {
@@ -118,6 +125,11 @@ class SettingsRepository(private val context: Context) {
         val TAGGING_OPTIMIZE_GRAPH = booleanPreferencesKey("tagging_optimize_graph")
         val TAGGING_VIDEO_KEYFRAMES = booleanPreferencesKey("tagging_video_keyframes")
         val TAGGING_PROFILE = stringPreferencesKey("tagging_profile")
+        val TRANSLATE_API_ENABLED = booleanPreferencesKey("translate_api_enabled")
+        val TRANSLATE_API_BASE_URL = stringPreferencesKey("translate_api_base_url")
+        val TRANSLATE_API_KEY = stringPreferencesKey("translate_api_key")
+        val TRANSLATE_API_MODEL = stringPreferencesKey("translate_api_model")
+        val TRANSLATE_API_SAVED_KEYS = stringPreferencesKey("translate_api_saved_keys_json")
         val TAGGING_SENSITIVITY = stringPreferencesKey("tagging_sensitivity")
         val TAGGING_MAX_TAGS = intPreferencesKey("tagging_max_tags")
         val TAGGING_INCLUDE_CHARACTERS = booleanPreferencesKey("tagging_include_characters")
@@ -127,6 +139,7 @@ class SettingsRepository(private val context: Context) {
         val TRASH_RETENTION_DAYS = intPreferencesKey("trash_retention_days")
         val ENABLE_FURRY_JTP = booleanPreferencesKey("enable_furry_jtp")
         val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
+        val DISCLAIMER_ACCEPTED = booleanPreferencesKey("disclaimer_accepted")
         val ALBUM_LAYOUT = stringPreferencesKey("album_layout")
         val GYRO_3D_ENABLED = booleanPreferencesKey("gyro_3d_enabled")
         val SERIAL_HIGH_PRECISION = booleanPreferencesKey("serial_high_precision")
@@ -179,6 +192,7 @@ class SettingsRepository(private val context: Context) {
             trashRetentionDays = (prefs[Keys.TRASH_RETENTION_DAYS] ?: 30).coerceIn(1, 365),
             enableFurryJtp = prefs[Keys.ENABLE_FURRY_JTP] ?: true,
             onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
+            disclaimerAccepted = prefs[Keys.DISCLAIMER_ACCEPTED] ?: false,
             albumLayout = if (rawAlbumLayout in setOf("grid", "staggered", "list")) rawAlbumLayout else "grid",
             // 「图片 3D 空间效果」已并入看图页顶部「3D 空间」按钮：key 从未写入过时按 false 处理
             // （老用户遗留的 `true` 不再被任何渲染路径读取，见字段注释）。
@@ -193,6 +207,19 @@ class SettingsRepository(private val context: Context) {
             gridQuickFavorite = prefs[Keys.GRID_QUICK_FAVORITE] ?: false,
             visualEngineId = prefs[Keys.VISUAL_ENGINE_ID] ?: "",
             textEngineId = prefs[Keys.TEXT_ENGINE_ID] ?: "",
+            translateApiEnabled = prefs[Keys.TRANSLATE_API_ENABLED] ?: false,
+            translateApiBaseUrl = prefs[Keys.TRANSLATE_API_BASE_URL] ?: "",
+            translateApiKey = prefs[Keys.TRANSLATE_API_KEY] ?: "",
+            translateApiModel = prefs[Keys.TRANSLATE_API_MODEL] ?: "",
+            translateApiSavedKeys = run {
+                val parsed = parseStringMap(prefs[Keys.TRANSLATE_API_SAVED_KEYS]).toMutableMap()
+                val curUrl = OnlineVlmTranslator.normalizeBaseUrl(prefs[Keys.TRANSLATE_API_BASE_URL] ?: "")
+                val curKey = (prefs[Keys.TRANSLATE_API_KEY] ?: "").trim()
+                if (curUrl.isNotBlank() && curKey.isNotBlank() && curUrl !in parsed) {
+                    parsed[curUrl] = curKey
+                }
+                parsed
+            },
         )
     }
 
@@ -244,6 +271,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setOnboardingCompleted(completed: Boolean) {
         context.settingsDataStore.edit { it[Keys.ONBOARDING_COMPLETED] = completed }
+    }
+
+    suspend fun setDisclaimerAccepted(accepted: Boolean) {
+        context.settingsDataStore.edit { it[Keys.DISCLAIMER_ACCEPTED] = accepted }
     }
 
     suspend fun setTrashRetentionDays(days: Int) {
@@ -334,6 +365,37 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setGridQuickFavorite(enabled: Boolean) {
         context.settingsDataStore.edit { it[Keys.GRID_QUICK_FAVORITE] = enabled }
+    }
+
+    suspend fun setTranslateApi(
+        enabled: Boolean,
+        baseUrl: String,
+        apiKey: String,
+        model: String,
+    ) {
+        val normUrl = OnlineVlmTranslator.normalizeBaseUrl(baseUrl)
+        val cleanKey = apiKey.trim()
+        context.settingsDataStore.edit {
+            it[Keys.TRANSLATE_API_ENABLED] = enabled
+            it[Keys.TRANSLATE_API_BASE_URL] = normUrl
+            it[Keys.TRANSLATE_API_KEY] = cleanKey
+            it[Keys.TRANSLATE_API_MODEL] = model.trim()
+            if (normUrl.isNotBlank() && cleanKey.isNotBlank()) {
+                val saved = parseStringMap(it[Keys.TRANSLATE_API_SAVED_KEYS]).toMutableMap()
+                saved[normUrl] = cleanKey
+                it[Keys.TRANSLATE_API_SAVED_KEYS] = encodeStringMap(saved)
+            }
+        }
+    }
+
+    suspend fun removeSavedTranslateApiKey(baseUrl: String) {
+        val normUrl = OnlineVlmTranslator.normalizeBaseUrl(baseUrl)
+        if (normUrl.isBlank()) return
+        context.settingsDataStore.edit { prefs ->
+            val saved = parseStringMap(prefs[Keys.TRANSLATE_API_SAVED_KEYS]).toMutableMap()
+            saved.remove(normUrl)
+            prefs[Keys.TRANSLATE_API_SAVED_KEYS] = encodeStringMap(saved)
+        }
     }
 
     private fun encodeIds(ids: Collection<Long>): String =
@@ -550,6 +612,29 @@ class SettingsRepository(private val context: Context) {
         joinToString("") { "%02x".format(it.toInt() and 0xFF) }
 
     companion object {
+        internal fun parseStringMap(raw: String?): Map<String, String> {
+            if (raw.isNullOrBlank()) return emptyMap()
+            return runCatching {
+                val obj = JSONObject(raw)
+                val out = LinkedHashMap<String, String>()
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = obj.optString(k, "").trim()
+                    if (k.isNotBlank() && v.isNotBlank()) out[k] = v
+                }
+                out
+            }.getOrDefault(emptyMap())
+        }
+
+        internal fun encodeStringMap(map: Map<String, String>): String {
+            val obj = JSONObject()
+            map.forEach { (k, v) ->
+                if (k.isNotBlank() && v.isNotBlank()) obj.put(k, v)
+            }
+            return obj.toString()
+        }
+
         fun calculatePinLockoutDurationMs(failedAttempts: Int): Long = when {
             failedAttempts < 5 -> 0L
             failedAttempts <= 6 -> 30_000L

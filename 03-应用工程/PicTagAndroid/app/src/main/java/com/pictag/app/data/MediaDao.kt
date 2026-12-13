@@ -460,11 +460,17 @@ interface MediaDao {
      * 阶段位只能说明"尝试过"，不能证明数据完整（WP5 8.2 的防御性回填）。
      */
     @Query(
-        "SELECT * FROM media WHERE trashedAt = 0 AND mediaType = 'image' AND (" +
+        "SELECT * FROM media WHERE trashedAt = 0 AND mediaType = 'image' AND `pixelHashStatus` != 3 AND (" +
             "`pixelHash` IS NULL OR `pixelHashVersion` != :version OR `pixelHashStatus` IN (0, 4)) " +
             "ORDER BY importedAt ASC LIMIT :limit",
     )
     suspend fun mediaMissingPixelHash(version: Int, limit: Int): List<MediaEntity>
+
+    @Query(
+        "SELECT COUNT(*) FROM media WHERE trashedAt = 0 AND mediaType = 'image' AND `pixelHashStatus` != 3 AND (" +
+            "`pixelHash` IS NULL OR `pixelHashVersion` != :version OR `pixelHashStatus` IN (0, 4))",
+    )
+    suspend fun countMissingPixelHash(version: Int): Int
 
     @Query(
         "UPDATE media SET `pixelHash` = :hash, `pixelHashAlgorithm` = :algorithm, " +

@@ -43,7 +43,7 @@ import kotlin.math.roundToInt
 /**
  * 命运之轮（Fortuna）侧挂分支输出（Wave2）。
  *
- * 由主干的 4 个中间张量（s2/s3/s4/pooled）经 `fortuna_side_adapter_q8.onnx` 得到：
+ * 由主干的 4 个中间张量（s2/s3/s4/pooled）经 `Arcana-Fortuna-v1-Adapter-Q8.onnx` 得到：
  * - [sp14]：`64×14×14` 局部空间特征（未归一，落盘前需 PQ/4-bit 量化）；
  * - [embChar] / [embStyle] / [embComp]：角色 / 画风 / 构图三维解耦子空间，各 128-d，已 L2 归一。
  *
@@ -2983,14 +2983,14 @@ open class AutoTagger(private val context: Context) {
         private const val CASCADE_THRESHOLD = 0.62f
 
         // v3.2.2 蒸馏学生模型（Arcana-Matto v1）：6 输出头，448x448 BGR[-1,1] 白底居中
-        private const val ASSET_WD = "models/student_v3_2_2_fortuna_q8.onnx"
+        private const val ASSET_WD = "models/Arcana-Matto-v1-448-Q8.onnx"
         private const val WD_SHA256 =
             "478a2c0d0c746bdce18a40c17795dff8d46acc54b1e37fad96c28170236289c8"
 
         // Wave2 命运之轮（Fortuna）：同一 448 主干 + 14 MB Ladder Side-Adapter。
         // 主干把 s2/s3/s4/pooled 挂在 graph output 上，但输出名是图节点名，
         // 不能直接叫 "s2"——侧挂适配器的输入名才是 s2/s3/s4/pooled，两者在 runFortunaSideFrom 里映射。
-        private const val ASSET_FORTUNA_SIDE = "models/fortuna_side_adapter_q8.onnx"
+        private const val ASSET_FORTUNA_SIDE = "models/Arcana-Fortuna-v1-Adapter-Q8.onnx"
         private const val FORTUNA_SIDE_SHA256 =
             "8eb6cb09a117093d7a8ab290b5843c1fea1e336aba9ed426ae81958941c6ac1b"
         private const val FORTUNA_TAP_S2 =
@@ -3031,7 +3031,7 @@ open class AutoTagger(private val context: Context) {
         private const val MAX_OCR_LINES = 8
 
         // Wave2：魔术师文本塔（768 维，与图像 emb_sem 同空间）
-        private const val ASSET_MAGO_TEXT = "models/arcana_mago_v1_q8.onnx"
+        private const val ASSET_MAGO_TEXT = "models/Arcana-Mago-v1-Q8.onnx"
         private const val MAGO_TEXT_SHA256 =
             "038375cd97804a60ac2d543ba552ca3e14eeacfafe725bee396d5fa238ae72d4"
         private const val SIGLIP_TEXT_SHA256 =

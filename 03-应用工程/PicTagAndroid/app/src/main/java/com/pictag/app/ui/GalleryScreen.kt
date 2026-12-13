@@ -401,7 +401,13 @@ internal fun GalleryScreen(
             semanticHits.filter { it.item.id !in visibleIds }
         }
     }
-    val isEmpty = pagedItems.loadState.refresh is LoadState.NotLoading &&
+    var hasLoadedOnce by remember(filterState) { mutableStateOf(false) }
+    LaunchedEffect(pagedItems.loadState.refresh, pagedItems.itemCount) {
+        if (pagedItems.loadState.refresh is LoadState.NotLoading || pagedItems.itemCount > 0) {
+            hasLoadedOnce = true
+        }
+    }
+    val isEmpty = (pagedItems.loadState.refresh is LoadState.NotLoading || hasLoadedOnce) &&
         pagedItems.itemCount == 0 &&
         semanticHits.isEmpty() &&
         importProgress == null
@@ -532,7 +538,7 @@ internal fun GalleryScreen(
                     },
                     title = if (isFavorites) "收藏" else title.ifBlank { "PicTag" },
                     editorialSubtitle = if (isFavorites) {
-                        "Starred Masterpieces · 偏爱星标馆藏"
+                        "Favorite Masterpieces · 心标珍藏馆"
                     } else {
                         "Private Offline Atelier · 端侧加密艺术馆"
                     },
@@ -1253,7 +1259,9 @@ internal fun GalleryScreen(
                                 item(key = "gallery_header", span = { GridItemSpan(maxLineSpan) }, contentType = "header") {
                                     HeaderBlock(if (denseGrid) Modifier.padding(horizontal = 6.dp) else Modifier)
                                 }
-                                val initialLoading = pagedItems.loadState.refresh is LoadState.Loading &&
+                                val initialLoading = !hasLoadedOnce &&
+                                    totalCount > 0 &&
+                                    pagedItems.loadState.refresh is LoadState.Loading &&
                                     pagedItems.itemCount == 0
                                 if (initialLoading) {
                                     items(if (denseGrid) 9 else 6, key = { "skeleton_$it" }, contentType = { "skeleton" }) {
@@ -2164,7 +2172,7 @@ internal fun GalleryEmptyState(
                     .fillMaxWidth()
                     .height(256.dp),
                 intensity = 1.0f,
-                active = isActivePage,
+                active = false,
                 interactive = true,
             )
             Column(
@@ -2190,14 +2198,14 @@ internal fun GalleryEmptyState(
                 }
                 Spacer(Modifier.height(14.dp))
                 Text(
-                    if (isFavorites) "STARRED ARCHIVE" else "EXPERIENCE LIFTOFF",
+                    if (isFavorites) "FAVORITE ARCHIVE" else "EXPERIENCE LIFTOFF",
                     style = PicTagType.monoKicker,
                     color = MaterialTheme.colorScheme.primary,
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
                     when {
-                        isFavorites && noFilters -> "还没有星标珍藏"
+                        isFavorites && noFilters -> "还没有心标收藏"
                         isFavorites -> "没有匹配的收藏"
                         noFilters -> "零重力加密图库已就绪"
                         else -> "没有命中筛选条件的作品"
@@ -2219,7 +2227,7 @@ internal fun GalleryEmptyState(
                     PrismaticActionButton(
                         text = if (isFavorites) "前往图库挑选" else "＋ 导入图片 / 视频",
                         onClick = if (isFavorites) onGoToGallery else onImport,
-                        activeOrbit = isActivePage,
+                        activeOrbit = false,
                         modifier = Modifier.padding(top = 8.dp),
                     )
                 }
@@ -2598,7 +2606,7 @@ internal fun GalleryHeader(
                     }
                 }
             }
-            if (onSortChange != null) {
+            if (!isFavorites && onSortChange != null) {
                 val aestheticSorting = sortBy == "aesthetic"
                 Surface(
                     onClick = {

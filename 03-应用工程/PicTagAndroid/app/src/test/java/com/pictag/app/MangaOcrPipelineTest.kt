@@ -253,4 +253,22 @@ class MangaOcrPipelineTest {
             )
         }
     }
+
+    @Test
+    fun comicBubbleDetectorKeepsOrphanBubbles() {
+        val labels = longArrayOf(
+            com.pictag.app.data.ComicBubbleDetector.LABEL_BUBBLE.toLong(),
+            com.pictag.app.data.ComicBubbleDetector.LABEL_BUBBLE.toLong(),
+            com.pictag.app.data.ComicBubbleDetector.LABEL_TEXT_BUBBLE.toLong(),
+        )
+        val boxes = arrayOf(
+            floatArrayOf(10f, 10f, 110f, 110f),
+            floatArrayOf(200f, 10f, 300f, 110f),
+            floatArrayOf(20f, 20f, 100f, 100f),
+        )
+        val scores = floatArrayOf(0.9f, 0.85f, 0.8f)
+        val dets = com.pictag.app.data.ComicBubbleDetector.postprocess(labels, boxes, scores, 400, 400)
+        assertEquals("应保留 text_bubble 及未被覆盖的孤立 bubble", 2, dets.size)
+        assertTrue(dets.any { it.box == Rect(200, 10, 300, 110) })
+    }
 }

@@ -24,10 +24,11 @@ object OfflineModelCatalog {
         Row("Arcana-Matto Lite", "轻量快速视觉标签", "Apache-2.0"),
         Row("Arcana-Fortuna", "解耦视觉特征适配", "Apache-2.0"),
         Row("Arcana-Mago", "离线文本检索", "MIT / Apache-2.0"),
-        Row("PP-OCRv4", "图像与漫画文字识别", "Apache-2.0"),
+        Row("Comic Text & Bubble Detector", "漫画气泡与文字区域检测", "Apache-2.0"),
+        Row("Baberu OCR", "离线日/英/中漫画文字识别", "Apache-2.0"),
         Row("Marqo NSFW", "本地内容分级辅助", "Apache-2.0"),
         Row("Depth Anything V2 Small", "3D 景深视差估计", "Apache-2.0"),
-        Row("Qwen3 Manga Translate", "离线漫画日译中", "MIT", external = true),
+        Row("Qwen3 Manga Translate", "离线漫画翻译（内置）", "Apache-2.0 / MIT", external = true),
     )
 
     /** 外置模型当前的安装状态（「已就绪」/「未安装」）。 */
@@ -45,7 +46,13 @@ object OfflineModelCatalog {
      * `Qwen3 Manga Translate · 离线漫画日译中（外置 · 已就绪） · MIT`。
      */
     fun label(context: Context, row: Row): String = if (row.external) {
-        "${row.name} · ${row.detail}（外置 · ${externalStatus(context)}） · ${row.license}"
+        if (MangaGgufTranslator.hasBundledLightAsset(context) &&
+            MangaGgufTranslator.resolveVariant(context) == null
+        ) {
+            "${row.name} · ${row.detail}（内置 · 已就绪） · ${row.license}"
+        } else {
+            "${row.name} · ${row.detail}（外置 · ${externalStatus(context)}） · ${row.license}"
+        }
     } else {
         "${row.name} · ${row.detail} · ${row.license}"
     }

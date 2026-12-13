@@ -74,13 +74,15 @@ object AiEngineRegistry {
     const val ID_FORTUNA_V1 = "fortuna_v1_q8"
 
     /** 侧挂适配器文件名（与 [fortunaV1] 的第二个资产一致）。 */
-    const val FORTUNA_SIDE_ADAPTER_FILE = "fortuna_side_adapter_q8.onnx"
+    const val FORTUNA_SIDE_ADAPTER_FILE = "Arcana-Fortuna-v1-Adapter-Q8.onnx"
 
     // ── 文本 ────────────────────────────────────────────────────────────────
     const val ID_MAGO_V1 = "mago_v1_q8"
 
     // ── 其他角色 ────────────────────────────────────────────────────────────
     const val ID_PPOCR_V4 = "ppocr_v4"
+    const val ID_COMIC_BUBBLE_DET = "comic_bubble_det_int8"
+    const val ID_BABERU_OCR = "baberu_ocr_v12"
     const val ID_NSFW_CURRENT = "marqo_nsfw_384_q8"
     const val ID_FACE_YV11S = "face_yv11s_q8"
     const val ID_DEPTH_V2 = "depth_v2_small_q8"
@@ -89,16 +91,16 @@ object AiEngineRegistry {
     val mattoV1 = AiEngine(
         id = ID_MATTO_V1,
         tarotName = "愚者",
-        displayName = "愚者 · 标准视觉",
+        displayName = "Arcana-Matto（愚者 · 视觉主力）",
         role = AiEngineRole.VISUAL,
-        version = "v3.2.2",
+        version = "v1",
         license = "Apache-2.0（wd-convnext-tagger-v3 蒸馏学生）",
         inputSpec = "448×448 BGR，白底等比居中，[-1,1]",
         outputSpec = "logits_d 22000 / logits_j 8886 / aes 1 / emb_sem 768 / emb_vis 1024 / sp_64",
         assets = listOf(
             EngineAsset(
                 // v1 与 Fortuna 共用同一份带中间层引出的图，避免重复打包 138 MB
-                assetPath = "models/student_v3_2_2_fortuna_q8.onnx",
+                assetPath = "models/Arcana-Matto-v1-448-Q8.onnx",
                 bytes = 138235070L,
                 sha256 = "478a2c0d0c746bdce18a40c17795dff8d46acc54b1e37fad96c28170236289c8",
             ),
@@ -110,7 +112,7 @@ object AiEngineRegistry {
     val mattoV21 = AiEngine(
         id = ID_MATTO_V21,
         tarotName = "愚者",
-        displayName = "愚者 · 极速轻量（Wave2）",
+        displayName = "Arcana-Matto Lite（愚者 · 轻量快速）",
         role = AiEngineRole.VISUAL,
         version = "v2.1",
         license = "Apache-2.0",
@@ -118,20 +120,20 @@ object AiEngineRegistry {
         outputSpec = "logits_d 22000 / logits_j 8886 / aes 1 / emb_sem 768 / emb_vis 1024 / sp_64",
         assets = listOf(
             EngineAsset(
-                assetPath = "models/arcana_matto_v2_1_q8.onnx",
+                assetPath = "models/Arcana-Matto-Lite-v2.1-384-Q8.onnx",
                 bytes = 32_192_094L,
                 sha256 = "b7cd8b1965bf49bebed2cd5fb7cd18897d09e81f35fec33afb373c51fa817838",
             ),
         ),
         selectable = true,
         limitations = listOf(
-            "同协议 F1 尚未追上 v3.2.2（0.30362 vs 0.63386），仅供低内存/极速场景手动切换",
+            "同协议 F1 尚未追上 Arcana-Matto 标准版（0.30362 vs 0.63386），仅供低内存/极速场景手动切换",
             "输入 384×384，与标准档的 448×448 不同，切换后语义/视觉向量需重算",
         ),
     )
 
     /**
-     * 命运之轮（Fortuna）：冻结的 v3.2.2 主干 + 14 MB Ladder Side-Adapter。
+     * 命运之轮（Arcana-Fortuna）：Arcana-Matto 主干 + 14 MB Ladder Side-Adapter。
      *
      * 主干比标准档多暴露 4 个中间输出（s2 256×56×56 / s3 512×28×28 / s4 1024×14×14 / pooled 1024），
      * 侧挂适配器吃这 4 个张量，产出 `sp_14` 局部空间特征 + 角色/画风/构图三个 128-d 解耦向量。
@@ -139,21 +141,21 @@ object AiEngineRegistry {
     val fortunaV1 = AiEngine(
         id = ID_FORTUNA_V1,
         tarotName = "命运之轮",
-        displayName = "命运之轮 · 解耦视觉（Wave2）",
+        displayName = "Arcana-Fortuna（命运之轮 · 解耦视觉适配）",
         role = AiEngineRole.VISUAL,
         version = "v1",
-        license = "Apache-2.0（v3.2.2 蒸馏学生主干 + Ladder Side-Adapter）",
+        license = "Apache-2.0（Arcana-Matto 主干 + Ladder Side-Adapter）",
         inputSpec = "448×448 BGR，白底等比居中，[-1,1]（与标准档同一套预处理）",
         outputSpec = "主干 10 输出（含 s2/s3/s4/pooled 中间张量）+ 侧挂 sp_14 64×14×14 / " +
             "emb_char 128 / emb_style 128 / emb_comp 128（均 L2 归一，sp_14 未归一）",
         assets = listOf(
             EngineAsset(
-                assetPath = "models/student_v3_2_2_fortuna_q8.onnx",
+                assetPath = "models/Arcana-Matto-v1-448-Q8.onnx",
                 bytes = 138_235_070L,
                 sha256 = "478a2c0d0c746bdce18a40c17795dff8d46acc54b1e37fad96c28170236289c8",
             ),
             EngineAsset(
-                assetPath = "models/fortuna_side_adapter_q8.onnx",
+                assetPath = "models/Arcana-Fortuna-v1-Adapter-Q8.onnx",
                 bytes = 13_990_158L,
                 sha256 = "8eb6cb09a117093d7a8ab290b5843c1fea1e336aba9ed426ae81958941c6ac1b",
             ),
@@ -169,7 +171,7 @@ object AiEngineRegistry {
     val magoV1 = AiEngine(
         id = ID_MAGO_V1,
         tarotName = "魔术师",
-        displayName = "魔术师 · 文本塔（Wave2）",
+        displayName = "Arcana-Mago（魔术师 · 离线文本检索）",
         role = AiEngineRole.TEXT,
         version = "v1",
         license = "MIT（intfloat/multilingual-e5-small 学生）+ Apache-2.0（fg-clip2-base 教师）",
@@ -177,7 +179,7 @@ object AiEngineRegistry {
         outputSpec = "emb_sem 768（已 L2 归一，与图像 emb_sem 同空间）",
         assets = listOf(
             EngineAsset(
-                assetPath = "models/arcana_mago_v1_q8.onnx",
+                assetPath = "models/Arcana-Mago-v1-Q8.onnx",
                 bytes = 37_994_454L,
                 sha256 = "038375cd97804a60ac2d543ba552ca3e14eeacfafe725bee396d5fa238ae72d4",
             ),
@@ -193,10 +195,41 @@ object AiEngineRegistry {
         ),
     )
 
+    val comicBubbleDet = AiEngine(
+        id = ID_COMIC_BUBBLE_DET,
+        tarotName = "—",
+        displayName = "Comic Text & Bubble Detector · 漫画气泡与文字区域检测",
+        role = AiEngineRole.OCR,
+        version = "rt-detr-v2-int8",
+        license = "Apache-2.0（ogkalu/comic-text-and-bubble-detector）",
+        inputSpec = "640×640 RGB",
+        outputSpec = "bubble / text_bubble / text_free",
+        assets = listOf(EngineAsset(assetPath = "models/comic_bubble_det_int8.onnx", bytes = 11_100_000L)),
+        isDefault = true,
+    )
+
+    val baberuOcr = AiEngine(
+        id = ID_BABERU_OCR,
+        tarotName = "—",
+        displayName = "Baberu OCR · 离线日/英/中漫画文字识别",
+        role = AiEngineRole.OCR,
+        version = "v1.2",
+        license = "Apache-2.0（genshiai-daichi/baberu-ocr）",
+        inputSpec = "224×224 RGB",
+        outputSpec = "日/英/中多语漫画文本",
+        assets = listOf(
+            EngineAsset(assetPath = "models/baberu_ocr/vision_int4.onnx", bytes = 5_220_000L),
+            EngineAsset(assetPath = "models/baberu_ocr/decoder_prefill_int8.onnx", bytes = 3_510_000L),
+            EngineAsset(assetPath = "models/baberu_ocr/decoder_step_int8.onnx", bytes = 3_470_000L),
+            EngineAsset(assetPath = "models/baberu_ocr/vocab.json", bytes = 130_000L),
+        ),
+        isDefault = true,
+    )
+
     val ppocrV4 = AiEngine(
         id = ID_PPOCR_V4,
-        tarotName = "世界",
-        displayName = "PP-OCRv4 · 通用文字识别",
+        tarotName = "—",
+        displayName = "PP-OCRv4 · 通用文字识别（已由 Comic Bubble + Baberu OCR 替代）",
         role = AiEngineRole.OCR,
         version = "v4",
         license = "Apache-2.0（PaddleOCR / RapidOCR）",
@@ -208,7 +241,7 @@ object AiEngineRegistry {
             EngineAsset(assetPath = "models/ocr/cls_infer.onnx", bytes = 585_532L),
             EngineAsset(assetPath = "models/ocr/ppocr_keys_v1.txt", bytes = 26_250L),
         ),
-        isDefault = true,
+        isDefault = false,
         limitations = listOf(
             "日文竖排评测 0 框（end_to_end_pass = false），竖排依赖专用链路",
             "中文横排 / 描边漫画字 / 大图 字符召回均为 1.0",
@@ -218,7 +251,7 @@ object AiEngineRegistry {
     val nsfwCurrent = AiEngine(
         id = ID_NSFW_CURRENT,
         tarotName = "—",
-        displayName = "内容安全 · Marqo NSFW（Wave2）",
+        displayName = "Marqo NSFW · 本地内容分级辅助",
         role = AiEngineRole.NSFW,
         version = "v1",
         license = "Apache-2.0",
@@ -255,7 +288,7 @@ object AiEngineRegistry {
     val depthV2 = AiEngine(
         id = ID_DEPTH_V2,
         tarotName = "—",
-        displayName = "景深 · Depth Anything V2 Small",
+        displayName = "Depth Anything V2 Small · 3D 景深视差估计",
         role = AiEngineRole.DEPTH,
         version = "v2-small",
         license = "Apache-2.0",
@@ -272,17 +305,17 @@ object AiEngineRegistry {
     val mangaGguf = AiEngine(
         id = ID_MANGA_GGUF,
         tarotName = "—",
-        displayName = "漫画翻译 · Qwen3 GGUF（外置）",
+        displayName = "Qwen3 Manga Translate · 离线漫画翻译（内置 0.6B）",
         role = AiEngineRole.TRANSLATE,
         version = "qwen3-0.6b/1.7b q4_k_m",
-        license = "MIT（llama.cpp Android 封装 dev.ffmpegkit-maintained:llama-android 0.1.1）",
-        inputSpec = "P3b chat 模板：system + 画面标签/前文/当前台词，thinking 关闭，max_new_tokens 96",
+        license = "Apache-2.0 / MIT（llama.cpp Android 封装 dev.ffmpegkit-maintained:llama-android 0.1.1）",
+        inputSpec = "chat-v1 模板：system + 画面标签/前文/当前台词，thinking 关闭，max_new_tokens 96",
         outputSpec = "简体中文译文（stop: <|im_end|> / <|endoftext|>）",
         assets = emptyList(),
         isDefault = true,
         limitations = listOf(
-            "模型不打进 APK：需用 scripts/push_manga_gguf 推到 files/models/",
-            "未安装或推理失败时自动回落旧 ONNX 翻译链路",
+            "0.6B 轻量版已内置于 APK；可选 1.7B 高质量版可推送到 files/models/",
+            "未安装或推理失败时自动回落备选离线翻译链路",
         ),
     )
 
@@ -291,6 +324,8 @@ object AiEngineRegistry {
         mattoV21,
         fortunaV1,
         magoV1,
+        comicBubbleDet,
+        baberuOcr,
         ppocrV4,
         nsfwCurrent,
         faceYv11s,
@@ -329,8 +364,8 @@ object AiEngineRegistry {
     /**
      * 该引擎的主干是否暴露 Fortuna 侧挂所需的 4 个中间张量（s2/s3/s4/pooled）。
      *
-     * 只有 [ID_FORTUNA_V1] 的 `student_v3_2_2_fortuna_q8.onnx` 把它们挂在 graph output 上；
-     * 标准档与 v2.1 极速档都没有，因此侧挂分支必须靠这里判定，不能只看"资产是否存在"。
+     * 只有 [ID_FORTUNA_V1] 的 `Arcana-Matto-v1-448-Q8.onnx` 把它们挂在 graph output 上；
+     * 标准档与 Lite 档都没有，因此侧挂分支必须靠这里判定，不能只看"资产是否存在"。
      */
     fun exposesFortunaTaps(engine: AiEngine?): Boolean = engine?.id == ID_FORTUNA_V1
 

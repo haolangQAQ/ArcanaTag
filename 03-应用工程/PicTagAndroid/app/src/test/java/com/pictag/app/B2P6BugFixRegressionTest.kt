@@ -31,7 +31,7 @@ class B2P6BugFixRegressionTest {
         assertFalse("MarianTranslator must not call addXnnpack(", translatorText.contains("addXnnpack("))
         assertTrue(
             "AutoTagger 必须指向带中间层引出的 v3.2.2 主模型（v1/Fortuna 共用同一份）",
-            taggerText.contains("models/student_v3_2_2_fortuna_q8.onnx"),
+            taggerText.contains("models/Arcana-Matto-v1-448-Q8.onnx"),
         )
     }
 

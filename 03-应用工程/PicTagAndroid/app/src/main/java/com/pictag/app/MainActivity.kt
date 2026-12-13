@@ -178,7 +178,17 @@ class MainActivity : ComponentActivity() {
                             modifier = Modifier.fillMaxSize(),
                             color = MaterialTheme.colorScheme.background,
                         ) {
-                        if (loaded.lockEnabled && loaded.pinHash != null && !unlocked) {
+                        if (!loaded.disclaimerAccepted) {
+                            com.pictag.app.ui.FirstLaunchDisclaimerScreen(
+                                onAgree = {
+                                    scope.launch { repo.setDisclaimerAccepted(true) }
+                                },
+                                onDisagree = {
+                                    finishAndRemoveTask()
+                                    finishAffinity()
+                                },
+                            )
+                        } else if (loaded.lockEnabled && loaded.pinHash != null && !unlocked) {
                             LockScreen(
                                 failedAttempts = loaded.pinFailedAttempts,
                                 lockedUntilMs = loaded.pinLockedUntilMs,
@@ -315,6 +325,9 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onGridQuickFavoriteChange = { enabled ->
                                     scope.launch { repo.setGridQuickFavorite(enabled) }
+                                },
+                                onTranslateApiChange = { enabled, baseUrl, apiKey, model ->
+                                    scope.launch { repo.setTranslateApi(enabled, baseUrl, apiKey, model) }
                                 },
                             )
                         }

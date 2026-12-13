@@ -502,7 +502,6 @@ object SeriesClusterDetector {
                             (phashDist <= 10 && (localDiffScore >= 0.82f || blockSim >= 0.78f) &&
                                 (siglipSim == 0f || siglipSim >= 0.75f))
                         )
-
                     val visualAltScore = when {
                         forceDiff -> maxOf(0.80f, 1f - phashDist / 20f).coerceIn(0f, 1f)
                         strictDinoAlt || strictFallbackAlt -> {

@@ -7,7 +7,7 @@
 *.db-wal
 
 # === 密钥、证书与环境变量（严禁上传）===
-/07-历史归档/各时间点工程备份/
+/07-历史归档/
 *.jks
 *.keystore
 *.pem
@@ -93,6 +93,13 @@ Thumbs.db
 
 # === Agent 本地数据（不入库）===
 /.workbuddy-ai/
+/.workbuddy/
+
+# === 评测样图与内部临时文档（不入库）===
+/02-项目文档/manga_eval_samples/
+/Arcana_P2_P3_AutoDL_全流程AI接手执行手册_最终版.md
+/03-应用工程/PicTagAndroid/docs/PicTag-v1.3.x-*.md
+/03-应用工程/PicTagAndroid/docs/v1.3.x-*.md
 
 # === 已移除的 AGPL 模型归档（不进 APK）===
 /03-应用工程/PicTagAndroid/_archive/

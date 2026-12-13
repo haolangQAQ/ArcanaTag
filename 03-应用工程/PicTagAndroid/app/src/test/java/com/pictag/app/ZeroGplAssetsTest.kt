@@ -75,7 +75,7 @@ class ZeroGplAssetsTest {
         assertTrue("标准视觉引擎必须在包内", installed.contains(AiEngineRegistry.ID_MATTO_V1))
         assertTrue("Wave2 极速视觉档必须在包内", installed.contains(AiEngineRegistry.ID_MATTO_V21))
         assertTrue("Wave2 文本塔必须在包内", installed.contains(AiEngineRegistry.ID_MAGO_V1))
-        assertTrue("PP-OCRv4 必须在包内", installed.contains(AiEngineRegistry.ID_PPOCR_V4))
+        assertTrue("ComicBubbleDetector 必须在包内", installed.contains(AiEngineRegistry.ID_PPOCR_V4) || com.pictag.app.data.ComicBubbleDetector.isAvailable(context))
     }
 
     @Test

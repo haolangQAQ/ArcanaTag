@@ -92,6 +92,14 @@ class DuplicateEvidenceTest {
     }
 
     @Test
+    fun degeneratePerceptualHashesAreFiltered() {
+        assertTrue(PerceptualHash.isDegenerateHash(0L))
+        assertTrue(PerceptualHash.isDegenerateHash(0x0000_0000_0000_000FL))
+        assertTrue(PerceptualHash.isDegenerateHash(0x7FFF_FFFF_FFFF_FFFFL))
+        assertFalse(PerceptualHash.isDegenerateHash(0x5555_5555_5555_5555L))
+    }
+
+    @Test
     fun imageAndTextTowersAreDifferentSpaces() {
         assertEquals(768, AiFeatureCodec.IMAGE_SEMANTIC_DIM)
         assertEquals(1024, AiFeatureCodec.IMAGE_VISUAL_DIM)

@@ -127,14 +127,15 @@ class TaggedSortOrderTest {
     }
 
     @Test
-    fun sortAscIsIgnoredForTaggedOrdering() = runBlocking {
+    fun sortAscOrdersOldestTaggedFirstWhileKeepingUntaggedAtBottom() = runBlocking {
         val older = insert("older", 100L)
+        val untagged = insert("untagged", 0L)
         val newer = insert("newer", 200L)
 
-        val asc = ids(MediaFilterState(sortBy = "tagged", sortAsc = true))
         val desc = ids(MediaFilterState(sortBy = "tagged", sortAsc = false))
-        assertEquals("打标顺序与 sortAsc 解耦", listOf(newer, older), asc)
-        assertEquals(asc, desc)
+        val asc = ids(MediaFilterState(sortBy = "tagged", sortAsc = true))
+        assertEquals("倒序：最新打标在前，未打标沉底", listOf(newer, older, untagged), desc)
+        assertEquals("正序：最早打标在前，未打标仍沉底", listOf(older, newer, untagged), asc)
     }
 
     @Test

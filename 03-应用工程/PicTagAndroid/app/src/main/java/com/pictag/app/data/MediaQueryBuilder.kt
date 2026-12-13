@@ -279,18 +279,20 @@ object MediaQueryBuilder {
     private fun buildOrderBy(filter: MediaFilterState): String {
         val dir = if (filter.sortAsc) "ASC" else "DESC"
         return when (filter.sortBy) {
-            "name" -> "m.displayName COLLATE NOCASE $dir, m.id DESC"
+            "name" -> "m.displayName COLLATE NOCASE $dir, m.id $dir"
             "aesthetic" -> "COALESCE(af.aestheticScore, 0.0) $dir, m.takenAt DESC, m.id DESC"
-            // 打标顺序：永远「最新打标在前」，不看 sortAsc（升序在这里没有产品含义）。
-            // `media.taggedAt` 的 0 = 从未打标（见 MediaEntity / Room v15 迁移），
-            // DESC 下 0 天然沉底，已打标一定排在未打标之前——不需要再加 CASE 前缀
-            // （加 CASE 反而会让 index_media_taggedAt 失效）。
-            "tagged" -> "m.taggedAt DESC, m.id DESC"
+            // 打标顺序：默认最新打标在前（DESC 时 0 天然沉底）；
+            // 显式切到正序（sortAsc = true）时，最早打标在前、未打标（0）仍沉底。
+            "tagged" -> if (filter.sortAsc) {
+                "CASE WHEN m.taggedAt > 0 THEN 0 ELSE 1 END ASC, m.taggedAt ASC, m.id ASC"
+            } else {
+                "m.taggedAt DESC, m.id DESC"
+            }
             "shuffle" -> {
                 val seed = (filter.shuffleSeed.toLong() and 0x7FFFFFFFL).coerceAtLeast(1L)
                 "((m.id * 1103515245 + $seed * 12345) & 2147483647) ASC, m.id DESC"
             }
-            else -> "m.takenAt $dir, m.id DESC"
+            else -> "m.takenAt $dir, m.id $dir"
         }
     }
 

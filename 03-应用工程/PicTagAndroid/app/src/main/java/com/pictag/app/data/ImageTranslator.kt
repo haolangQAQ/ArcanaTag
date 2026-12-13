@@ -11,6 +11,7 @@ import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.pictag.app.AppLogger
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -50,6 +51,8 @@ data class ImageTranslation(
     val imageHeight: Int,
     val blocks: List<TranslatedBlock>,
     val elapsedMs: Long,
+    val detectedLines: Int = blocks.size,
+    val onlineError: String? = null,
 )
 
 /**
@@ -77,7 +80,14 @@ object ImageTranslator {
      * v5：气泡合并改为两级聚类 + 噪声清洗 + 可选 manga-ocr 精修，
      *     同一张图的**分块与原文**都可能变，旧缓存必须整体失效。
      */
-    const val CACHE_VERSION = 5
+    const val CACHE_VERSION = 11
+
+    data class TranslationProgress(
+        val fraction: Float = 0f,
+        val stage: String = "",
+        val done: Int = 0,
+        val total: Int = 0,
+    )
 
     /** 送进 GGUF 的上下文最多几条（与 p3b 契约 `takeLast(2)` 对齐）。 */
     private const val CONTEXT_LINES = 2
@@ -203,13 +213,80 @@ object ImageTranslator {
                 tags = tags,
                 previousLines = contextLines.toList(),
                 preferHighQuality = preferHighQuality,
-            ) ?: chunk
-            parts += piece
+            )
+            if (!piece.isNullOrBlank() && !MangaGgufTranslator.isUntranslatedJapanese(chunk, piece)) {
+                parts += piece
+            }
             contextLines.addLast(chunk)
             while (contextLines.size > CONTEXT_LINES) contextLines.removeFirst()
         }
+        if (parts.isEmpty()) return null
         // 原文里有换行 → 按块换行排版（与原文换行结构一致）；单行原文 → 直接相连
         return if (japaneseText.contains('\n')) parts.joinToString("\n") else parts.joinToString("")
+    }
+
+    internal fun splitEnglishForTranslation(text: String, maxChars: Int = 120): List<String> {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        if (trimmed.length <= maxChars) return listOf(trimmed)
+        val sentences = ArrayList<String>()
+        val sb = StringBuilder()
+        for (ch in trimmed) {
+            sb.append(ch)
+            if (ch == '.' || ch == '!' || ch == '?' || ch == '\n') {
+                val s = sb.toString().trim()
+                if (s.isNotEmpty()) sentences += s
+                sb.setLength(0)
+            }
+        }
+        sb.toString().trim().takeIf { it.isNotEmpty() }?.let { sentences += it }
+        val out = ArrayList<String>()
+        var acc = StringBuilder()
+        for (s in sentences) {
+            if (acc.isEmpty()) {
+                acc.append(s)
+            } else if (acc.length + 1 + s.length <= maxChars) {
+                acc.append(' ').append(s)
+            } else {
+                out += acc.toString()
+                acc = StringBuilder(s)
+            }
+        }
+        if (acc.isNotEmpty()) out += acc.toString()
+        return out.filter { it.isNotBlank() }
+    }
+
+    internal suspend fun translateEnLong(
+        context: Context,
+        englishText: String,
+        previousLines: List<String> = emptyList(),
+    ): String? {
+        val chunks = splitEnglishForTranslation(englishText)
+        if (chunks.isEmpty()) return null
+        if (chunks.size == 1) {
+            val out = MangaGgufTranslator.translateEn(
+                context = context,
+                englishLine = chunks.first(),
+                previousLines = previousLines,
+            )
+            return out?.takeIf { !MangaGgufTranslator.isUntranslatedEnglish(chunks.first(), it) }
+        }
+        val contextLines = ArrayDeque<String>(CONTEXT_LINES + 1).apply { addAll(previousLines.takeLast(CONTEXT_LINES)) }
+        val parts = ArrayList<String>(chunks.size)
+        for (chunk in chunks) {
+            val piece = MangaGgufTranslator.translateEn(
+                context = context,
+                englishLine = chunk,
+                previousLines = contextLines.toList(),
+            )
+            if (!piece.isNullOrBlank() && !MangaGgufTranslator.isUntranslatedEnglish(chunk, piece)) {
+                parts += piece
+            }
+            contextLines.addLast(chunk)
+            while (contextLines.size > CONTEXT_LINES) contextLines.removeFirst()
+        }
+        if (parts.isEmpty()) return null
+        return if (englishText.contains('\n')) parts.joinToString("\n") else parts.joinToString(" ")
     }
 
     // ── 语种分流 ───────────────────────────────────────────────────────
@@ -226,9 +303,9 @@ object ImageTranslator {
         var other = 0
         for (ch in trimmed) {
             when {
-                ch in '\u3040'..'\u309F' || ch in '\u30A0'..'\u30FF' -> kana++
+                ch in '\u3040'..'\u309F' || ch in '\u30A0'..'\u30FF' || ch in '\uFF66'..'\uFF9F' || ch == '\u3005' -> kana++
                 ch in '\u4E00'..'\u9FFF' -> cjk++
-                ch.isLetter() && ch.code < 128 -> latin++
+                (ch.isLetter() && ch.code < 128) || ch in '\uFF21'..'\uFF3A' || ch in '\uFF41'..'\uFF5A' -> latin++
                 ch.isDigit() || ch.isWhitespace() || ch in "!?.,;:'\"()[]{}<>-–—…~/\\|@#\$%&*+=_" -> other++
                 else -> other++
             }
@@ -305,7 +382,7 @@ object ImageTranslator {
     }
 
     /** 单个气泡允许合并的最大字数；超过就当成「另一段」，交给按句切分处理。 */
-    const val MAX_MERGED_CHARS = 160
+    const val MAX_MERGED_CHARS = 260
 
     /** 单个气泡允许合并的最大行数（整栏旁白必须被切开）。 */
     const val MAX_MERGED_LINES = 6
@@ -422,14 +499,14 @@ object ImageTranslator {
             val minH = minOf(a.box.height(), b.box.height()).coerceAtLeast(1)
             hGap <= minOf(a.box.width(), b.box.width()) * 1.2f && vOverlap >= minH * 0.5f
         } else {
-            // 横排：垂直相邻、水平明显重叠（重叠不到一半 → 是另一栏/另一段）
+            // 横排：垂直相邻、水平明显重叠（同一椭圆气泡上下行宽度差较大，放宽到 0.35）
             val vGap = verticalGap(a.box, b.box)
             val overlap = horizontalOverlap(a.box, b.box)
             val minW = minOf(a.box.width(), b.box.width()).coerceAtLeast(1)
             // 行高按「单行」算，不能用合并后的框高（否则阈值跟着框长大，永不停手）
             val lineH = maxOf(a.singleLineHeight(), b.singleLineHeight())
             val unionH = maxOf(a.box.bottom, b.box.bottom) - minOf(a.box.top, b.box.top)
-            vGap <= lineH * 0.9f && overlap >= minW * 0.5f && unionH <= lineH * MAX_MERGED_LINES
+            vGap <= lineH * 1.15f && overlap >= minW * 0.35f && unionH <= lineH * MAX_MERGED_LINES
         }
     }
 
@@ -562,13 +639,37 @@ object ImageTranslator {
                 preferHighQuality = preferHighQuality,
             )
         },
-        onnx: () -> String? = { MarianTranslator.translateJaToZh(japaneseLine)?.text },
+        onnx: () -> String? = {
+            val hasAsset = runCatching {
+                context.assets.open("models/translate/ja_zh_encoder_q8.onnx").close(); true
+            }.getOrDefault(false)
+            if (hasAsset) MarianTranslator.translateJaToZh(japaneseLine)?.text else null
+        },
     ): String? {
         val fromGguf = runCatching { gguf() }
             .onFailure { AppLogger.w(TAG, "GGUF 翻译异常，回落 ONNX: ${it.message}") }
             .getOrNull()
         if (!fromGguf.isNullOrBlank()) return fromGguf
         return runCatching { onnx() }.getOrNull()?.takeIf { it.isNotBlank() }
+    }
+
+    private fun cacheEngineTag(apiConfig: OnlineVlmConfig?): String =
+        if (apiConfig?.isConfigured == true) {
+            "online:${OnlineVlmTranslator.resolveEndpoint(apiConfig.baseUrl)}|${apiConfig.model.trim()}"
+        } else {
+            "offline"
+        }
+
+    private fun boxIoMin(a: Rect, b: Rect): Float {
+        val ix0 = maxOf(a.left, b.left)
+        val iy0 = maxOf(a.top, b.top)
+        val ix1 = minOf(a.right, b.right)
+        val iy1 = minOf(a.bottom, b.bottom)
+        if (ix1 <= ix0 || iy1 <= iy0) return 0f
+        val inter = (ix1 - ix0).toFloat() * (iy1 - iy0).toFloat()
+        val areaA = a.width().toFloat() * a.height().toFloat()
+        val areaB = b.width().toFloat() * b.height().toFloat()
+        return inter / minOf(areaA, areaB).coerceAtLeast(1f)
     }
 
     /**
@@ -578,27 +679,120 @@ object ImageTranslator {
         context: Context,
         mediaId: Long,
         bitmap: Bitmap,
+        apiConfig: OnlineVlmConfig? = null,
+        forceRefresh: Boolean = false,
+        onProgress: (TranslationProgress) -> Unit = {},
     ): ImageTranslation? = withContext(Dispatchers.Default) {
         val started = SystemClock.elapsedRealtime()
         MarianTranslator.attachContext(context)
-        val cached = loadCache(context, mediaId)
-        if (cached != null) return@withContext cached
+        val engineTag = cacheEngineTag(apiConfig)
+        if (forceRefresh) {
+            clearCacheFor(context, mediaId)
+        } else {
+            val cached = loadCache(context, mediaId, engineTag)
+            if (cached != null) return@withContext cached
+        }
 
-        val lines = runCatching { recognize(bitmap) }.getOrElse {
+        var onlineError: String? = null
+        if (apiConfig?.isConfigured == true) {
+            onProgress(TranslationProgress(0.12f, "正在调用在线视觉 API 识别并翻译…"))
+            val onlineRes = OnlineVlmTranslator.translateWithResult(bitmap, apiConfig)
+            val onlineBlocks = onlineRes.blocks
+            if (!onlineBlocks.isNullOrEmpty()) {
+                saveCache(context, mediaId, onlineBlocks, bitmap.width, bitmap.height, started, engineTag)
+                onProgress(TranslationProgress(1f, "翻译完成", onlineBlocks.size, onlineBlocks.size))
+                val elapsed = SystemClock.elapsedRealtime() - started
+                return@withContext ImageTranslation(mediaId, bitmap.width, bitmap.height, onlineBlocks, elapsed, onlineBlocks.size)
+            }
+            onlineError = onlineRes.errorMessage
+            val hint = onlineError?.let { "在线接口失败（$it），已回退离线模型…" } ?: "在线接口不可用，已回退内置离线模型…"
+            onProgress(TranslationProgress(0.18f, hint))
+        }
+
+        onProgress(TranslationProgress(0.06f, "正在准备翻译模型…"))
+        val merged = runCatching {
+            onProgress(TranslationProgress(0.18f, "正在检测气泡并识别文字…"))
+            val comicLines = if (ComicBubbleDetector.isAvailable(context) && BaberuOcrEngine.isAvailable(context)) {
+                val dets = ComicBubbleDetector.detect(context, bitmap)
+                val grouped = LinkedHashMap<Rect, MutableList<Pair<Rect, String>>>()
+                val standalone = ArrayList<OcrLine>()
+                for (d in dets) {
+                    val txt = BaberuOcrEngine.recognizeCrop(context, bitmap, d.box).trim()
+                    if (txt.isEmpty()) continue
+                    val enc = d.enclosingBubble
+                    if (enc != null) {
+                        grouped.getOrPut(enc) { ArrayList() }.add(d.box to txt)
+                    } else {
+                        standalone += OcrLine(txt, d.box)
+                    }
+                }
+                val fromBubbles = grouped.entries.map { (enc, items) ->
+                    val vertical = items.size > 1 && items.all { (b, _) -> isVerticalBox(b) }
+                    val ordered = if (vertical) {
+                        items.sortedByDescending { it.first.centerX() }
+                    } else {
+                        items.sortedWith(compareBy({ it.first.top }, { it.first.left }))
+                    }
+                    val joined = if (vertical) {
+                        ordered.joinToString("") { it.second }
+                    } else {
+                        ordered.joinToString(" ") { it.second }
+                    }
+                    OcrLine(joined, enc, items.size)
+                }
+                (fromBubbles + standalone).sortedWith(compareBy({ it.box.top }, { it.box.left }))
+            } else {
+                emptyList()
+            }
+
+            val mlKitRaw = recognize(bitmap)
+            val mlKitMerged = if (mlKitRaw.isNotEmpty()) mergeBubbles(mlKitRaw) else emptyList()
+            val finalLines = if (comicLines.isEmpty()) {
+                mlKitMerged
+            } else {
+                // 对面积较大的密集文本气泡，若全分辨率 ML Kit 识别出的字符明显多于 224×224 Baberu，则用 ML Kit 文本替换
+                val refinedComic = comicLines.map { cl ->
+                    val largeBox = (cl.box.width().toLong() * cl.box.height().toLong()) > 224L * 224L * 2L ||
+                        maxOf(cl.box.width(), cl.box.height()) > 420
+                    if (!largeBox) {
+                        cl
+                    } else {
+                        val overlappingMl = mlKitMerged.filter { ml -> boxIoMin(ml.box, cl.box) >= 0.35f }
+                        val mlJoined = overlappingMl.joinToString("\n") { it.text.trim() }.trim()
+                        val mlChars = mlJoined.count { it.isLetterOrDigit() || MangaOcrNoiseFilter.isKana(it) || it in '\u4E00'..'\u9FFF' }
+                        val baberuChars = cl.text.count { it.isLetterOrDigit() || MangaOcrNoiseFilter.isKana(it) || it in '\u4E00'..'\u9FFF' }
+                        if (mlChars >= 12 && mlChars > baberuChars * 1.4f) cl.copy(text = mlJoined) else cl
+                    }
+                }
+                val supplements = mlKitMerged.filter { ml ->
+                    val cleaned = MangaOcrNoiseFilter.clean(ml.text)
+                    val contentCount = cleaned.count { it.isLetterOrDigit() || MangaOcrNoiseFilter.isKana(it) || it in '\u4E00'..'\u9FFF' }
+                    contentCount >= 2 &&
+                        detectLang(cleaned) != Lang.SKIP &&
+                        refinedComic.none { cl -> boxIoMin(ml.box, cl.box) >= 0.15f }
+                }
+                (refinedComic + supplements).sortedWith(compareBy({ it.box.top }, { it.box.left }))
+            }
+            AppLogger.i(TAG, "OCR 完成 mediaId=$mediaId comicLines=${comicLines.size} mlKit=${mlKitMerged.size} finalLines=${finalLines.size}")
+            finalLines
+        }.getOrElse {
             AppLogger.e(TAG, "OCR 流程异常 mediaId=$mediaId", it)
             return@withContext null
         }
-        if (lines.isEmpty()) {
-            saveCache(context, mediaId, emptyList(), bitmap.width, bitmap.height, started)
-            return@withContext ImageTranslation(mediaId, bitmap.width, bitmap.height, emptyList(), 0L)
+        if (merged.isEmpty()) {
+            onProgress(TranslationProgress(1f, "未检测到文字"))
+            return@withContext ImageTranslation(mediaId, bitmap.width, bitmap.height, emptyList(), 0L, 0, onlineError)
         }
-        val merged = mergeBubbles(lines)
         val blocks = ArrayList<TranslatedBlock>(merged.size)
         // 外置 manga-ocr 是否就绪（每张图只查一次，避免逐块 stat 文件）
         val refinerReady = MangaOcrRefiner.isInstalled(context)
         // 同一张图内的前文（日文原文），最多 2 条，喂给 GGUF 解代词省略/指代
         val recentJa = ArrayDeque<String>(CONTEXT_LINES + 1)
-        for (rawLine in merged) {
+        val recentEn = ArrayDeque<String>(CONTEXT_LINES + 1)
+        for ((idx, rawLine) in merged.withIndex()) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            val frac = 0.28f + (idx.toFloat() / merged.size.coerceAtLeast(1)) * 0.68f
+            onProgress(TranslationProgress(frac, "正在翻译文本…", idx + 1, merged.size))
             // ① 噪声清洗：删掉假名串里孤立的 `g`/`u`/`@`/`%`、压掉病态重复、丢弃纯符号行
             val cleanedText = MangaOcrNoiseFilter.clean(rawLine.text)
             if (cleanedText.isEmpty()) continue
@@ -621,13 +815,19 @@ object ImageTranslator {
                     japaneseText = line.text,
                     previousLines = recentJa.toList(),
                 )
-                // 英→中：本批模型在 ORT 上质量不达标，暂不外发（详见批次汇报）
-                Lang.EN -> null
+                Lang.EN -> translateEnLong(
+                    context = context,
+                    englishText = line.text,
+                    previousLines = recentEn.toList(),
+                )
                 Lang.SKIP -> null
             } ?: continue
             if (lang == Lang.JA) {
                 recentJa.addLast(line.text)
                 while (recentJa.size > CONTEXT_LINES) recentJa.removeFirst()
+            } else if (lang == Lang.EN) {
+                recentEn.addLast(line.text)
+                while (recentEn.size > CONTEXT_LINES) recentEn.removeFirst()
             }
             val cover = sampleCoverColor(bitmap, line.box)
             val ink = sampleInkColor(bitmap, line.box)
@@ -646,10 +846,15 @@ object ImageTranslator {
                 refined = refined,
             )
         }
-        saveCache(context, mediaId, blocks, bitmap.width, bitmap.height, started)
+        if (blocks.isNotEmpty()) {
+            saveCache(context, mediaId, blocks, bitmap.width, bitmap.height, started, "offline")
+        } else {
+            AppLogger.w(TAG, "OCR 检出 ${merged.size} 行但译文为 0 块，跳过写缓存 mediaId=$mediaId")
+        }
+        onProgress(TranslationProgress(1f, "翻译完成", merged.size, merged.size))
         val elapsed = SystemClock.elapsedRealtime() - started
         AppLogger.i(TAG, "translated mediaId=$mediaId blocks=${blocks.size} elapsed=${elapsed}ms")
-        ImageTranslation(mediaId, bitmap.width, bitmap.height, blocks, elapsed)
+        ImageTranslation(mediaId, bitmap.width, bitmap.height, blocks, elapsed, merged.size, onlineError)
     }
 
     /**
@@ -808,12 +1013,13 @@ object ImageTranslator {
     fun cacheFile(context: Context, mediaId: Long): File =
         File(cacheDir(context), "$mediaId.json")
 
-    fun loadCache(context: Context, mediaId: Long): ImageTranslation? {
+    fun loadCache(context: Context, mediaId: Long, engineTag: String = "offline"): ImageTranslation? {
         val f = cacheFile(context, mediaId)
         if (!f.exists()) return null
         return runCatching {
             val obj = JSONObject(f.readText())
             if (obj.optInt("version", 0) != CACHE_VERSION) return null
+            if (obj.optString("engine", "offline") != engineTag) return null
             val arr = obj.optJSONArray("blocks") ?: JSONArray()
             val blocks = ArrayList<TranslatedBlock>(arr.length())
             for (i in 0 until arr.length()) {
@@ -856,6 +1062,7 @@ object ImageTranslator {
         width: Int,
         height: Int,
         startedAt: Long,
+        engineTag: String = "offline",
     ) {
         runCatching {
             val arr = JSONArray()
@@ -878,6 +1085,7 @@ object ImageTranslator {
             }
             val obj = JSONObject().apply {
                 put("version", CACHE_VERSION)
+                put("engine", engineTag)
                 put("w", width)
                 put("h", height)
                 put("blocks", arr)
@@ -887,6 +1095,11 @@ object ImageTranslator {
         }.onFailure {
             AppLogger.e(TAG, "缓存写入失败 mediaId=$mediaId", it)
         }
+    }
+
+    fun clearCacheFor(context: Context, mediaId: Long): Boolean {
+        val f = cacheFile(context, mediaId)
+        return if (f.exists()) f.delete() else false
     }
 
     fun clearCache(context: Context): Long {

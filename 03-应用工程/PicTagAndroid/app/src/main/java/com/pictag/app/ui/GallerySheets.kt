@@ -25,6 +25,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -408,34 +410,39 @@ internal fun DisplayOptionsSheet(
             }
             if (sortBy != null && onSortChange != null) {
                 SheetLabel("排序")
-                listOf(
-                    Triple("time", false, "按时间 · 最新在前"),
-                    Triple("time", true, "按时间 · 最早在前"),
-                    Triple("name", true, "按名称 · A → Z"),
-                    Triple("name", false, "按名称 · Z → A"),
-                    Triple("tagged", false, "按打标顺序 · 最新打标在前"),
-                    Triple("aesthetic", false, "✨ 精选画质 · AI 评分从高到低"),
-                    Triple("shuffle", false, "🎲 随机漫游 · 每次发现不同佳作"),
-                ).forEach { (by, asc, label) ->
-                    val selected = when (by) {
-                        "shuffle", "tagged" -> sortBy == by
-                        else -> sortBy == by && sortAsc == asc
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(PicTagTokens.radiusSmall))
-                            .selectable(selected = selected, role = Role.RadioButton) {
-                                onSortChange(by, asc)
-                            }
-                            .heightIn(min = 48.dp)
-                            .padding(horizontal = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        RadioButton(selected = selected, onClick = null)
-                        Text(label, modifier = Modifier.padding(start = 12.dp))
-                    }
+                val activeSortBy = if (sortBy in setOf("time", "name", "tagged")) sortBy else "time"
+                AntigravitySegmentedTrack(
+                    options = listOf(
+                        "time" to "时间",
+                        "name" to "名称",
+                        "tagged" to "最近打标",
+                    ),
+                    selected = activeSortBy,
+                    onSelect = { selected ->
+                        when (selected) {
+                            "name" -> onSortChange("name", true)
+                            else -> onSortChange(selected, false)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(10.dp))
+                val dirOptions = when (activeSortBy) {
+                    "name" -> listOf(
+                        true to "正序（A → Z）",
+                        false to "倒序（Z → A）",
+                    )
+                    else -> listOf(
+                        false to "倒序（最新在前）",
+                        true to "正序（最早在前）",
+                    )
                 }
+                AntigravitySegmentedTrack(
+                    options = dirOptions,
+                    selected = sortAsc,
+                    onSelect = { asc -> onSortChange(activeSortBy, asc) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         }
     }
@@ -646,30 +653,39 @@ internal fun DuplicateCleanupDialog(
     // 只有字节相同 / 规范化像素相同两组证据允许清理；视觉近似只做参考。
     val exactGroups = remember(groups) { groups.filter { it.deletable } }
     val nearGroups = remember(groups) { groups.filter { !it.deletable } }
-    val bestByGroup = remember(groups) {
-        groups.map { group ->
-            group.items.maxByOrNull { it.width.toLong() * it.height + it.sizeBytes }?.id
+    var activeTab by remember { mutableIntStateOf(0) }
+    val visibleGroups = if (activeTab == 0) exactGroups else nearGroups
+    val listState = rememberLazyListState()
+    LaunchedEffect(activeTab) {
+        listState.scrollToItem(0)
+    }
+    val bestByGroupKey = remember(exactGroups) {
+        exactGroups.associate { group ->
+            val key = group.items.firstOrNull()?.id ?: 0L
+            val best = group.items.maxByOrNull { it.width.toLong() * it.height + it.sizeBytes }?.id
                 ?: group.items.firstOrNull()?.id
+            key to best
         }
     }
-    val keepByGroup = remember(groups) {
-        mutableStateMapOf<Int, Long>().apply {
-            groups.forEachIndexed { idx, _ ->
-                bestByGroup[idx]?.let { put(idx, it) }
+    val keepByGroupKey = remember(exactGroups) {
+        mutableStateMapOf<Long, Long>().apply {
+            exactGroups.forEach { group ->
+                val key = group.items.firstOrNull()?.id ?: return@forEach
+                bestByGroupKey[key]?.let { put(key, it) }
             }
         }
     }
     val fmt = remember { SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()) }
-    val removableIds = remember(groups, keepByGroup.toMap()) {
-        groups.flatMapIndexed { idx, g ->
-            if (!g.deletable) return@flatMapIndexed emptyList()
-            val keep = keepByGroup[idx] ?: g.items.first().id
+    val removableIds = remember(exactGroups, keepByGroupKey.toMap()) {
+        exactGroups.flatMap { g ->
+            val key = g.items.firstOrNull()?.id ?: return@flatMap emptyList()
+            val keep = keepByGroupKey[key] ?: g.items.first().id
             g.items.map { it.id }.filter { it != keep }
         }.distinct()
     }
-    val savableBytes = remember(groups, keepByGroup.toMap()) {
+    val savableBytes = remember(exactGroups, keepByGroupKey.toMap()) {
         val removeSet = removableIds.toSet()
-        groups.asSequence()
+        exactGroups.asSequence()
             .flatMap { it.items.asSequence() }
             .filter { it.id in removeSet }
             .distinctBy { it.id }
@@ -691,6 +707,24 @@ internal fun DuplicateCleanupDialog(
                 },
                 onBack = onDismiss,
             )
+
+            if (!scanning) {
+                androidx.compose.material3.TabRow(
+                    selectedTabIndex = activeTab,
+                    containerColor = MaterialTheme.colorScheme.surface,
+                ) {
+                    androidx.compose.material3.Tab(
+                        selected = activeTab == 0,
+                        onClick = { activeTab = 0 },
+                        text = { Text("精确重复 (${exactGroups.size})") },
+                    )
+                    androidx.compose.material3.Tab(
+                        selected = activeTab == 1,
+                        onClick = { activeTab = 1 },
+                        text = { Text("视觉近似 (${nearGroups.size})") },
+                    )
+                }
+            }
 
             if (pixelHashState.running) {
                 Surface(
@@ -771,7 +805,7 @@ internal fun DuplicateCleanupDialog(
                             )
                         }
                     }
-                } else if (groups.isEmpty()) {
+                } else if (visibleGroups.isEmpty()) {
                     Surface(
                         modifier = Modifier
                             .widthIn(max = 520.dp)
@@ -806,12 +840,20 @@ internal fun DuplicateCleanupDialog(
                                 )
                                 Spacer(Modifier.height(10.dp))
                                 Text(
-                                    "没有发现内容完全相同的重复文件",
+                                    if (activeTab == 0) {
+                                        "没有发现内容完全相同的重复文件"
+                                    } else {
+                                        "没有发现高置信度的视觉近似图"
+                                    },
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 Text(
-                                    "已启用严格内容一致性校验（差分与变体请使用「漫画 / 差分智能整理」）。",
+                                    if (activeTab == 0) {
+                                        "精确重复仅包含字节或全分辨率像素完全一致的图片（可安全清理）。"
+                                    } else {
+                                        "视觉近似已启用分块色彩与视觉向量复核（仅供对比参考，不可据此删除）。"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.padding(top = 4.dp),
@@ -820,16 +862,20 @@ internal fun DuplicateCleanupDialog(
                         }
                     }
                 } else {
+                    Box(modifier = Modifier.fillMaxSize()) {
                     LazyColumn(
+                        state = listState,
                         modifier = Modifier
                             .widthIn(max = 840.dp)
+                            .align(Alignment.TopCenter)
                             .fillMaxSize(),
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        itemsIndexed(groups) { groupIdx, group ->
-                            val keepId = keepByGroup[groupIdx] ?: group.items.first().id
-                            val recommendedId = bestByGroup[groupIdx]
+                        itemsIndexed(visibleGroups, key = { idx, g -> "${activeTab}_${g.items.firstOrNull()?.id ?: idx}" }) { _, group ->
+                            val groupKey = group.items.firstOrNull()?.id ?: 0L
+                            val keepId = keepByGroupKey[groupKey] ?: group.items.first().id
+                            val recommendedId = bestByGroupKey[groupKey]
                             Surface(
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(18.dp),
@@ -908,14 +954,16 @@ internal fun DuplicateCleanupDialog(
                                             val isKeep = keepId == entity.id
                                             val isBest = recommendedId == entity.id
                                             Surface(
-                                                onClick = { keepByGroup[groupIdx] = entity.id },
+                                                onClick = {
+                                                    if (group.deletable) keepByGroupKey[groupKey] = entity.id
+                                                },
                                                 shape = RoundedCornerShape(PicTagTokens.radiusMedium),
-                                                color = if (isKeep) {
+                                                color = if (group.deletable && isKeep) {
                                                     MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
                                                 } else {
                                                     MaterialTheme.colorScheme.surfaceContainerHigh
                                                 },
-                                                border = if (isKeep) {
+                                                border = if (group.deletable && isKeep) {
                                                     BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
                                                 } else null,
                                             ) {
@@ -925,10 +973,12 @@ internal fun DuplicateCleanupDialog(
                                                         .padding(horizontal = 10.dp, vertical = 8.dp),
                                                     verticalAlignment = Alignment.CenterVertically,
                                                 ) {
-                                                    RadioButton(
-                                                        selected = isKeep,
-                                                        onClick = { keepByGroup[groupIdx] = entity.id },
-                                                    )
+                                                    if (group.deletable) {
+                                                        RadioButton(
+                                                            selected = isKeep,
+                                                            onClick = { keepByGroupKey[groupKey] = entity.id },
+                                                        )
+                                                    }
                                                     MediaThumb(
                                                         item = item,
                                                         viewModel = viewModel,
@@ -974,25 +1024,27 @@ internal fun DuplicateCleanupDialog(
                                                             modifier = Modifier.padding(top = 2.dp),
                                                         )
                                                     }
-                                                    Surface(
-                                                        shape = CircleShape,
-                                                        color = if (isKeep) {
-                                                            MaterialTheme.colorScheme.primary
-                                                        } else {
-                                                            MaterialTheme.colorScheme.surfaceContainer
-                                                        },
-                                                    ) {
-                                                        Text(
-                                                            if (isKeep) "保留" else "回收站",
-                                                            fontSize = 11.sp,
-                                                            fontWeight = if (isKeep) FontWeight.SemiBold else FontWeight.Normal,
+                                                    if (group.deletable) {
+                                                        Surface(
+                                                            shape = CircleShape,
                                                             color = if (isKeep) {
-                                                                MaterialTheme.colorScheme.onPrimary
+                                                                MaterialTheme.colorScheme.primary
                                                             } else {
-                                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                                                MaterialTheme.colorScheme.surfaceContainer
                                                             },
-                                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
-                                                        )
+                                                        ) {
+                                                            Text(
+                                                                if (isKeep) "保留" else "回收站",
+                                                                fontSize = 11.sp,
+                                                                fontWeight = if (isKeep) FontWeight.SemiBold else FontWeight.Normal,
+                                                                color = if (isKeep) {
+                                                                    MaterialTheme.colorScheme.onPrimary
+                                                                } else {
+                                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                                },
+                                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                                                            )
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1001,6 +1053,14 @@ internal fun DuplicateCleanupDialog(
                                 }
                             }
                         }
+                    }
+                    FastSideScrollbar(
+                        state = listState,
+                        totalCount = visibleGroups.size,
+                        minItemCount = 4,
+                        bottomPadding = 12.dp,
+                        modifier = Modifier.align(Alignment.CenterEnd),
+                    )
                     }
                 }
             }
@@ -1042,8 +1102,9 @@ internal fun DuplicateCleanupDialog(
                                 text = "清理 ${removableIds.size} 项精确重复",
                                 enabled = removableIds.isNotEmpty() && !cleanupState.running,
                                 onClick = {
-                                    val requests = exactGroups.mapIndexedNotNull { idx, g ->
-                                        val keep = keepByGroup[groups.indexOf(g)] ?: g.items.first().id
+                                    val requests = exactGroups.mapNotNull { g ->
+                                        val key = g.items.firstOrNull()?.id ?: return@mapNotNull null
+                                        val keep = keepByGroupKey[key] ?: g.items.first().id
                                         val removeIds = g.items.map { it.id }.filter { it != keep }
                                         if (removeIds.isEmpty()) {
                                             null
@@ -1071,6 +1132,13 @@ internal fun DuplicateCleanupDialog(
                             }
                         }
                     }
+                    FastSideScrollbar(
+                        state = listState,
+                        totalCount = visibleGroups.size,
+                        minItemCount = 4,
+                        bottomPadding = 12.dp,
+                        modifier = Modifier.align(Alignment.CenterEnd),
+                    )
                 }
             }
         }

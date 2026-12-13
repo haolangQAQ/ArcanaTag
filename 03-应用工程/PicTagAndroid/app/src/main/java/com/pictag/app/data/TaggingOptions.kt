@@ -195,8 +195,8 @@ enum class PerformanceTier(val key: String, val label: String, val tierGb: Int) 
      * 文案由产品给定，**逐字对齐**：不再暴露内存档位、双模型调用比例这类内部口径，
      * 而是直接说清「这一档用哪个模型组合」。
      *
-     * 注意：展示名与**底层加载的模型文件**解耦——低档仍加载 `arcana_matto_v2_1_q8.onnx`，
-     * 中档仍加载 `student_v3_2_2_fortuna_q8.onnx`，只是面向用户统一叫 Lite / 标准版，
+     * 注意：展示名与**底层加载的模型文件**解耦——低档仍加载 `Arcana-Matto-Lite-v2.1-384-Q8.onnx`，
+     * 中档仍加载 `Arcana-Matto-v1-448-Q8.onnx`，只是面向用户统一叫 Lite / 标准版，
      * 避免「低档显示 v2.1、中档显示 v1」这种反直觉的版本号。
      */
     fun description(): String = when (this) {

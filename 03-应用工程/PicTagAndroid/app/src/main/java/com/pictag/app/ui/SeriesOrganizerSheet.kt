@@ -94,6 +94,7 @@ internal fun SeriesOrganizerSheet(
     var batchCreating by remember { mutableStateOf(false) }
     var refreshNonce by remember { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(true) }
+    var scanProgress by remember { mutableStateOf(com.pictag.app.data.MediaRepository.SeriesScanProgress(0f, "正在准备扫描…")) }
     val listState = rememberLazyListState()
     var candidates by remember { mutableStateOf<List<SeriesClusterCandidate>>(emptyList()) }
     var filterKind by remember { mutableStateOf<SeriesClusterKind?>(null) }
@@ -105,7 +106,12 @@ internal fun SeriesOrganizerSheet(
 
     LaunchedEffect(refreshNonce, ignoredSignatures) {
         loading = true
-        val raw = viewModel.scanSeriesClusters(ignoredSignatures, forceRefresh = refreshNonce > 0)
+        scanProgress = com.pictag.app.data.MediaRepository.SeriesScanProgress(0.05f, "正在加载图库文件…")
+        val raw = viewModel.scanSeriesClusters(
+            ignoredSignatures = ignoredSignatures,
+            forceRefresh = refreshNonce > 0,
+            onProgress = { scanProgress = it },
+        )
         val ordered = if (focusMediaId != null) {
             val hit = raw.filter { c -> c.items.any { it.id == focusMediaId } }
             val rest = raw.filterNot { c -> c.items.any { it.id == focusMediaId } }
@@ -247,16 +253,32 @@ internal fun SeriesOrganizerSheet(
             }
 
             if (loading) {
+                val pct = (scanProgress.fraction.coerceIn(0f, 1f) * 100f).toInt()
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(220.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        CircularProgressIndicator()
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 24.dp),
+                    ) {
+                        androidx.compose.material3.LinearProgressIndicator(
+                            progress = { scanProgress.fraction.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(0.78f),
+                        )
                         Spacer(Modifier.height(10.dp))
-                        Text("正在离线扫描文件名、感知哈希与连续套图…", style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            text = if (scanProgress.total > 0) {
+                                "${scanProgress.stage.ifBlank { "正在离线扫描…" }} ($pct% · ${scanProgress.done}/${scanProgress.total})"
+                            } else {
+                                "${scanProgress.stage.ifBlank { "正在离线扫描文件名、感知哈希与连续套图…" }} ($pct%)"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                        )
                     }
                 }
             } else if (visibleCandidates.isEmpty()) {

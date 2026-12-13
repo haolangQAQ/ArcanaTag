@@ -1,9 +1,33 @@
 # 图库整理 Android（PicTag）
 
-当前源码：`versionName 1.3.1` / `versionCode 132`（`compileSdk 35` / `minSdk 29` / `targetSdk 35`，仅 `arm64-v8a`，Room **v15**，视觉主干 `student_v3_2_2_q8`）
+当前源码：`versionName 1.4.5` / `versionCode 145`（`compileSdk 35` / `minSdk 29` / `targetSdk 35`，仅 `arm64-v8a`，Room **v15**，视觉主干 `Arcana-Matto`：`Arcana-Matto-v1-448-Q8.onnx` / `Arcana-Matto-Lite-v2.1-384-Q8.onnx`）
 
-> 版本号策略：v1.3.1 为 **P9 修复落地 + OCR 链路改造**版本，`versionCode 131 → 132`。
-> 签名沿用 debug 证书（与 1.2.9 正式包同一 SHA-256：`ea902a88…7f7f`），可直接覆盖安装，Room 迁移链与加密图库数据不受影响。
+> 源码仓库：https://github.com/haolangQAQ/PicTag
+> 签名沿用 debug 证书（可覆盖安装，Room 迁移链与加密图库数据不受影响）。
+
+## v1.4.5 更新重点（单图重译、免责声明与安全说明、GitHub Star 入口）
+
+- **单图重新翻译**：大图查看器新增「重新翻译」按钮，清除当前图片翻译缓存并强制重译，不受旧缓存污染。
+- **首次启动免责声明**：新增全屏 `FirstLaunchDisclaimerScreen`，用户需向下滑动完整阅读免责声明至底部后才可点击「我同意并进入」；点击「我不同意（退出）」或返回键直接退出应用。
+- **安全审查说明与 GitHub 入口**：设置页翻译区与「关于与帮助」补充安全审查、商业 API 账号风控说明与免责声明，并加入个人 GitHub 项目链接（`https://github.com/haolangQAQ/PicTag`）。
+
+## v1.4.4 更新重点（查重防误判与侧边快速滑块）
+
+- **查重误判根治**：过滤全黑/低方差退化感知哈希（`PerceptualHash.isDegenerateHash`），`MediaRepository.scanAllDuplicateGroups` 结合 `blockHash` 与 `dinov2Vec` 严格校验，避免不同图片被误判为重复。
+- **全库像素哈希回填与分组拆分**：新增 `backfillAllPixelHashes` 后台回填（排除 `UNSUPPORTED` 状态），并将查重弹窗拆分为「精确重复 / 视觉近似」双标签页，加入 `FastSideScrollbar` 侧边快速滑块。
+
+## v1.4.3 更新重点（DeepSeek / MiniMax 预设、Key 保险箱与余额查询）
+
+- **在线视觉预设扩展**：新增 **DeepSeek（`deepseek-flash`）** 与 **MiniMax（`MiniMax-M3.1-Flash` / `MiniMax-M4`）** 官方预设，支持按厂商独立保存 API Key（切换模型无需重新生成 Key）与余额查询（`queryBalance`）。
+- **密集文本与英文翻译增强**：优化小而密集文本的 VLM 与离线 OCR 识别、英文漏翻重试与安全拒答拦截，并在设置页新增「清除翻译缓存」按钮。
+
+## v1.4.2 更新重点（离线翻译修复与在线视觉 API 连通性测试）
+
+- **离线翻译链路修复**：修复 Qwen3 `<think>` 正则误清空译文、长句原样回显日文、OCR 孤立气泡丢字、零填充裁剪与空缓存污染问题；增加 OpenAI 兼容视觉 API 多厂商预设与连通性测试（`testConnection`）。
+
+## v1.4.0–v1.4.1 更新重点（Comic Bubble + Baberu OCR + 内置 Qwen3 GGUF）
+
+- **漫画 OCR 与翻译升级**：引入 **Comic Text & Bubble Detector**（`comic_bubble_det_int8.onnx`）+ **Baberu OCR**（`baberu_ocr/*`），并将 **Qwen3 Manga Translate**（0.6B GGUF）内置打包进 APK。
 
 ## v1.3.1 五大问题落地（3D 开关合并、OCR 链路、翻译提示、合规补录）
 
@@ -156,11 +180,14 @@
 > 现在统一只覆盖堆参数，编码沿用 `gradle.properties` 的 UTF-8。原因与排查过程见 `docs/测试与环境说明.md`。
 
 ```bash
-export JAVA_HOME="C:/Users/chx27/WorkBuddy AI/2026-12-10-20-03-25/tools/jdk/jdk-17.0.21.1+2"
-GRADLE="C:/Users/chx27/WorkBuddy AI/2026-12-10-20-03-25/tools/gradle/gradle-8.10.2/bin/gradle"
+export JAVA_HOME="<JDK_17_PATH>"
+GRADLE="<GRADLE_8_10_2_PATH>"
 JVMARGS="-Xmx6g -XX:MaxMetaspaceSize=1g"
 
-# 单元测试（332 例）
+# Kotlin 编译检查
+"$GRADLE" compileDebugUnitTestKotlin --no-daemon
+
+# 单元测试
 "$GRADLE" testDebugUnitTest \
   -Pandroid.overridePathCheck=true \
   -Dorg.gradle.jvmargs="$JVMARGS"
@@ -174,4 +201,4 @@ JVMARGS="-Xmx6g -XX:MaxMetaspaceSize=1g"
 - 产物：`app/build/outputs/apk/debug/app-debug.apk`、`app/build/outputs/apk/release/app-release.apk`（仅 `arm64-v8a`）。
 - Release 目前仍用 `signingConfigs.debug` 签名（与历史正式包同一证书，可覆盖安装）；换正式 keystore 属发布轮事项。
 - 真机验收见 `docs/真机验收清单.md`；**不要**在没有明确授权时运行 `connectedDebugAndroidTest`（会触碰真机用户数据）。
-- 自 v1.0.4 起为纯单机零联网架构，不包含 Wi-Fi 同步服务或网络权限。
+- 默认全离线运行；仅当用户在设置页主动开启并配置第三方在线视觉 API（如 DeepSeek、MiniMax、阿里云百炼、硅基流动、Gemini、OpenAI 或本地 Ollama / LM Studio）时，才会在看图翻译时向用户指定的接口发起请求。

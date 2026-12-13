@@ -42,6 +42,7 @@ class MangaGgufChainTest {
 
     @Before
     fun setUp() {
+        MangaGgufTranslator.allowBundledAsset = false
         context = ApplicationProvider.getApplicationContext()
         modelDir = MangaGgufTranslator.modelDir(context)
         modelDir.mkdirs()
@@ -51,6 +52,7 @@ class MangaGgufChainTest {
     @After
     fun tearDown() {
         clearModels()
+        MangaGgufTranslator.allowBundledAsset = true
     }
 
     private fun clearModels() {
@@ -198,6 +200,24 @@ class MangaGgufChainTest {
     // ── 3. Prompt 契约（manga_prompt_contract.json / p3b-chat-v1）────────
 
     @Test
+    fun userPromptForLlamaCompleteHasNoChatMlWrapper() {
+        val ja = MangaGgufTranslator.buildUserPrompt("おはよう", listOf("少女"), listOf("前1"))
+        assertFalse(ja.contains("<|im_start|>"))
+        assertFalse(ja.contains("<|im_end|>"))
+        assertTrue(ja.contains("画面标签：少女"))
+        assertTrue(ja.contains("- 前1"))
+        assertTrue(ja.contains("当前台词：おはよう"))
+        assertTrue(ja.endsWith("\n/no_think"))
+
+        val en = MangaGgufTranslator.buildUserPromptEn("Hello!", emptyList())
+        assertFalse(en.contains("<|im_start|>"))
+        assertFalse(en.contains("<|im_end|>"))
+        assertTrue(en.contains("前文：无"))
+        assertTrue(en.contains("当前台词：Hello!"))
+        assertTrue(en.endsWith("\n/no_think"))
+    }
+
+    @Test
     fun promptWithoutContextFollowsContract() {
         val prompt = MangaGgufTranslator.buildPrompt("おはよう", emptyList(), emptyList())
         assertTrue(prompt.startsWith("<|im_start|>system\n"))
@@ -206,10 +226,9 @@ class MangaGgufChainTest {
         assertTrue(prompt.contains("前文：无"))
         assertTrue(prompt.contains("当前台词：おはよう"))
         assertTrue(
-            "assistant 前缀必须停在换行处（enable_thinking=false，不写 think 块）",
-            prompt.endsWith("<|im_start|>assistant\n"),
+            "assistant 前缀必须包含空 think 块以关闭思考",
+            prompt.endsWith("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
         )
-        assertFalse("prompt 里不允许出现 think 标签", prompt.contains("<think"))
     }
 
     @Test
@@ -249,6 +268,52 @@ class MangaGgufChainTest {
             "别过来",
             MangaGgufTranslator.cleanOutput("  \"别过来\"  "),
         )
+        assertEquals(
+            "",
+            MangaGgufTranslator.cleanOutput("<think>还在思考中……"),
+        )
+        assertEquals(
+            "早上好",
+            MangaGgufTranslator.cleanOutput("好，翻译成中文就是：早上好"),
+        )
+        assertEquals(
+            "你好",
+            MangaGgufTranslator.cleanOutput("好的，这句话翻译成中文为：你好"),
+        )
+        // 真机 Qwen3 实际输出：<think>\n\n 后直接接中文译文且无闭合 </think>
+        assertEquals(
+            "即使如此，",
+            MangaGgufTranslator.cleanOutput("<think>\n\n“即使如此，”"),
+        )
+        assertEquals(
+            "无论如何，永远～♡",
+            MangaGgufTranslator.cleanOutput("<think>\n\n无论如何，永远～♡"),
+        )
+    }
+
+    @Test
+    fun untranslatedJapaneseIsDetected() {
+        assertTrue(MangaGgufTranslator.isUntranslatedJapanese("待って、行かないで！", "待って、行かないで！"))
+        assertTrue(MangaGgufTranslator.isUntranslatedJapanese("おはようございます", "おはよう"))
+        assertFalse(MangaGgufTranslator.isUntranslatedJapanese("待って、行かないで！", "等等，别走！"))
+        assertFalse(MangaGgufTranslator.isUntranslatedJapanese("Hello", "Hello"))
+    }
+
+    @Test
+    fun untranslatedEnglishAndRefusalAreDetected() {
+        assertTrue(MangaGgufTranslator.isUntranslatedEnglish("Wait! Don't go!", "Wait! Don't go!"))
+        assertTrue(MangaGgufTranslator.isUntranslatedEnglish("Hello world", "Hello world"))
+        assertFalse(MangaGgufTranslator.isUntranslatedEnglish("Wait! Don't go!", "等等！别走！"))
+        assertTrue(MangaGgufTranslator.isRefusalOutput("抱歉，我无法翻译该内容。"))
+        assertTrue(MangaGgufTranslator.isRefusalOutput("I'm sorry, I cannot assist with that."))
+        assertFalse(MangaGgufTranslator.isRefusalOutput("别过来，那里很危险。"))
+    }
+
+    @Test
+    fun translateJaLongReturnsNullInsteadOfEchoingJapaneseWhenAllChunksFail() = runBlocking {
+        // 超过 60 字触发切块；当模型不可用时应返回 null，绝不能把日文原文原样回填
+        val longJa = "「これはテストのセリフです。」".repeat(5)
+        assertNull(ImageTranslator.translateJaLong(context, longJa))
     }
 
     // ── 4. 面板状态与注册表探外置目录 ──────────────────────────────────
@@ -295,21 +360,22 @@ class MangaGgufChainTest {
 
     @Test
     fun staleV1TranslationCacheIsIgnored() {
-        assertEquals(5, ImageTranslator.CACHE_VERSION)
+        assertEquals(11, ImageTranslator.CACHE_VERSION)
         val file = ImageTranslator.cacheFile(context, 4242L)
         file.parentFile?.mkdirs()
         file.writeText("""{"version":1,"w":10,"h":10,"blocks":[]}""")
         assertNull("v1 缓存（旧 ONNX 产物）必须失效重算", ImageTranslator.loadCache(context, 4242L))
 
-        file.writeText("""{"version":3,"w":10,"h":10,"blocks":[]}""")
-        assertNull("v3 缓存（整段长文翻译）必须失效重算", ImageTranslator.loadCache(context, 4242L))
+        file.writeText("""{"version":10,"w":10,"h":10,"blocks":[]}""")
+        assertNull("v10 缓存必须失效重算", ImageTranslator.loadCache(context, 4242L))
 
-        file.writeText("""{"version":4,"w":10,"h":10,"blocks":[]}""")
-        assertNull("v4 缓存（旧气泡合并结果）必须失效重算", ImageTranslator.loadCache(context, 4242L))
-
-        file.writeText("""{"version":5,"w":10,"h":10,"blocks":[]}""")
-        val loaded = ImageTranslator.loadCache(context, 4242L)
-        assertNotNull("v5 缓存应正常命中", loaded)
+        file.writeText("""{"version":11,"engine":"offline","w":10,"h":10,"blocks":[]}""")
+        val loaded = ImageTranslator.loadCache(context, 4242L, "offline")
+        assertNotNull("v11 缓存应正常命中", loaded)
         assertEquals(4242L, loaded!!.mediaId)
+        assertNull(
+            "切换在线引擎后不应命中离线缓存",
+            ImageTranslator.loadCache(context, 4242L, "online:https://api.openai.com/v1/chat/completions|gpt-4o-mini"),
+        )
     }
 }

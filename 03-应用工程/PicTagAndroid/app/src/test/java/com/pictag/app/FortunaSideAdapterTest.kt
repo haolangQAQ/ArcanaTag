@@ -57,7 +57,7 @@ class FortunaSideAdapterTest {
     fun backboneAssetStaysFirstSoEnginePathResolutionKeepsWorking() {
         val engine = AiEngineRegistry.byId(AiEngineRegistry.ID_FORTUNA_V1)!!
         // AutoTagger.wdAssetPath 用 assets.firstOrNull() 当主干路径，顺序不能反。
-        assertEquals("models/student_v3_2_2_fortuna_q8.onnx", engine.assets.first().assetPath)
+        assertEquals("models/Arcana-Matto-v1-448-Q8.onnx", engine.assets.first().assetPath)
         assertEquals(AiEngineRegistry.FORTUNA_SIDE_ADAPTER_FILE, engine.assets[1].assetPath.substringAfterLast('/'))
         assertEquals(
             "侧挂适配器资产必须可从注册表按文件名取回",
@@ -195,7 +195,7 @@ class FortunaSideAdapterTest {
 
     @Test
     fun backboneContractExposesTapsUnderGraphNames() {
-        val backbone = contract.getJSONObject("student_v3_2_2_fortuna_q8.onnx")
+        val backbone = contract.getJSONObject("Arcana-Matto-v1-448-Q8.onnx")
         val outputs = backbone.getJSONObject("outputs")
         // 主干输出名是图节点名，Kotlin 侧必须按 graph_name 映射到侧挂适配器的 s2/s3/s4/pooled。
         assertEquals(

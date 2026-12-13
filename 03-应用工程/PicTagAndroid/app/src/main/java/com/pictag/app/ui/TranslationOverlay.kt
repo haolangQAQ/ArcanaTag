@@ -10,9 +10,13 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -261,6 +265,49 @@ internal fun TranslationBlockCard(
                 }) { Text(if (copied) "已复制" else "复制") }
                 TextButton(onClick = onDismiss) { Text("关闭") }
             }
+        }
+    }
+}
+
+/** 翻译进度浮窗卡片（与导入进度卡片风格一致）。 */
+@Composable
+internal fun TranslationProgressHudCard(
+    progress: com.pictag.app.data.ImageTranslator.TranslationProgress,
+    modifier: Modifier = Modifier,
+) {
+    val pct = (progress.fraction.coerceIn(0f, 1f) * 100f).toInt()
+    Card(
+        modifier = modifier.widthIn(max = 280.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f),
+        ),
+        elevation = CardDefaults.cardElevation(defaultElevation = 6.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = progress.stage.ifBlank { "正在翻译…" },
+                    style = MaterialTheme.typography.labelMedium,
+                )
+                Text(
+                    text = if (progress.total > 0) "$pct% · ${progress.done}/${progress.total}" else "$pct%",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            LinearProgressIndicator(
+                progress = { progress.fraction.coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
     }
 }

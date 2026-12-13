@@ -62,6 +62,7 @@ import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Visibility
@@ -95,8 +96,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -145,6 +149,7 @@ import com.pictag.app.ui.theme.PicTagType
 import com.pictag.app.ui.theme.spectralTextBrush
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.round
@@ -212,6 +217,7 @@ internal fun SettingsScreen(
     gridQuickFavorite: Boolean = false,
     onAutoStackAlbumsInGalleryChange: (Boolean) -> Unit = {},
     onGridQuickFavoriteChange: (Boolean) -> Unit = {},
+    onTranslateApiChange: (Boolean, String, String, String) -> Unit = { _, _, _, _ -> },
 ) {
     val context = LocalContext.current
     val settingsRepo = remember(context) { SettingsRepository(context) }
@@ -271,6 +277,7 @@ internal fun SettingsScreen(
     var showEmptyTrashDialog by remember { mutableStateOf(false) }
     var activeSlimSheet by remember { mutableStateOf<SlimTaskKind?>(null) }
     var showDiagnosticLog by remember { mutableStateOf(false) }
+    var showFullDisclaimer by remember { mutableStateOf(false) }
     var depthCacheCleared by remember { mutableStateOf(0L) }
 
     val vaultExportLauncher = rememberLauncherForActivityResult(
@@ -390,87 +397,6 @@ internal fun SettingsScreen(
                         checked = gridQuickFavorite,
                         onCheckedChange = onGridQuickFavoriteChange,
                     )
-                    Text(
-                        "画廊布局",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 10.dp, bottom = 6.dp),
-                    )
-                    AntigravitySegmentedTrack(
-                        options = listOf(
-                            "staggered" to "瀑布流",
-                            "grid" to "方格",
-                            "list" to "列表",
-                        ),
-                        selected = settings.layout,
-                        onSelect = onLayoutChange,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    AnimatedVisibility(visible = settings.layout == "grid" || settings.layout == "staggered") {
-                        Column {
-                            Text(
-                                "每行栏数",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(top = 12.dp, bottom = 6.dp),
-                            )
-                            AntigravitySegmentedTrack(
-                                options = listOf(
-                                    2 to "2 栏",
-                                    3 to "3 栏",
-                                    4 to "4 栏",
-                                ),
-                                selected = settings.gridColumns,
-                                onSelect = onGridColumnsChange,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                    }
-                    Text(
-                        "默认排序",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 12.dp, bottom = 6.dp),
-                    )
-                    AntigravitySegmentedTrack(
-                        options = listOf(
-                            "time" to "时间",
-                            "name" to "名称",
-                            "tagged" to "打标",
-                            "aesthetic" to "画质",
-                            "shuffle" to "随机",
-                        ),
-                        selected = settings.sortBy,
-                        onSelect = { selected ->
-                            when (selected) {
-                                "shuffle" -> {
-                                    onSortChange("shuffle", false)
-                                    onReshuffle()
-                                }
-                                "aesthetic" -> onSortChange("aesthetic", false)
-                                "tagged" -> onSortChange("tagged", false)
-                                else -> onSortChange(selected, settings.sortAsc)
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    AnimatedVisibility(
-                        visible = settings.sortBy != "shuffle" &&
-                            settings.sortBy != "aesthetic" &&
-                            settings.sortBy != "tagged",
-                    ) {
-                        AntigravitySegmentedTrack(
-                            options = listOf(
-                                false to "最新优先",
-                                true to "最早优先",
-                            ),
-                            selected = settings.sortAsc,
-                            onSelect = { onSortChange(settings.sortBy, it) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 8.dp),
-                        )
-                    }
                     Text(
                         "视频默认声音",
                         style = MaterialTheme.typography.labelLarge,
@@ -1227,15 +1153,482 @@ internal fun SettingsScreen(
                 }
             }
 
+            item(key = "translate_api") {
+                var apiEnabled by remember(settings.translateApiEnabled) { mutableStateOf(settings.translateApiEnabled) }
+                var apiBaseUrl by remember(settings.translateApiBaseUrl) { mutableStateOf(settings.translateApiBaseUrl) }
+                var apiKey by remember(settings.translateApiKey) { mutableStateOf(settings.translateApiKey) }
+                var apiModel by remember(settings.translateApiModel) { mutableStateOf(settings.translateApiModel) }
+                var showApiKey by remember { mutableStateOf(false) }
+                var testingConnection by remember { mutableStateOf(false) }
+                var testResult by remember { mutableStateOf<com.pictag.app.data.ConnectionTestResult?>(null) }
+                var queryingBalance by remember { mutableStateOf(false) }
+                var balanceResult by remember { mutableStateOf<com.pictag.app.data.BalanceResult?>(null) }
+                var translateCacheBytes by remember {
+                    mutableStateOf(com.pictag.app.data.ImageTranslator.cacheSize(context))
+                }
+                val draftKeysByUrl = remember {
+                    androidx.compose.runtime.mutableStateMapOf<String, String>()
+                }
+                LaunchedEffect(settings.translateApiSavedKeys) {
+                    settings.translateApiSavedKeys.forEach { (k, v) ->
+                        if (k !in draftKeysByUrl) draftKeysByUrl[k] = v
+                    }
+                }
+                val apiScope = rememberCoroutineScope()
+                val matchedPreset = remember(apiBaseUrl) {
+                    val norm = com.pictag.app.data.OnlineVlmTranslator.normalizeBaseUrl(apiBaseUrl)
+                    com.pictag.app.data.OnlineVlmTranslator.PRESETS.firstOrNull {
+                        norm.isNotEmpty() && it.baseUrl.equals(norm, ignoreCase = true)
+                    }
+                }
+
+                CollapsibleSettingsCard(
+                    icon = Icons.Default.AutoAwesome,
+                    title = "在线视觉翻译 API（可选）",
+                    summary = if (settings.translateApiEnabled && settings.translateApiModel.isNotBlank()) {
+                        "已开启 · ${settings.translateApiModel}"
+                    } else {
+                        "已关闭 · 默认纯离线"
+                    },
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            "开启后将完全由在线视觉模型直接识图并翻译（DeepSeek 请选 deepseek-flash，MiniMax 请选 MiniMax-M3.1-Flash / M4）。各厂商 API Key 会按接口地址自动分别保存在本机，切换模型/厂商时自动回填，无需重复去官网生成。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            lineHeight = 18.sp,
+                        )
+                        SettingsSwitchRow(
+                            title = "启用在线视觉翻译 API",
+                            subtitle = "仅在看图页点击翻译时请求所填接口",
+                            checked = apiEnabled,
+                            onCheckedChange = {
+                                apiEnabled = it
+                                onTranslateApiChange(
+                                    it,
+                                    com.pictag.app.data.OnlineVlmTranslator.normalizeBaseUrl(apiBaseUrl),
+                                    apiKey,
+                                    apiModel,
+                                )
+                            },
+                        )
+
+                        Text(
+                            "快捷选择厂商（支持视觉识图）",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        com.pictag.app.data.OnlineVlmRegion.entries.forEach { region ->
+                            val presets = com.pictag.app.data.OnlineVlmTranslator.PRESETS.filter { it.region == region }
+                            if (presets.isNotEmpty()) {
+                                Text(
+                                    region.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    presets.forEach { preset ->
+                                        val selected = matchedPreset?.id == preset.id
+                                        val hasSavedKey = (draftKeysByUrl[preset.baseUrl]
+                                            ?: settings.translateApiSavedKeys[preset.baseUrl])?.isNotBlank() == true
+                                        FilterChip(
+                                            selected = selected,
+                                            onClick = {
+                                                val prevNorm = com.pictag.app.data.OnlineVlmTranslator.normalizeBaseUrl(apiBaseUrl)
+                                                if (prevNorm.isNotBlank() && apiKey.isNotBlank()) {
+                                                    draftKeysByUrl[prevNorm] = apiKey.trim()
+                                                }
+                                                apiBaseUrl = preset.baseUrl
+                                                apiModel = preset.defaultModel
+                                                apiKey = draftKeysByUrl[preset.baseUrl]
+                                                    ?: settings.translateApiSavedKeys[preset.baseUrl]
+                                                    ?: ""
+                                                testResult = null
+                                                balanceResult = null
+                                            },
+                                            label = {
+                                                Text(
+                                                    if (hasSavedKey) "${preset.name} · 已存" else preset.name,
+                                                    fontSize = 12.sp,
+                                                )
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        matchedPreset?.note?.takeIf { it.isNotBlank() }?.let { note ->
+                            Text(
+                                note,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+
+                        OutlinedTextField(
+                            value = apiBaseUrl,
+                            onValueChange = {
+                                apiBaseUrl = it
+                                testResult = null
+                                balanceResult = null
+                            },
+                            label = { Text("接口地址 (Base URL)") },
+                            placeholder = { Text("例如 https://api.deepseek.com/v1") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = apiKey,
+                            onValueChange = {
+                                apiKey = it
+                                val norm = com.pictag.app.data.OnlineVlmTranslator.normalizeBaseUrl(apiBaseUrl)
+                                if (norm.isNotBlank()) {
+                                    draftKeysByUrl[norm] = it.trim()
+                                }
+                                testResult = null
+                                balanceResult = null
+                            },
+                            label = {
+                                Text(
+                                    if (matchedPreset?.requiresApiKey == false ||
+                                        com.pictag.app.data.OnlineVlmTranslator.isLocalBaseUrl(apiBaseUrl)
+                                    ) {
+                                        "API Key（本机服务可留空）"
+                                    } else {
+                                        "API Key"
+                                    },
+                                )
+                            },
+                            placeholder = { Text("sk-...") },
+                            singleLine = true,
+                            visualTransformation = if (showApiKey) {
+                                VisualTransformation.None
+                            } else {
+                                PasswordVisualTransformation()
+                            },
+                            trailingIcon = {
+                                TextButton(onClick = { showApiKey = !showApiKey }) {
+                                    Text(if (showApiKey) "隐藏" else "显示", fontSize = 12.sp)
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = apiModel,
+                            onValueChange = {
+                                apiModel = it
+                                testResult = null
+                            },
+                            label = { Text("模型名称") },
+                            placeholder = { Text("例如 deepseek-flash / MiniMax-M3.1-Flash") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        matchedPreset?.suggestedModels?.takeIf { it.size > 1 }?.let { models ->
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                models.forEach { m ->
+                                    FilterChip(
+                                        selected = apiModel.trim() == m,
+                                        onClick = {
+                                            apiModel = m
+                                            testResult = null
+                                        },
+                                        label = { Text(m, fontSize = 11.sp) },
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    if (testingConnection) return@OutlinedButton
+                                    val normalized = com.pictag.app.data.OnlineVlmTranslator.normalizeBaseUrl(apiBaseUrl)
+                                    if (normalized.isNotBlank()) apiBaseUrl = normalized
+                                    testingConnection = true
+                                    testResult = null
+                                    apiScope.launch {
+                                        val cfg = com.pictag.app.data.OnlineVlmConfig(
+                                            enabled = true,
+                                            baseUrl = normalized,
+                                            apiKey = apiKey.trim(),
+                                            model = apiModel.trim(),
+                                        )
+                                        val res = com.pictag.app.data.OnlineVlmTranslator.testConnection(cfg)
+                                        testResult = res
+                                        testingConnection = false
+                                        if (res.success) {
+                                            queryingBalance = true
+                                            balanceResult = com.pictag.app.data.OnlineVlmTranslator.queryBalance(cfg)
+                                            queryingBalance = false
+                                        }
+                                    }
+                                },
+                                enabled = !testingConnection,
+                                shape = CircleShape,
+                                modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                            ) {
+                                if (testingConnection) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("测试中…", maxLines = 1)
+                                } else {
+                                    Text("测试连通性", maxLines = 1)
+                                }
+                            }
+                            Button(
+                                onClick = {
+                                    val normalized = com.pictag.app.data.OnlineVlmTranslator.normalizeBaseUrl(apiBaseUrl)
+                                    apiBaseUrl = normalized
+                                    if (normalized.isNotBlank() && apiKey.isNotBlank()) {
+                                        draftKeysByUrl[normalized] = apiKey.trim()
+                                    }
+                                    onTranslateApiChange(apiEnabled, normalized, apiKey, apiModel)
+                                    Toast.makeText(context, "已保存翻译 API 配置", Toast.LENGTH_SHORT).show()
+                                },
+                                shape = CircleShape,
+                                modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                            ) {
+                                Text("保存配置", maxLines = 1)
+                            }
+                        }
+
+                        testResult?.let { res ->
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(PicTagTokens.radiusSmall),
+                                color = if (res.success) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                                } else {
+                                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f)
+                                },
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = res.message,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (res.success) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onErrorContainer
+                                        },
+                                    )
+                                    if (res.detail.isNotBlank()) {
+                                        Text(
+                                            text = res.detail,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (res.success) {
+                                                MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                                            } else {
+                                                MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f)
+                                            },
+                                            maxLines = 3,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // ── 余额查询与显示 ──
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(PicTagTokens.radiusSmall),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = when {
+                                            queryingBalance -> "正在查询账户余额…"
+                                            balanceResult != null -> balanceResult!!.summary
+                                            else -> "账户余额：点击右侧查询（支持 DeepSeek / 硅基流动 / Kimi / OpenRouter）"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = if (balanceResult?.success == true) FontWeight.Medium else FontWeight.Normal,
+                                        color = when {
+                                            balanceResult?.success == true -> MaterialTheme.colorScheme.primary
+                                            balanceResult != null && balanceResult!!.supported && !balanceResult!!.success ->
+                                                MaterialTheme.colorScheme.error
+                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                    )
+                                    balanceResult?.detail?.takeIf { it.isNotBlank() }?.let { d ->
+                                        Text(
+                                            text = d,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                TextButton(
+                                    enabled = !queryingBalance,
+                                    onClick = {
+                                        val normalized = com.pictag.app.data.OnlineVlmTranslator.normalizeBaseUrl(apiBaseUrl)
+                                        if (normalized.isNotBlank()) apiBaseUrl = normalized
+                                        queryingBalance = true
+                                        apiScope.launch {
+                                            balanceResult = com.pictag.app.data.OnlineVlmTranslator.queryBalance(
+                                                com.pictag.app.data.OnlineVlmConfig(
+                                                    enabled = true,
+                                                    baseUrl = normalized,
+                                                    apiKey = apiKey.trim(),
+                                                    model = apiModel.trim(),
+                                                ),
+                                            )
+                                            queryingBalance = false
+                                        }
+                                    },
+                                ) {
+                                    Text(if (queryingBalance) "查询中" else "查余额", fontSize = 12.sp)
+                                }
+                            }
+                        }
+
+                        // ── 已保存的 API Key 列表（换模型/换厂商无需重新生成）──
+                        if (settings.translateApiSavedKeys.isNotEmpty()) {
+                            Text(
+                                "已保存的 API Key（点击可快速切换）",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                settings.translateApiSavedKeys.forEach { (savedUrl, savedKey) ->
+                                    val presetMatch = com.pictag.app.data.OnlineVlmTranslator.PRESETS.firstOrNull {
+                                        it.baseUrl.equals(savedUrl, ignoreCase = true)
+                                    }
+                                    val masked = if (savedKey.length <= 10) {
+                                        "••••"
+                                    } else {
+                                        "${savedKey.take(5)}••••${savedKey.takeLast(4)}"
+                                    }
+                                    Surface(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(PicTagTokens.radiusSmall),
+                                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = presetMatch?.name ?: savedUrl.removePrefix("https://").removePrefix("http://"),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    fontWeight = FontWeight.Medium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Text(
+                                                    text = masked,
+                                                    style = PicTagType.monoNumber.copy(fontSize = 11.sp),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                            TextButton(
+                                                onClick = {
+                                                    apiBaseUrl = savedUrl
+                                                    apiKey = savedKey
+                                                    if (presetMatch != null) {
+                                                        apiModel = presetMatch.defaultModel
+                                                    }
+                                                    draftKeysByUrl[savedUrl] = savedKey
+                                                    testResult = null
+                                                    balanceResult = null
+                                                },
+                                            ) {
+                                                Text("选用", fontSize = 12.sp)
+                                            }
+                                            TextButton(
+                                                onClick = {
+                                                    draftKeysByUrl.remove(savedUrl)
+                                                    apiScope.launch {
+                                                        settingsRepo.removeSavedTranslateApiKey(savedUrl)
+                                                    }
+                                                },
+                                            ) {
+                                                Text("删除", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ── 清除翻译缓存 ──
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "翻译缓存：${android.text.format.Formatter.formatShortFileSize(context, translateCacheBytes)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    "清除后下次查看图片将重新识别并翻译",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val freed = com.pictag.app.data.ImageTranslator.clearCache(context)
+                                    translateCacheBytes = com.pictag.app.data.ImageTranslator.cacheSize(context)
+                                    val freedText = android.text.format.Formatter.formatShortFileSize(context, freed)
+                                    Toast.makeText(context, "已清除翻译缓存（释放 $freedText）", Toast.LENGTH_SHORT).show()
+                                },
+                                shape = CircleShape,
+                            ) {
+                                Text("清除翻译缓存", fontSize = 12.sp)
+                            }
+                        }
+
+                        Text(
+                            text = AppLegalContent.TRANSLATE_SAFETY_NOTICE,
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 16.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                    }
+                }
+            }
+
             item(key = "about_help") {
                 CollapsibleSettingsCard(
                     icon = Icons.Default.Info,
                     title = "关于与帮助",
-                    summary = "v$APP_VERSION_LABEL · 纯离线零联网",
+                    summary = "v$APP_VERSION_LABEL · 默认纯离线",
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            "· 100% 本机离线运行，零联网权限，作品绝不上传或用于 AI 训练",
+                            "· 默认 100% 本机离线运行；仅在手动开启「在线视觉翻译 API」后，才会在点击翻译时请求你填写的接口",
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             fontSize = 13.sp,
                             lineHeight = 18.sp,
@@ -1297,9 +1690,84 @@ internal fun SettingsScreen(
                             Text("重新查看新手引导")
                         }
                     }
+
+                    // ── GitHub 开源项目与 Star 引导 ──
+                    Spacer(Modifier.height(12.dp))
+                    Surface(
+                        onClick = {
+                            val opened = runCatching {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(AppLegalContent.GITHUB_URL))
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                )
+                                true
+                            }.getOrDefault(false)
+                            if (!opened) {
+                                val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+                                clipboard?.setPrimaryClip(
+                                    android.content.ClipData.newPlainText("github", AppLegalContent.GITHUB_URL),
+                                )
+                                Toast.makeText(context, "已复制 GitHub 项目链接", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        shape = RoundedCornerShape(PicTagTokens.radiusMedium),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Star,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = AppLegalContent.GITHUB_STAR_TITLE,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                )
+                                Text(
+                                    text = AppLegalContent.GITHUB_URL,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Default.ChevronRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                        }
+                    }
+
+                    // ── 免责声明 ──
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = AppLegalContent.ABOUT_DISCLAIMER,
+                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp, lineHeight = 17.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    TextButton(
+                        onClick = { showFullDisclaimer = true },
+                        modifier = Modifier.padding(top = 2.dp),
+                    ) {
+                        Text("查看完整免责声明", fontSize = 12.sp)
+                    }
                 }
             }
         }
+    }
+
+    if (showFullDisclaimer) {
+        FullDisclaimerReadonlyDialog(onDismiss = { showFullDisclaimer = false })
     }
 
     if (showExportVaultDialog) {

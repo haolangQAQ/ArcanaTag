@@ -71,14 +71,14 @@ class MediaQueryBuilderTest {
     }
 
     @Test
-    fun taggedSortIsAlwaysNewestTaggedFirst() {
-        val desc = MediaQueryBuilder.buildPagedQuery(MediaFilterState(sortBy = "tagged")).sql
+    fun taggedSortSupportsDescAndAscWithUntaggedLast() {
+        val desc = MediaQueryBuilder.buildPagedQuery(MediaFilterState(sortBy = "tagged", sortAsc = false)).sql
         assertTrue(desc.contains("ORDER BY m.taggedAt DESC, m.id DESC"))
-        // 升序在这里没有产品含义：即使 sortAsc=true 也必须保持「最新在前」
+
         val asc = MediaQueryBuilder.buildPagedQuery(
             MediaFilterState(sortBy = "tagged", sortAsc = true),
         ).sql
-        assertTrue(asc.contains("ORDER BY m.taggedAt DESC, m.id DESC"))
+        assertTrue(asc.contains("CASE WHEN m.taggedAt > 0 THEN 0 ELSE 1 END ASC, m.taggedAt ASC, m.id ASC"))
 
         // 持久化往返不能把它降级回 time
         val filter = MediaFilterState(sortBy = "tagged")

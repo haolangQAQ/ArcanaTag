@@ -39,6 +39,7 @@ class P8RealDeviceFixesTest {
 
     @Before
     fun setUp() {
+        MangaGgufTranslator.allowBundledAsset = false
         context = ApplicationProvider.getApplicationContext()
         MangaGgufTranslator.modelDir(context).listFiles()?.forEach { it.delete() }
     }
@@ -46,6 +47,7 @@ class P8RealDeviceFixesTest {
     @After
     fun tearDown() {
         MangaGgufTranslator.modelDir(context).listFiles()?.forEach { it.delete() }
+        MangaGgufTranslator.allowBundledAsset = true
     }
 
     // ── 1. 设置页：性能分级文案 + 档位绑定引擎 ─────────────────────────
@@ -98,7 +100,7 @@ class P8RealDeviceFixesTest {
     @Test
     fun offlineModelListIsVerbatim() {
         val rows = OfflineModelCatalog.rows
-        assertEquals("清单条数固定为 8", 8, rows.size)
+        assertEquals("清单条数固定为 9", 9, rows.size)
         val labels = rows.map { "${it.name} · ${it.detail} · ${it.license}" }
         assertEquals(
             listOf(
@@ -106,14 +108,15 @@ class P8RealDeviceFixesTest {
                 "Arcana-Matto Lite · 轻量快速视觉标签 · Apache-2.0",
                 "Arcana-Fortuna · 解耦视觉特征适配 · Apache-2.0",
                 "Arcana-Mago · 离线文本检索 · MIT / Apache-2.0",
-                "PP-OCRv4 · 图像与漫画文字识别 · Apache-2.0",
+                "Comic Text & Bubble Detector · 漫画气泡与文字区域检测 · Apache-2.0",
+                "Baberu OCR · 离线日/英/中漫画文字识别 · Apache-2.0",
                 "Marqo NSFW · 本地内容分级辅助 · Apache-2.0",
                 "Depth Anything V2 Small · 3D 景深视差估计 · Apache-2.0",
-                "Qwen3 Manga Translate · 离线漫画日译中 · MIT",
+                "Qwen3 Manga Translate · 离线漫画翻译（内置） · Apache-2.0 / MIT",
             ),
             labels,
         )
-        // 只有漫画翻译是外置模型
+        // 只有漫画翻译走内置/外置 GGUF
         assertEquals(listOf("Qwen3 Manga Translate"), rows.filter { it.external }.map { it.name })
     }
 
@@ -122,7 +125,7 @@ class P8RealDeviceFixesTest {
         val row = OfflineModelCatalog.rows.last()
         val missing = OfflineModelCatalog.label(context, row)
         assertEquals(
-            "Qwen3 Manga Translate · 离线漫画日译中（外置 · 未安装） · MIT",
+            "Qwen3 Manga Translate · 离线漫画翻译（内置）（外置 · 未安装） · Apache-2.0 / MIT",
             missing,
         )
 
@@ -131,7 +134,7 @@ class P8RealDeviceFixesTest {
         file.parentFile?.mkdirs()
         RandomAccessFile(file, "rw").use { it.setLength(120L * 1024 * 1024) }
         assertEquals(
-            "Qwen3 Manga Translate · 离线漫画日译中（外置 · 已就绪） · MIT",
+            "Qwen3 Manga Translate · 离线漫画翻译（内置）（外置 · 已就绪） · Apache-2.0 / MIT",
             OfflineModelCatalog.label(context, row),
         )
     }
@@ -200,7 +203,7 @@ class P8RealDeviceFixesTest {
 
     @Test
     fun translationCacheKeepsTextColor() {
-        assertEquals(5, ImageTranslator.CACHE_VERSION)
+        assertEquals(9, ImageTranslator.CACHE_VERSION)
         val blocks = listOf(
             com.pictag.app.data.TranslatedBlock(
                 left = 1, top = 2, right = 30, bottom = 40,

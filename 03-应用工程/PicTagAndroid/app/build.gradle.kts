@@ -14,9 +14,9 @@ android {
         applicationId = "com.pictag.app"
         minSdk = 29
         targetSdk = 35
-        // 1.3.1：3D 开关语义合并（默认静止）+ 翻译 OCR 链路（两级聚类/噪声清洗/manga-ocr 外置精修）
-        versionCode = 132
-        versionName = "1.3.1"
+        // 1.4.5：新增单图重新翻译按钮、首次启动完整免责声明、安全审查说明与 GitHub Star 入口
+        versionCode = 145
+        versionName = "1.4.5"
 
         ndk {
             // The tagging models and the user's device are 64-bit. Shipping
@@ -28,9 +28,10 @@ android {
     }
 
     androidResources {
-        // Store ONNX models uncompressed inside the APK so AutoTagger can memory-map
-        // them directly without extracting a duplicate ~203 MB copy into filesDir.
+        // Store ONNX & GGUF models uncompressed inside the APK so they can be memory-mapped
+        // or streamed directly without zlib decompression overhead.
         noCompress += "onnx"
+        noCompress += "gguf"
     }
 
     buildTypes {

@@ -74,6 +74,7 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.LocalOffer
 import androidx.compose.material.icons.filled.Photo
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.ViewInAr
@@ -193,6 +194,7 @@ internal fun ViewerOverlay(
     favoriteTags: Set<String>,
     viewModel: GalleryViewModel,
     onClose: () -> Unit,
+    translateApiConfig: com.pictag.app.data.OnlineVlmConfig = com.pictag.app.data.OnlineVlmConfig(),
     onToggleFavorite: (Long) -> Unit,
     onToggleR18: (Long) -> Unit,
     onToggleTag: (Long, String) -> Unit,
@@ -233,6 +235,12 @@ internal fun ViewerOverlay(
     // ── 第 6 批：离线图片翻译 ────────────────────────────────────────
     val translations = remember { mutableStateMapOf<Long, ImageTranslation>() }
     var translationBusyIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var translationCancellingIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var lastTranslateTapMs by remember { mutableLongStateOf(0L) }
+    val translationJobs = remember { mutableStateMapOf<Long, kotlinx.coroutines.Job>() }
+    var translationProgress by remember {
+        mutableStateOf<Pair<Long, ImageTranslator.TranslationProgress>?>(null)
+    }
     // GGUF 未安装的非阻塞提示：每张图只提示一次，不弹 Toast、不阻断翻译。
     var ggufHintIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var ggufHintVisibleId by remember { mutableStateOf<Long?>(null) }
@@ -741,6 +749,17 @@ internal fun ViewerOverlay(
             }
         }
 
+        val activeTrId = activeIds.getOrNull(pagerState.currentPage)
+        val activeTrProgress = translationProgress?.takeIf { it.first == activeTrId }?.second
+        if (activeTrProgress != null) {
+            TranslationProgressHudCard(
+                progress = activeTrProgress,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 84.dp, start = 20.dp, end = 20.dp),
+            )
+        }
+
         // ── 翻译：轻量引擎提示（GGUF 未安装，每张图一次，非阻塞） ────────
         AnimatedVisibility(
             visible = ggufHintVisibleId != null,
@@ -894,8 +913,68 @@ internal fun ViewerOverlay(
                                 val trId = trItem?.id
                                 val trOn = trId != null && translations.containsKey(trId)
                                 val trBusy = trId != null && translationBusyIds.contains(trId)
+                                val hasDiskCache = remember(trId, trOn, trBusy) {
+                                    trId != null && ImageTranslator.cacheFile(context, trId).exists()
+                                }
+                                fun launchTranslation(item: com.pictag.app.data.MediaItem, forceRefresh: Boolean) {
+                                    val id = item.id
+                                    if (id !in ggufHintIds) {
+                                        ggufHintIds = ggufHintIds + id
+                                        if (!MangaGgufTranslator.isInstalled(context)) {
+                                            ggufHintVisibleId = id
+                                        }
+                                    }
+                                    translationBusyIds = translationBusyIds + id
+                                    translationJobs[id] = viewerScope.launch {
+                                        try {
+                                            val bmp = viewModel.loadFullImage(item.entity, maxSize = 2048)
+                                            val result = if (bmp == null) {
+                                                null
+                                            } else {
+                                                ImageTranslator.translate(
+                                                    context = context,
+                                                    mediaId = id,
+                                                    bitmap = bmp,
+                                                    apiConfig = translateApiConfig,
+                                                    forceRefresh = forceRefresh,
+                                                    onProgress = { p ->
+                                                        translationProgress = id to p
+                                                    },
+                                                )
+                                            }
+                                            if (result == null || result.blocks.isEmpty()) {
+                                                val msg = when {
+                                                    result != null && result.detectedLines > 0 && !result.onlineError.isNullOrBlank() ->
+                                                        "在线接口失败（${result.onlineError}），离线翻译未出结果"
+                                                    result != null && result.detectedLines > 0 ->
+                                                        "已识别到文字但翻译失败，请查看诊断日志或检查 API 配置"
+                                                    else -> "未检测到英文或日文文字"
+                                                }
+                                                Toast.makeText(
+                                                    context,
+                                                    msg,
+                                                    Toast.LENGTH_SHORT,
+                                                ).show()
+                                            } else {
+                                                translations[id] = result
+                                            }
+                                        } catch (_: kotlinx.coroutines.CancellationException) {
+                                            // 用户主动取消翻译
+                                        } finally {
+                                            translationJobs.remove(id)
+                                            translationBusyIds = translationBusyIds - id
+                                            translationCancellingIds = translationCancellingIds - id
+                                            if (translationProgress?.first == id) {
+                                                translationProgress = null
+                                            }
+                                        }
+                                    }
+                                }
                                 IconButton(
                                     onClick = {
+                                        val nowMs = android.os.SystemClock.uptimeMillis()
+                                        if (nowMs - lastTranslateTapMs < 450L) return@IconButton
+                                        lastTranslateTapMs = nowMs
                                         val item = trItem ?: return@IconButton
                                         if (item.type == "video") {
                                             Toast.makeText(context, "视频暂不支持翻译", Toast.LENGTH_SHORT).show()
@@ -907,37 +986,20 @@ internal fun ViewerOverlay(
                                             Toast.makeText(context, "已关闭翻译", Toast.LENGTH_SHORT).show()
                                             return@IconButton
                                         }
-                                        // 外置 GGUF 未安装 → 只提示一次「当前在用轻量引擎」，
-                                        // 不弹 Toast、不阻断翻译（静默回落 ONNX Marian）。
-                                        if (id !in ggufHintIds) {
-                                            ggufHintIds = ggufHintIds + id
-                                            if (!MangaGgufTranslator.isInstalled(context)) {
-                                                ggufHintVisibleId = id
-                                            }
+                                        if (id in translationCancellingIds) {
+                                            Toast.makeText(context, "正在取消翻译，请稍候…", Toast.LENGTH_SHORT).show()
+                                            return@IconButton
                                         }
-                                        translationBusyIds = translationBusyIds + id
-                                        viewerScope.launch {
-                                            val bmp = viewModel.loadFullImage(item.entity, maxSize = 1280)
-                                            val result = if (bmp == null) {
-                                                null
-                                            } else {
-                                                ImageTranslator.translate(
-                                                    context = context,
-                                                    mediaId = id,
-                                                    bitmap = bmp,
-                                                )
+                                        if (translationJobs[id]?.isActive == true || id in translationBusyIds) {
+                                            translationCancellingIds = translationCancellingIds + id
+                                            translationJobs[id]?.cancel()
+                                            if (translationProgress?.first == id) {
+                                                translationProgress = null
                                             }
-                                            translationBusyIds = translationBusyIds - id
-                                            if (result == null || result.blocks.isEmpty()) {
-                                                Toast.makeText(
-                                                    context,
-                                                    "未检测到英文或日文文字",
-                                                    Toast.LENGTH_SHORT,
-                                                ).show()
-                                            } else {
-                                                translations[id] = result
-                                            }
+                                            Toast.makeText(context, "已取消翻译", Toast.LENGTH_SHORT).show()
+                                            return@IconButton
                                         }
+                                        launchTranslation(item, forceRefresh = false)
                                     },
                                 ) {
                                     Icon(
@@ -949,6 +1011,24 @@ internal fun ViewerOverlay(
                                             else -> Color.White.copy(alpha = 0.72f)
                                         },
                                     )
+                                }
+                                if (trItem != null && trItem.type != "video" && (trOn || hasDiskCache) && !trBusy) {
+                                    IconButton(
+                                        onClick = {
+                                            val nowMs = android.os.SystemClock.uptimeMillis()
+                                            if (nowMs - lastTranslateTapMs < 450L) return@IconButton
+                                            lastTranslateTapMs = nowMs
+                                            translations.remove(trItem.id)
+                                            Toast.makeText(context, "正在重新翻译当前图片…", Toast.LENGTH_SHORT).show()
+                                            launchTranslation(trItem, forceRefresh = true)
+                                        },
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Refresh,
+                                            contentDescription = "重新翻译当前图片",
+                                            tint = Color.White.copy(alpha = 0.85f),
+                                        )
+                                    }
                                 }
                                 // ── #9 「3D 空间」：真实深度图 + AGSL 分层视差 ──
                                 val spatialOn = spatialEnabledIds.contains(current.id)

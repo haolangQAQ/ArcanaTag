@@ -494,13 +494,13 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
      *
      * 任务挂在 ViewModel 上，弹层关闭或旋转都不会中断（WP4 7.6）。
      */
-    fun backfillPixelHashesForDuplicateScan(limit: Int = 400) {
+    fun backfillPixelHashesForDuplicateScan() {
         if (_decoyMode.value) return
         if (pixelHashJob?.isActive == true) return
         _pixelHashState.value = PixelHashBackfillState(running = true, message = "正在补充精确像素证据…")
         pixelHashJob = viewModelScope.launch(Dispatchers.IO) {
             try {
-                val written = repository.backfillPixelHashes(limit) { done, total ->
+                val written = repository.backfillAllPixelHashes { done, total ->
                     _pixelHashState.value = PixelHashBackfillState(
                         running = true,
                         done = done,
@@ -936,12 +936,30 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         _moveOriginalUris.value = emptyList()
     }
 
+    @Volatile
+    private var backfillJob: Job? = null
+
     fun togglePauseTagging() {
+        if (backfillJob?.isActive == true) {
+            val nextPaused = !repository.taggingPaused
+            repository.taggingPaused = nextPaused
+            _taggingState.value = _taggingState.value.copy(paused = nextPaused)
+            return
+        }
         TaggingRuntime.togglePause()
     }
 
     fun stopTaggingNow() {
         TaggingRuntime.stopNow()
+        if (backfillJob?.isActive == true) {
+            repository.taggingPaused = false
+            repository.taggingCancelled = true
+            _taggingState.value = _taggingState.value.copy(
+                paused = false,
+                stage = "正在停止补全搜图索引…",
+            )
+            backfillJob?.cancel()
+        }
     }
 
     /**
@@ -1564,18 +1582,19 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun backfillMissingAiFeatures(options: TaggingOptions = lastTaggingOptions) {
         // 与主打标共用进程级互斥锁，避免"补特征"和"打标"同时抢模型把内存打爆。
-        if (_decoyMode.value || !TaggingRuntime.mutex.tryLock()) return
-        viewModelScope.launch {
+        if (_decoyMode.value || TaggingSessionController.hasActiveSession() || !TaggingRuntime.mutex.tryLock()) return
+        backfillJob = viewModelScope.launch {
             try {
                 _taggingState.value = TransferUiState(
                     running = true,
-                    stage = "正在补全语义搜图与精细特征…",
+                    stage = "正在补全搜图索引…",
                     phase = "stage2",
-                    label = "正在补全语义搜图与精细特征…",
+                    label = "正在补全搜图索引…",
                 )
-                repository.backfillAiFeaturesIfNeeded(options) { progress ->
+                val summary = repository.backfillAiFeaturesIfNeeded(options) { progress ->
                     _taggingState.value = TransferUiState(
                         running = true,
+                        paused = repository.taggingPaused,
                         fraction = progress.fraction,
                         stage = progress.stage.ifBlank { "构建特征索引" },
                         phase = progress.phase,
@@ -1585,10 +1604,28 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                         label = progress.stage.ifBlank { progress.fileName },
                     )
                 }
+                _taggingState.value = when {
+                    summary.cancelled -> TransferUiState(
+                        running = false,
+                        paused = false,
+                        message = "已停止补全搜图索引",
+                    )
+                    summary.total == 0 -> TransferUiState(
+                        running = false,
+                        fraction = 1f,
+                        message = "搜图索引已全部就绪，无需补全",
+                    )
+                    else -> TransferUiState(
+                        running = false,
+                        fraction = 1f,
+                        message = "搜图索引已补全（${summary.processed}/${summary.total}）",
+                    )
+                }
+            } catch (_: CancellationException) {
                 _taggingState.value = TransferUiState(
                     running = false,
-                    fraction = 1f,
-                    message = "离线模型特征索引已更新完成",
+                    paused = false,
+                    message = "已停止补全搜图索引",
                 )
             } catch (e: Exception) {
                 _taggingState.value = TransferUiState(
@@ -1596,6 +1633,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                     message = "特征更新失败：${e.message ?: e.javaClass.simpleName}",
                 )
             } finally {
+                backfillJob = null
+                repository.taggingPaused = false
+                repository.taggingCancelled = false
                 TaggingRuntime.mutex.unlock()
             }
         }
@@ -1733,8 +1773,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     suspend fun scanSeriesClusters(
         ignoredSignatures: Set<String> = emptySet(),
         forceRefresh: Boolean = false,
+        onProgress: (MediaRepository.SeriesScanProgress) -> Unit = {},
     ): List<com.pictag.app.data.SeriesClusterCandidate> =
-        if (_decoyMode.value) emptyList() else repository.scanSeriesClusters(ignoredSignatures, forceRefresh)
+        if (_decoyMode.value) emptyList() else repository.scanSeriesClusters(ignoredSignatures, forceRefresh, onProgress)
 
     suspend fun findSeriesClusterForMedia(
         mediaId: Long,

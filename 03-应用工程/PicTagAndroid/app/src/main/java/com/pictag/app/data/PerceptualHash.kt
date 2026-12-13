@@ -144,6 +144,18 @@ object PerceptualHash {
     fun isValidDistance(distance: Int): Boolean = distance in 0..VALID_BITS
 
     /**
+     * 退化/低信息量哈希判定（纯白、纯黑、大片留白、透明 PNG 等）。
+     *
+     * 有效 63 位中置位数过少（<8）或过多（>55）时，不同图片极易发生低频碰撞，
+     * 不得用于「视觉近似」聚组。
+     */
+    fun isDegenerateHash(hash: Long): Boolean {
+        val valid = hash and 0x7FFF_FFFF_FFFF_FFFFL
+        val ones = java.lang.Long.bitCount(valid)
+        return ones < 8 || ones > 55
+    }
+
+    /**
      * Groups items with `(id, perceptualHash)` into connected clusters whose
      * pairwise distance is at most [maxDistance]. Singletons are excluded.
      */

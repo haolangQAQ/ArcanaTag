@@ -156,6 +156,7 @@ fun PicTagApp(
     onAutoStackAlbumsInGalleryChange: (Boolean) -> Unit = {},
     onAlbumStackDisabledChange: (Long, Boolean) -> Unit = { _, _ -> },
     onGridQuickFavoriteChange: (Boolean) -> Unit = {},
+    onTranslateApiChange: (Boolean, String, String, String) -> Unit = { _, _, _, _ -> },
 ) {
     val viewModel: GalleryViewModel = viewModel()
     LaunchedEffect(isDecoyMode) {
@@ -1054,6 +1055,7 @@ fun PicTagApp(
                                 gridQuickFavorite = settings.gridQuickFavorite,
                                 onAutoStackAlbumsInGalleryChange = onAutoStackAlbumsInGalleryChange,
                                 onGridQuickFavoriteChange = onGridQuickFavoriteChange,
+                                onTranslateApiChange = onTranslateApiChange,
                             )
                         }
                     }
@@ -1607,6 +1609,12 @@ fun PicTagApp(
                     externalOpenAlbumId = albumId
                     goToPage(2)
                 },
+                translateApiConfig = com.pictag.app.data.OnlineVlmConfig(
+                    enabled = settings.translateApiEnabled,
+                    baseUrl = settings.translateApiBaseUrl,
+                    apiKey = settings.translateApiKey,
+                    model = settings.translateApiModel,
+                ),
                 onOpenSeriesForMedia = { mediaId ->
                     seriesFocusMediaId = mediaId
                     showSeriesOrganizer = true
