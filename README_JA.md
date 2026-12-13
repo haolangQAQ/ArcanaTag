@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="./项目文档/assets/arcanatag-banner.png" width="720" alt="PicTag v1.0.0 Banner" />
+  <img src="./项目文档/assets/arcanatag-banner.png" width="720" alt="ArcanaTag v1.0.0 Banner" />
 </p>
 
 <p align="center">
@@ -14,26 +14,17 @@
 </p>
 
 > [!IMPORTANT]
-> **PicTag `v1.0.0` 正式版リリース！** 新しいアプリアイコン、統一された **Arcana** 蒸留モデル群、オフライン/オンライン漫画翻訳、高精度重複検出を備えています。APK と全蒸留モデルは [GitHub Releases v1.0.0](https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.0.0) からダウンロードできます。
+> **ArcanaTag `v1.0.0` 正式版リリース！** ローカル AI があなたの**画像・動画・GIF** に自動で高精度なタグを付与し、大量のコレクションから一瞬で目的の作品を見つけ出せます。APK と全蒸留モデルは [GitHub Releases v1.0.0](https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.0.0) からダウンロードできます。
+
+> [!TIP]
+> **🛡️ 学習利用ゼロの誓約：ユーザーの画像・動画・GIF を AI 学習に使用することは絶対にありません！**
+> デフォルトで **100% オフライン** で動作し、開発者サーバーへのアップロードや収集は一切行いません。すべてのデータは端末内で **AES-256-GCM + SQLCipher** により暗号化されます。
 
 ---
 
 ## ✨ 主な機能
 
-- **ローカル暗号化ギャラリー**：`AES-256-GCM` + `SQLCipher` による端末内暗号化、ゼロコピー外部インデックス（`LINK_EXTERNAL`）、偽装 PIN、`.ptvault` バックアップ対応。
-- **Arcana オフライン AI タグ付け・意味検索**：`Arcana-Matto` / `Matto Lite` / `Fortuna` / `Mago` による高速タグ付けと自然言語検索。
-- **漫画 OCR & 翻訳**：`Comic Text & Bubble Detector` + `Baberu OCR` + 内蔵 `Qwen3 Manga Translate`（0.6B GGUF / 1.7B オプション）、さらに DeepSeek / MiniMax などの OpenAI 互換 Vision API にも対応。
-- **3D 視差 & 重複画像整理**：`Depth Anything V2 Small` による 3D 空間表示、および完全一致・視覚的類似画像の分離クリーンアップ。
-
----
-
-## 🧠 Arcana 蒸留モデルファミリー
-
-| モデル | 役割 | ファイル名 | サイズ | 指標 |
-| :--- | :--- | :--- | ---: | :--- |
-| **Arcana-Matto** | モバイル主力視覚モデル (448×448) | `Arcana-Matto-v1-448-Q8.onnx` | 131.83 MB | F1 `0.6339` |
-| **Arcana-Matto Lite** | 軽量高速視覚モデル (384×384) | `Arcana-Matto-Lite-v2.1-384-Q8.onnx` | 30.70 MB | F1 `0.3036` |
-| **Arcana-Fortuna** | キャラクター・画風・構図分離アダプター | `Arcana-Fortuna-v1-Adapter-Q8.onnx` | 13.34 MB | 3×128-d |
-| **Arcana-Mago** | オフライン意味検索テキストタワー | `Arcana-Mago-v1-Q8.onnx` | 36.23 MB | Cos `0.9920` |
-| **Arcana-Mondo** | デスクトップ向け高精度視覚モデル (512×512) | `arcana_mondo_v2_q8.onnx` | 209.72 MB | F1 `0.5204` |
-| **Qwen3 Manga Translate** | オフライン漫画翻訳 (0.6B 内蔵 / 1.7B 外部) | `arcana_manga_qwen3_0.6b_q4_k_m.gguf` | 378 MB / 1.03 GB | `Q4_K_M` |
+- 🏷️ **画像・動画・GIF のローカル AI 自動タグ付け**：動画のスマートフレーム抽出と GIF 認識に対応し、22,000+ タグによる高速検索・論理フィルタ（`AND / OR / NOT`）を実現。
+- 🛡️ **ローカル暗号化ギャラリー**：`AES-256-GCM` + `SQLCipher`、ゼロコピー外部インデックス（`LINK_EXTERNAL`）、偽装 PIN、アプリアイコン偽装機能。
+- 💬 **漫画 OCR & 翻訳**：`Comic Text & Bubble Detector` + `Baberu OCR` + 内蔵 `Qwen3 Manga Translate`（0.6B GGUF）、さらに DeepSeek / MiniMax などの OpenAI 互換 Vision API にも対応。
+- 🧹 **重複・類似画像整理 & 3D 視差**：完全一致と視覚的類似を分離してクリーンアップ、`Depth Anything V2 Small` による 3D 空間表示も搭載。
