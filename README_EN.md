@@ -23,21 +23,21 @@
 </p>
 
 > [!IMPORTANT]
-> **ArcanaTag `v1.0.0` Official Release is out!** Built for anime collectors and creators: **local AI automatically tags your Images, Videos, and GIFs** with 22,000+ fine-grained tags so you can find anything in 1 second. Download the APK and all distilled weights from [GitHub Releases v1.0.0](https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.0.0).
+> **ArcanaTag `v1.0.0` Official Release**: Built for organizing **R18 illustrations, short manga, variations/diffs (差分), picture sets (套图), videos, GIFs, and loose images** on your phone — local auto-tagging, fast search, and strong privacy. Download the APK and all distilled weights from [GitHub Releases v1.0.0](https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.0.0).
 
 > [!TIP]
-> **🛡️ Strict Zero-Training Pledge: We NEVER use your gallery assets to train AI!**
-> ArcanaTag runs **100% offline on your device by default** with zero developer servers. Your images, videos, GIFs, tags, and keys are encrypted locally with **AES-256-GCM + SQLCipher** and never leave your phone unless you explicitly enable an external Vision API.
+> **Privacy & Data Pledge**: ArcanaTag runs **100% offline on your device by default** with zero developer servers. **We NEVER upload, collect, or use any asset in your gallery to train AI.**
 
 ---
 
-## ✨ Why ArcanaTag?
+## ✨ What Is It For?
 
-- 🏷️ **All-Media Local AI Auto-Tagging (Images, Videos & GIFs)**: Smart video frame sampling and GIF recognition with 22,000+ Danbooru & 8,800+ JTP tags, instant search by keyword/pinyin, and `AND / OR / NOT` boolean filters.
-- 🛡️ **Zero Data Collection & Encrypted Vault**: `AES-256-GCM` + `SQLCipher`, zero-copy external indexing (`LINK_EXTERNAL`), biometric unlock, decoy PIN, and one-tap launcher icon disguise.
-- 💬 **Offline Manga OCR & Dual-Mode Translation**: `Comic Text & Bubble Detector` + `Baberu OCR` + bundled `Qwen3 Manga Translate` (0.6B GGUF), plus optional OpenAI-compatible Vision APIs (DeepSeek, MiniMax, DashScope, SiliconFlow, Gemini, OpenAI, Ollama/LM Studio) with per-provider key vault, connectivity test, and balance check.
-- 🧹 **Exact & Visual-Near Deduplication**: Separates byte/pixel-identical duplicates from visual-near groups with fast side scrollbar.
-- ✨ **3D Depth Parallax**: On-demand monocular depth estimation via `Depth Anything V2 Small`.
+If you keep lots of **R18 art, short manga, variations/diffs, artist sets, GIFs, videos, and loose images** on your phone, leaving them in the system gallery is both awkward and hard to search. **ArcanaTag** keeps everything private and searchable in one place:
+
+- **Auto-Tag Images, Videos & GIFs**: Local AI tags art style, character traits, outfits, poses, and ratings (22k+ Danbooru & 8.8k+ JTP tags), with smart video frame sampling and GIF support.
+- **Private & Strictly Zero AI Training**: Local `AES-256-GCM + SQLCipher` vault, zero-copy `LINK_EXTERNAL` indexing, biometric lock, decoy PIN, and launcher icon disguise. No backend servers — **your gallery is never used to train AI**.
+- **One-Tap Manga Translation**: Built-in bubble detection + JA/EN/ZH OCR + offline translation, plus optional DeepSeek / MiniMax / DashScope / Ollama vision APIs.
+- **Sets, Diffs & Duplicate Cleanup**: Groups sets/variations and separates exact duplicates from similar diffs so you don't accidentally delete variations.
 
 ---
 
