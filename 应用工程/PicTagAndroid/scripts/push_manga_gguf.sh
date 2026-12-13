@@ -2,7 +2,7 @@
 # 一键推送 Qwen3 漫画翻译 GGUF 到 App 私有目录
 # 用法： bash scripts/push_manga_gguf.sh [0.6b|1.7b|both]
 set -euo pipefail
-SRC="${SRC:-C:/Users/chx27/Desktop/pictag/arcana_wave2_release/exports_wave2/arcana_manga_translate}"
+SRC="${SRC:-<MODEL_DIR>}"
 WHICH="${1:-0.6b}"
 PKG="com.pictag.app"
 DST="/sdcard/Android/data/$PKG/files/models"

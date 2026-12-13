@@ -8,7 +8,7 @@
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\ingest_from_downloads.ps1
-  powershell -ExecutionPolicy Bypass -File .\ingest_from_downloads.ps1 -Source "C:\Users\chx27\Downloads\exports.zip"
+  powershell -ExecutionPolicy Bypass -File .\ingest_from_downloads.ps1 -Source "<PATH_TO_EXPORTS_ZIP>"
 #>
 [CmdletBinding()]
 param(

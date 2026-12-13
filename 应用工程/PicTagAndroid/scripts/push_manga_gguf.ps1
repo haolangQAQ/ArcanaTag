@@ -1,8 +1,8 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 # 一键推送 Qwen3 漫画翻译 GGUF 到 App 私有目录（Android 11+ 无需 root）
 # 用法： powershell -ExecutionPolicy Bypass -File scripts\push_manga_gguf.ps1 [-Which 0.6b|1.7b|both]
 param(
-    [string]$Src = "C:\Users\chx27\Desktop\pictag\arcana_wave2_release\exports_wave2\arcana_manga_translate",
+    [string]$Src = "<MODEL_DIR>",
     [ValidateSet("0.6b", "1.7b", "both")][string]$Which = "0.6b",
     [string]$Pkg = "com.pictag.app"
 )

@@ -52,7 +52,7 @@ Write-Host ("      " + (& $Rclone version | Select-Object -First 1))
 if (-not $SkipAuth) {
     $list = & $Rclone listremotes 2>$null
     if ($list -notcontains "${Remote}:") {
-        Write-Host "[2/4] 授权 Google Drive (浏览器会自动打开, 登录 2776035031chx@gmail.com 并点允许)..." -ForegroundColor Cyan
+        Write-Host "[2/4] 授权 Google Drive (浏览器会自动打开, 登录 <你的 Google 账号> 并点允许)..." -ForegroundColor Cyan
         & $Rclone config create $Remote drive scope=drive --non-interactive
         if ($LASTEXITCODE -ne 0) { throw "rclone 授权失败" }
     } else {
