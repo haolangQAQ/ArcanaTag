@@ -8,9 +8,8 @@
 
 <p align="center">
   <a href="https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.0.0">📦 Download v1.0.0 APK</a> |
-  <a href="#-why-arcanatag">✨ Highlights</a> |
-  <a href="#-arcana-distilled-model-family">🧠 Arcana Models</a> |
-  <a href="./模型蒸馏/README.md">🔬 Distillation</a> |
+  <a href="#-arcanatag-features">✨ Features</a> |
+  <a href="https://github.com/haolangQAQ/Arcana-Models">🧠 Arcana-Models Repo</a> |
   <a href="./THIRD_PARTY_LICENSES.md">⚖️ Licenses</a> |
   <a href="https://github.com/haolangQAQ/ArcanaTag/issues">💬 Issues</a>
 </p>
@@ -23,18 +22,18 @@
 </p>
 
 > [!IMPORTANT]
-> **ArcanaTag `v1.0.0` Official Release**: Built for organizing **R18 illustrations, short manga, variations/diffs (差分), picture sets (套图), videos, GIFs, and loose images** on your phone — local auto-tagging, fast search, and strong privacy. Download the APK and all distilled weights from [GitHub Releases v1.0.0](https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.0.0).
+> **ArcanaTag `v1.0.0` Official Release (2026-12-14)**: Built for organizing **R18 illustrations, short manga, variations/diffs (差分), picture sets (套图), furry / kemono, niche fetish art, videos, GIFs, and loose images** on your phone — local auto-tagging, fast search, and strong privacy. Download the APK and all distilled weights from [GitHub Releases v1.0.0](https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.0.0).
 
 > [!TIP]
 > **Privacy & Data Pledge**: ArcanaTag runs **100% offline on your device by default** with zero developer servers. **We NEVER upload, collect, or use any asset in your gallery to train AI.**
 
 ---
 
-## ✨ What Is It For?
+## ✨ ArcanaTag Features
 
-If you keep lots of **R18 art, short manga, variations/diffs, artist sets, GIFs, videos, and loose images** on your phone, leaving them in the system gallery is both awkward and hard to search. **ArcanaTag** keeps everything private and searchable in one place:
+If you keep lots of **R18 art, short manga, variations/diffs, artist sets, furry / kemono, niche tags, GIFs, videos, and loose images** on your phone, leaving them in the system gallery is both awkward and hard to search. **ArcanaTag** keeps everything private and searchable in one place:
 
-- **Auto-Tag Images, Videos & GIFs**: Local AI tags art style, character traits, outfits, poses, and ratings (22k+ Danbooru & 8.8k+ JTP tags), with smart video frame sampling and GIF support.
+- **Auto-Tag Images, Videos & GIFs**: Local AI tags art style, character traits, outfits, poses, ratings, and **furry / kemono / niche tags** (22k+ Danbooru & 8.8k+ JTP-3 / e621 tags), with smart video frame sampling and GIF support.
 - **Private & Strictly Zero AI Training**: Local `AES-256-GCM + SQLCipher` vault, zero-copy `LINK_EXTERNAL` indexing, biometric lock, decoy PIN, and launcher icon disguise. No backend servers — **your gallery is never used to train AI**.
 - **One-Tap Manga Translation**: Built-in bubble detection + JA/EN/ZH OCR + offline translation, plus optional DeepSeek / MiniMax / DashScope / Ollama vision APIs.
 - **Sets, Diffs & Duplicate Cleanup**: Groups sets/variations and separates exact duplicates from similar diffs so you don't accidentally delete variations.
@@ -43,7 +42,7 @@ If you keep lots of **R18 art, short manga, variations/diffs, artist sets, GIFs,
 
 ## 🧠 Arcana Distilled Model Family
 
-All weights are distilled from **Apache-2.0 / MIT** teachers with zero GPL/AGPL dependencies. See [`模型蒸馏/`](./模型蒸馏/README.md) for full Model Cards and I/O contracts.
+All weights are distilled from **Apache-2.0 / MIT** teachers with zero GPL/AGPL dependencies. For detailed **student bases, teacher ensembles, and our full distillation experience pack**, visit **[haolangQAQ/Arcana-Models](https://github.com/haolangQAQ/Arcana-Models)**.
 
 | Model | Role | Filename | Size | Key Metric |
 | :--- | :--- | :--- | ---: | :--- |

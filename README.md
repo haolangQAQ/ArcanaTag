@@ -8,9 +8,8 @@
 
 <p align="center">
   <a href="https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.0.0">📦 下载 v1.0.0 APK</a> |
-  <a href="#-这软件是干嘛的">✨ 功能介绍</a> |
-  <a href="#-arcana-自研蒸馏模型家族">🧠 Arcana 蒸馏模型</a> |
-  <a href="./模型蒸馏/README.md">🔬 蒸馏方案与指标</a> |
+  <a href="#-arcanatag-的功能">✨ 功能介绍</a> |
+  <a href="https://github.com/haolangQAQ/Arcana-Models">🧠 模型与蒸馏经验仓</a> |
   <a href="./THIRD_PARTY_LICENSES.md">⚖️ 开源许可</a> |
   <a href="https://github.com/haolangQAQ/ArcanaTag/issues">💬 问题反馈</a>
 </p>
@@ -24,7 +23,7 @@
 </p>
 
 > [!IMPORTANT]
-> **ArcanaTag `v1.0.0` 正式版已发布**：专门用来收纳和整理手机里的 **R18 插画、短篇漫画、差分、套图、视频、GIF 和各种散图**——本地自动打 Tag、好找又防社死。APK 与全部 Arcana 蒸馏模型权重均在 [GitHub Releases v1.0.0](https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.0.0)。
+> **ArcanaTag `v1.0.0` 正式版已发布（2026-12-14）**：专门用来收纳和整理手机里的 **R18 插画、短篇漫画、差分、套图、furry / kemono / 兽人及各类小众 XP 散图、视频和 GIF**——本地自动打 Tag、好找又防社死。APK 与全部 Arcana 蒸馏模型权重均在 [GitHub Releases v1.0.0](https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.0.0)。
 
 > [!TIP]
 > **隐私与数据承诺**：ArcanaTag 默认纯离线在手机本地跑，没有开发者服务器，**坚决不会上传、收集或拿你图库里的任何素材去训练 AI**。代码全部开源，随时可查。
@@ -34,11 +33,11 @@
 
 ---
 
-## ✨ 这软件是干嘛的？
+## ✨ ArcanaTag 的功能
 
-平时在手机里存了一堆 **R18 插画、短篇漫画、画师差分、套图、动图 GIF、短视频和各种散图**，放系统相册里既容易社死，图多了想找其中某一张又得翻半天。**ArcanaTag** 就是为了解决这个痛点做的：
+平时在手机里存了一堆 **R18 插画、短篇漫画、画师差分、套图、furry / kemono / 兽人以及其他小众 XP 的散图、动图 GIF 和短视频**，放系统相册里既容易社死，图多了想找其中某一张又得翻半天。**ArcanaTag** 就是为了解决这个痛点做的：
 
-- **自动给图片 / 视频 / GIF 打标签**：导入后在本地自动识别画风、角色特征、服饰、动作、构图和分级（覆盖 22,000+ Danbooru 与 8,800+ JTP 中文标签），视频会自动抽帧、GIF 也能识别。打完标直接用中文、英文或拼音首字母搜图，也支持 `AND / OR / NOT` 组合筛选和自动动态合集。
+- **自动给图片 / 视频 / GIF 打标签**：导入后在本地自动识别画风、角色特征、服饰、动作、构图、分级，以及 **furry / kemono / 兽人等各类小众癖好与细分 XP 标签**（覆盖 22,000+ Danbooru 与 8,800+ JTP-3 / e621 中文标签），视频会自动抽帧、GIF 也能识别。打完标直接用中文、英文或拼音首字母搜图，也支持 `AND / OR / NOT` 组合筛选和自动动态合集。
 - **隐私藏得住，而且绝不拿你的图去练 AI**：图库和数据库都在本地通过 `AES-256-GCM + SQLCipher` 加密保存（支持原位零复制索引 `LINK_EXTERNAL`，不占双倍空间），带指纹解锁、伪装假密码和桌面图标伪装。没有后台服务器，**坚决不用用户图库里的任何素材训练 AI**。
 - **看生肉漫画能直接一键翻译**：内置气泡检测 + 日/英/中 OCR + 本地离线翻译，按原气泡底色直接把译文嵌在图上；如果追求更高质量，也可以自己在设置里填 DeepSeek、MiniMax、阿里云百炼、Ollama 等视觉 API（支持分开保存 Key、测连通性、查余额和单图重译）。
 - **套图、差分和重复图好整理**：自动归拢同一组套图与差分；查重严格区分「完全一模一样的重复图」和「只是构图相似的差分」，不会误删你的差分图，万张图库也能用侧边滑块快速翻页。
@@ -48,7 +47,7 @@
 
 ## 🔥 发布动态 (News)
 
-- **2026-12-13 · ArcanaTag `v1.0.0` 正式版发布**：
+- **2026-12-14 · ArcanaTag `v1.0.0` 正式版发布**：
   - 正式定名为 **ArcanaTag**，启用全新吊牌画作风格 App 图标（桌面自适应图标 + 通知栏纯白镂空小图标同步更新）。
   - 完整公开 **Arcana** 多教师蒸馏模型家族（Matto / Matto Lite / Fortuna / Mago / Mondo）与 **Qwen3 Manga Translate** GGUF 权重。
   - 新增首次启动滑动到底部才能同意的完整免责声明、单图重新翻译按钮、DeepSeek / MiniMax 官方视觉预设与 API Key 独立保存。
@@ -75,7 +74,9 @@ flowchart LR
 
 ## 🧠 Arcana 自研蒸馏模型家族
 
-全部模型均基于 **Apache-2.0 / MIT** 上游教师联合蒸馏并经过端侧 INT8/Q4 量化验证，详细架构、I/O 契约与评测指标见 [`模型蒸馏/`](./模型蒸馏/README.md)。
+全部模型均基于 **Apache-2.0 / MIT** 上游教师联合蒸馏并经过端侧 INT8/Q4 量化验证。
+
+> 👉 **独立模型与蒸馏经验仓库**：想了解每个模型的**学生基底、教师模型组合、训练踩坑复盘与完整蒸馏经验包**，请移步 **[haolangQAQ/Arcana-Models](https://github.com/haolangQAQ/Arcana-Models)**（本地简版文档见 [`模型蒸馏/`](./模型蒸馏/README.md)）。
 
 | 模型 | 定位与职责 | 端侧文件与体积 | 核心指标 |
 | :--- | :--- | :--- | :--- |
