@@ -433,3 +433,49 @@ def make_thumbnail_jpeg(im: Image.Image, max_side: int = 512, quality: int = 84)
     buf = io.BytesIO()
     thumb.save(buf, format="JPEG", quality=quality)
     return buf.getvalue()
+
+
+def compute_normalized_pixel_hash(im: Image.Image) -> str:
+    """Compute SHA-256 of EXIF-normalized RGB pixels (`WxH:` + RGB bytes) for exact pixel dedup."""
+    rgb = im.convert("RGB") if im.mode != "RGB" else im
+    w, h = rgb.size
+    h_obj = hashlib.sha256()
+    h_obj.update(f"{w}x{h}:".encode("ascii"))
+    h_obj.update(rgb.tobytes())
+    return h_obj.hexdigest()
+
+
+def is_degenerate_phash(phash_hex: str) -> bool:
+    """Return True when a 64-bit pHash is empty, constant, or has too few/many set bits."""
+    s = (phash_hex or "").strip().lower()
+    if len(s) != 16:
+        return True
+    try:
+        val = int(s, 16)
+    except ValueError:
+        return True
+    pop = val.bit_count()
+    return pop < 6 or pop > 58
+
+
+def compute_block_hash_b64(im: Image.Image) -> str:
+    """Base64-encoded 76-byte spatial block signature."""
+    import base64
+
+    return base64.b64encode(compute_block_signature(im)).decode("ascii")
+
+
+def block_hash_distance(b64_a: str, b64_b: str) -> float:
+    """Compute mean L1 distance over the 64-byte luma/color block portion of two block_hash strings."""
+    import base64
+
+    if not b64_a or not b64_b:
+        return 999.0
+    try:
+        raw_a = np.frombuffer(base64.b64decode(b64_a)[:64], dtype=np.uint8).astype(np.float32)
+        raw_b = np.frombuffer(base64.b64decode(b64_b)[:64], dtype=np.uint8).astype(np.float32)
+        if raw_a.size != 64 or raw_b.size != 64:
+            return 999.0
+        return float(np.mean(np.abs(raw_a - raw_b)))
+    except Exception:
+        return 999.0

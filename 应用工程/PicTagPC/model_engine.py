@@ -69,6 +69,11 @@ class EngineConfig:
     include_character_tags: bool = False
     vlm_endpoint: str = ""
     llama_server_path: str = ""
+    tier: str = "auto"             # auto | mondo | matto | matto_lite | matto_fortuna
+    enable_fortuna: bool = False
+    enable_marqo_nsfw: bool = True
+    suppressed_tags: set[str] | None = None
+    extra_model_dirs: list[str] | None = None
 
 
 @dataclass
@@ -105,6 +110,12 @@ class TaggedItemResult:
     vlm_used: bool = False
     models_used: list[str] = field(default_factory=list)
     raw_top_scores: list[tuple[str, float]] = field(default_factory=list)
+    pixel_hash: str = ""
+    emb_sem: list[float] | None = None
+    emb_vis: list[float] | None = None
+    char_emb: list[float] | None = None
+    engine_id: str = ""
+    nsfw_score: float = 0.0
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
@@ -450,12 +461,103 @@ class PicTagEngine:
         self._global_offset = global_offset
         self._global_total = global_total
         try:
-            return self._run_batch_inner(paths, cfg, on_progress, cancel_event, on_item)
+            return self._run_arcana_batch(paths, cfg, on_progress, cancel_event, on_item)
         finally:
             self._chunk_label = ""
             self._chunk_items = 0
             self._global_offset = 0
             self._global_total = None
+
+    def _run_arcana_batch(
+        self,
+        paths: list[Path],
+        cfg: EngineConfig,
+        on_progress: ProgressCallback | None,
+        cancel_event: threading.Event | None,
+        on_item: Callable[[Path, TaggedItemResult | None, str], None] | None,
+    ) -> list[TaggedItemResult]:
+        from .arcana_engine import ArcanaVisualEngine
+        from .media_utils import compute_normalized_pixel_hash
+
+        engine = ArcanaVisualEngine(mapper=self.mapper, extra_dirs=cfg.extra_model_dirs)
+        total = len(paths)
+        results: list[TaggedItemResult] = []
+        wd_thresh = 0.28 if cfg.sensitivity == "RICH" else (0.44 if cfg.sensitivity == "CONCISE" else 0.36)
+        jtp_thresh = 0.34 if cfg.sensitivity == "RICH" else (0.50 if cfg.sensitivity == "CONCISE" else 0.42)
+
+        for idx, p in enumerate(paths):
+            self._check_cancel(cancel_event)
+            self._report(on_progress, "Arcana 视觉打标", idx, total, p.name)
+            try:
+                dec = decode_media(p)
+                chash = sha256_file(p)
+                phash = compute_perceptual_hash(dec.rep_image)
+                px_hash = compute_normalized_pixel_hash(dec.rep_image)
+                thumb = make_thumbnail_jpeg(dec.rep_image)
+                b_sig = compute_block_signature(dec.rep_image)
+
+                views = list(dec.frames[:4])
+                if cfg.long_image_crops and dec.media_type == "image" and not dec.is_animated_gif:
+                    crops = extract_detail_crops(dec.rep_image)
+                    if crops:
+                        views.extend(crops[:3])
+
+                inf = engine.infer_images(
+                    views,
+                    tier=cfg.tier,
+                    wd_threshold=wd_thresh,
+                    jtp_threshold=jtp_thresh,
+                    enable_fortuna=cfg.enable_fortuna,
+                    enable_marqo_nsfw=cfg.enable_marqo_nsfw,
+                    suppressed_tags=cfg.suppressed_tags,
+                    file_name=p.name,
+                    is_animated_gif=dec.is_animated_gif,
+                    profile=cfg.profile,
+                    sensitivity=cfg.sensitivity,
+                    max_tags=cfg.max_tags,
+                )
+                tags = inf["tags"][: cfg.max_tags]
+                item_res = TaggedItemResult(
+                    file_path=p,
+                    display_name=p.name,
+                    media_type=dec.media_type,
+                    mime_type=dec.mime_type,
+                    size_bytes=p.stat().st_size,
+                    width=dec.width,
+                    height=dec.height,
+                    duration_ms=dec.duration_ms,
+                    is_animated_gif=dec.is_animated_gif,
+                    content_hash=chash,
+                    perceptual_hash=phash,
+                    thumb_jpeg=thumb,
+                    tags=tags,
+                    tag_confidences=inf["tag_scores"],
+                    borderline_tags=[],
+                    is_r18=bool(inf["is_r18"]),
+                    furry_context=any(t in ("兽人", "furry", "kemono", "福瑞") for t in tags),
+                    low_confidence=len(tags) < 2,
+                    aesthetic_score=float(inf["aesthetic_score"]),
+                    block_hash=b_sig,
+                    siglip_vec=encode_float16_vector(np.asarray(inf["emb_sem"], dtype=np.float32)),
+                    dinov2_vec=encode_float16_vector(np.asarray(inf["emb_vis"], dtype=np.float32)),
+                    models_used=[inf["engine_id"]],
+                    pixel_hash=px_hash,
+                    emb_sem=inf["emb_sem"],
+                    emb_vis=inf["emb_vis"],
+                    char_emb=inf["char_emb"],
+                    engine_id=inf["engine_id"],
+                    nsfw_score=float(inf["nsfw_score"]),
+                )
+                results.append(item_res)
+                if on_item is not None:
+                    on_item(p, item_res, "")
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                if on_item is not None:
+                    on_item(p, None, str(exc))
+        self._report(on_progress, "完成", total, total, "", log_msg=f"Arcana 打标完成：{len(results)}/{total}")
+        return results
 
     def _run_batch_inner(
         self,

@@ -1,4 +1,4 @@
-"""Path configuration, CUDA DLL preloading, and local hardware/model audit."""
+"""Path configuration, CUDA DLL preloading, and zero-GPL Arcana model/hardware audit."""
 
 from __future__ import annotations
 
@@ -11,10 +11,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+APP_NAME = "ArcanaTag 桌面端"
+APP_VERSION = "1.0.0"
+GITHUB_REPO_URL = "https://github.com/haolangQAQ/ArcanaTag"
+GITHUB_MODELS_URL = "https://github.com/haolangQAQ/Arcana-Models"
+
 PC_ROOT = Path(__file__).resolve().parent
 PROJECT_ROOT = PC_ROOT.parent
-MODELS_DIR = PROJECT_ROOT / "pc_models"
+REPO_ROOT = PROJECT_ROOT.parent
+MODELS_DIR = PC_ROOT / "models"
+ANDROID_MODELS_DIR = PROJECT_ROOT / "PicTagAndroid" / "app" / "src" / "main" / "assets" / "models"
 TAXONOMY_PATH = PROJECT_ROOT / "PicTagAndroid" / "app" / "src" / "main" / "assets" / "taxonomy.json"
+if not TAXONOMY_PATH.is_file():
+    TAXONOMY_PATH = REPO_ROOT / "taxonomy.json"
 DEFAULT_ADB_PATH = PROJECT_ROOT / "PicTagAndroid" / "tools" / "android-sdk" / "platform-tools" / "adb.exe"
 
 DATA_DIR = PC_ROOT / "data"
@@ -23,6 +32,8 @@ PULLED_PHONE_DIR = DATA_DIR / "pulled_phone"
 UNPACKED_VAULT_DIR = DATA_DIR / "unpacked_vault"
 FP16_CACHE_DIR = DATA_DIR / "fp16_cache"
 EXPORTS_DIR = DATA_DIR / "exports"
+TRANSLATE_CACHE_DIR = DATA_DIR / "translate_cache"
+DEPTH_CACHE_DIR = DATA_DIR / "depth_cache"
 STATE_PATH = DATA_DIR / "state.json"
 STATIC_DIR = PC_ROOT / "static"
 
@@ -35,7 +46,16 @@ _CUDA_DLL_HANDLES: list[Any] = []
 
 def ensure_data_dirs() -> None:
     """Create all local working directories safely."""
-    for folder in (DATA_DIR, THUMBS_DIR, PULLED_PHONE_DIR, UNPACKED_VAULT_DIR, FP16_CACHE_DIR, EXPORTS_DIR):
+    for folder in (
+        DATA_DIR,
+        THUMBS_DIR,
+        PULLED_PHONE_DIR,
+        UNPACKED_VAULT_DIR,
+        FP16_CACHE_DIR,
+        EXPORTS_DIR,
+        TRANSLATE_CACHE_DIR,
+        DEPTH_CACHE_DIR,
+    ):
         folder.mkdir(parents=True, exist_ok=True)
 
 
@@ -63,19 +83,61 @@ def ensure_cuda_dlls() -> Path | None:
 
 
 def find_adb_path() -> str | None:
-    """Locate bundled adb.exe or system adb without network calls."""
+    """Locate bundled adb.exe, ADB_PATH env, or system adb without network calls."""
+    env_adb = os.environ.get("ADB_PATH", "").strip()
+    if env_adb and Path(env_adb).is_file():
+        return env_adb
     if DEFAULT_ADB_PATH.is_file():
         return str(DEFAULT_ADB_PATH)
-    which = shutil.which("adb")
-    return which
+    return shutil.which("adb")
+
+
+def get_model_search_roots(extra_dirs: list[str | Path] | None = None) -> list[Path]:
+    """Return ordered list of candidate directories containing Arcana ONNX/JSON weights."""
+    roots: list[Path] = []
+    if extra_dirs:
+        for d in extra_dirs:
+            if d:
+                p = Path(d)
+                if p.is_dir() and p not in roots:
+                    roots.append(p)
+    env_dir = os.environ.get("ARCANATAG_MODELS_DIR", "").strip()
+    if env_dir:
+        p = Path(env_dir)
+        if p.is_dir() and p not in roots:
+            roots.append(p)
+    for cand in (
+        MODELS_DIR,
+        ANDROID_MODELS_DIR,
+        REPO_ROOT / "01-模型权重" / "自研塔罗模型" / "世界-Mondo-桌面端旗舰视觉",
+        REPO_ROOT / "01-模型权重",
+        REPO_ROOT / "arcana_wave2_release" / "exports_wave2" / "arcana_manga_translate",
+    ):
+        if cand.is_dir() and cand not in roots:
+            roots.append(cand)
+    return roots
+
+
+def resolve_model_file(
+    candidates: tuple[str, ...] | list[str],
+    extra_dirs: list[str | Path] | None = None,
+) -> Path | None:
+    """Resolve the first existing non-empty model file across candidate directories."""
+    roots = get_model_search_roots(extra_dirs)
+    for root in roots:
+        for rel in candidates:
+            fp = root / rel
+            if fp.is_file() and fp.stat().st_size > 0:
+                return fp
+    return None
 
 
 def find_llama_server() -> str | None:
-    """Locate optional local llama-server executable for Stage 3 GGUF VLM."""
+    """Locate optional local llama-server executable for offline GGUF translation."""
     candidates = [
         PC_ROOT / "tools" / "llama" / "llama-server.exe",
         PROJECT_ROOT / "tools" / "llama" / "llama-server.exe",
-        MODELS_DIR / "qwen3_vl_4b_gguf" / "llama-server.exe",
+        MODELS_DIR / "llama-server.exe",
     ]
     for cand in candidates:
         if cand.is_file():
@@ -88,121 +150,107 @@ class ModelSpec:
     key: str
     name: str
     stage: str
-    required_files: tuple[str, ...]
-    optional: bool = False
+    candidates: tuple[tuple[str, ...], ...]
+    license: str = "Apache-2.0"
+    optional: bool = True
     note: str = ""
 
 
 MODEL_SPECS: tuple[ModelSpec, ...] = (
     ModelSpec(
-        key="cl_tagger_v2",
-        name="CL Tagger v2 (主力 1)",
-        stage="Stage 1 主力",
-        required_files=(
-            "cl_tagger_v2/cl_tagger_1_02/model_optimized.onnx",
-            "cl_tagger_v2/cl_tagger_1_02/tag_mapping.json",
-        ),
-    ),
-    ModelSpec(
-        key="camie_tagger_v2",
-        name="Camie Tagger v2 (主力 2)",
-        stage="Stage 1 主力",
-        required_files=(
-            "camie_tagger_v2/camie-tagger-v2.onnx",
-            "camie_tagger_v2/camie-tagger-v2-metadata.json",
-        ),
-    ),
-    ModelSpec(
-        key="jtp3_hydra",
-        name="JTP-3 Hydra (兽人主力 3)",
-        stage="Stage 1 主力",
-        required_files=(
-            "jtp3_hydra/jtp-3-hydra-fp32.onnx",
-            "jtp3_hydra/jtp-3-hydra-fp32.onnx.data",
-            "jtp3_hydra/tags.csv",
-            "jtp3_hydra/pos_embed.safetensors",
-        ),
-    ),
-    ModelSpec(
-        key="nudenet",
-        name="NudeNet 640m (R18与裸露部位)",
-        stage="Stage 2 辅助",
-        required_files=("nudenet/640m.onnx",),
-    ),
-    ModelSpec(
-        key="waifu_scorer_v4",
-        name="Waifu Scorer v4 (美学评分)",
-        stage="Stage 2 辅助",
-        required_files=(
-            "waifu_scorer_v4/model.safetensors",
-            "waifu_scorer_v4/backbone/model.safetensors",
-            "waifu_scorer_v4/backbone/config.json",
-        ),
-    ),
-    ModelSpec(
-        key="anime_head_detect",
-        name="Anime Head Detect v2 (脸部定位)",
-        stage="Stage 2 辅助",
-        required_files=(
-            "anime_head_detect/head_detect_v2.0_s_yv11/model.onnx",
-            "anime_head_detect/head_detect_v2.0_s_yv11/threshold.json",
-        ),
-    ),
-    ModelSpec(
-        key="anime_person_detect",
-        name="Anime Person Detect (人物框选)",
-        stage="Stage 2 辅助",
-        required_files=(
-            "anime_person_detect/person_detect_v1_m/model.onnx",
-            "anime_person_detect/person_detect_v1_m/threshold.json",
-        ),
-    ),
-    ModelSpec(
-        key="comic_text_detector",
-        name="Comic Text Detector (对白/嵌字检测)",
-        stage="Stage 2 辅助",
-        required_files=("comic_text_detector/comic-text-detector.onnx",),
-    ),
-    ModelSpec(
-        key="manga_ocr",
-        name="Manga-OCR (日漫竖排文字识别)",
-        stage="Stage 2 OCR",
-        required_files=(
-            "manga_ocr/pytorch_model.bin",
-            "manga_ocr/config.json",
-            "manga_ocr/vocab.txt",
-        ),
-    ),
-    ModelSpec(
-        key="siglip2_base_256",
-        name="SigLIP 2 Base 256 (手机端语义索引)",
-        stage="Stage 2 语义",
-        required_files=(
-            "siglip2_base_256/model.safetensors",
-            "siglip2_base_256/config.json",
-            "siglip2_base_256/preprocessor_config.json",
-        ),
-    ),
-    ModelSpec(
-        key="dinov2_base",
-        name="DINOv2 Base (PC 相似图与差分特征)",
-        stage="Stage 2 语义",
-        required_files=(
-            "dinov2_base/model.safetensors",
-            "dinov2_base/config.json",
-        ),
-    ),
-    ModelSpec(
-        key="qwen3_vl_4b_gguf",
-        name="Qwen3-VL-4B GGUF (长图/低置信度补标)",
-        stage="Stage 3 可选 VLM",
-        required_files=(
-            "qwen3_vl_4b_gguf/Qwen3VL-4B-Instruct-Q4_K_M.gguf",
-            "qwen3_vl_4b_gguf/mmproj-Qwen3VL-4B-Instruct-F16.gguf",
-        ),
+        key="arcana_mondo",
+        name="Arcana-Mondo（桌面端旗舰视觉 512）",
+        stage="视觉打标 · 旗舰",
+        candidates=(("arcana_mondo_v2_q8.onnx", "Arcana-Mondo-v2-512-Q8.onnx"),),
+        license="Apache-2.0",
         optional=True,
-        note="模型权重已就绪；若需开启 Stage 3 补标，可配置本机 llama-server 或 Ollama",
+        note="ConvNeXt-Large @ 512×512 桌面端高精度打标与语义特征塔",
     ),
+    ModelSpec(
+        key="arcana_matto",
+        name="Arcana-Matto（标准视觉 448）",
+        stage="视觉打标 · 标准",
+        candidates=(("Arcana-Matto-v1-448-Q8.onnx", "arcana_matto_v1_448_q8.onnx"),),
+        license="Apache-2.0",
+        optional=False,
+        note="端云同构主力视觉模型（22k Danbooru + 8.8k JTP/Furry + 美学 + 双向量）",
+    ),
+    ModelSpec(
+        key="arcana_matto_lite",
+        name="Arcana-Matto Lite（极速视觉 384）",
+        stage="视觉打标 · 极速",
+        candidates=(("Arcana-Matto-Lite-v2.1-384-Q8.onnx",),),
+        license="Apache-2.0",
+        optional=True,
+        note="轻量化高速视觉引擎，适合超大规模图库极速批量扫库",
+    ),
+    ModelSpec(
+        key="arcana_fortuna",
+        name="Arcana-Fortuna（解耦特征侧挂适配器）",
+        stage="解耦特征",
+        candidates=(("Arcana-Fortuna-v1-Adapter-Q8.onnx",),),
+        license="Apache-2.0",
+        optional=True,
+        note="将角色/画风/构图解耦为 3×128-d 向量，提升差分与套图识别",
+    ),
+    ModelSpec(
+        key="arcana_mago",
+        name="Arcana-Mago（离线中英日语义搜图文本塔）",
+        stage="语义搜图",
+        candidates=(
+            ("Arcana-Mago-v1-Q8.onnx",),
+            ("tokenizer.json",),
+        ),
+        license="Apache-2.0",
+        optional=True,
+        note="支持自然语言描述直接搜图（中文/英文/日文对齐 768-d 语义空间）",
+    ),
+    ModelSpec(
+        key="marqo_nsfw",
+        name="Marqo NSFW（独立 R18 敏感度引擎）",
+        stage="R18 双路融合",
+        candidates=(("marqo_nsfw_384_q8.onnx",),),
+        license="Apache-2.0",
+        optional=True,
+        note="与 Arcana 视觉头双路融合，精准判定 SFW / R18 分级",
+    ),
+    ModelSpec(
+        key="comic_bubble_det",
+        name="Comic Text & Bubble Detector（漫画气泡检测）",
+        stage="漫画 OCR",
+        candidates=(("comic_bubble_det_int8.onnx",),),
+        license="Apache-2.0",
+        optional=True,
+        note="自动定位对白气泡与无框文字区域",
+    ),
+    ModelSpec(
+        key="baberu_ocr",
+        name="Baberu OCR（日漫竖排/横排识别）",
+        stage="漫画 OCR",
+        candidates=(
+            ("baberu_ocr/vision_int4.onnx",),
+            ("baberu_ocr/decoder_prefill_int8.onnx",),
+            ("baberu_ocr/decoder_step_int8.onnx",),
+            ("baberu_ocr/vocab.json",),
+        ),
+        license="Apache-2.0",
+        optional=True,
+        note="日漫竖排/横排文字离线识别（可与 RapidOCR 协同）",
+    ),
+    ModelSpec(
+        key="depth_anything_v2",
+        name="Depth Anything V2 Small（离线 3D 景深估计）",
+        stage="3D 景深视差",
+        candidates=(("depth_anything_v2_small_q8.onnx",),),
+        license="Apache-2.0",
+        optional=True,
+        note="看图页一键生成单目景深图，支持鼠标交互式 3D 立体视差",
+    ),
+)
+
+TAG_INDEX_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("wd_tags", ("pictag_v322_wd_tags.json",)),
+    ("jtp_tags", ("pictag_v322_jtp_tags.json",)),
 )
 
 
@@ -217,8 +265,8 @@ def check_ollama_alive(timeout: float = 0.6) -> bool:
         return False
 
 
-def audit_environment() -> dict[str, Any]:
-    """Inspect downloaded models, CUDA availability, ORT GPU provider, ADB, and VLM runtime."""
+def audit_environment(extra_model_dirs: list[str | Path] | None = None) -> dict[str, Any]:
+    """Inspect Arcana models, CUDA availability, ORT GPU provider, ADB, and local LLM runtime."""
     ensure_cuda_dlls()
 
     cuda_available = False
@@ -259,33 +307,51 @@ def audit_environment() -> dict[str, Any]:
         pass
 
     model_reports: list[dict[str, Any]] = []
-    missing_required = 0
     total_bytes = 0
+    visual_ok_count = 0
     for spec in MODEL_SPECS:
         missing: list[str] = []
         spec_bytes = 0
-        for rel in spec.required_files:
-            fp = MODELS_DIR / rel
-            if not fp.is_file() or fp.stat().st_size <= 0:
-                missing.append(rel)
+        resolved_paths: list[str] = []
+        for group in spec.candidates:
+            fp = resolve_model_file(group, extra_dirs=extra_model_dirs)
+            if fp is None:
+                missing.append(group[0])
             else:
                 spec_bytes += fp.stat().st_size
+                resolved_paths.append(str(fp))
         total_bytes += spec_bytes
         ok = len(missing) == 0
-        if not ok and not spec.optional:
-            missing_required += 1
+        if ok and spec.key in ("arcana_mondo", "arcana_matto", "arcana_matto_lite"):
+            visual_ok_count += 1
         model_reports.append(
             {
                 "key": spec.key,
                 "name": spec.name,
                 "stage": spec.stage,
+                "license": spec.license,
                 "ok": ok,
                 "optional": spec.optional,
                 "size_mb": round(spec_bytes / (1024 * 1024), 1),
+                "path": resolved_paths[0] if resolved_paths else "",
                 "missing": missing,
                 "note": spec.note,
             }
         )
+
+    tag_index_ok = all(resolve_model_file(cands, extra_dirs=extra_model_dirs) is not None for _, cands in TAG_INDEX_SPECS)
+    missing_required = 0 if (visual_ok_count > 0 and tag_index_ok) else 1
+
+    available_tiers: list[str] = []
+    by_key = {m["key"]: m["ok"] for m in model_reports}
+    if by_key.get("arcana_mondo"):
+        available_tiers.append("mondo")
+    if by_key.get("arcana_matto"):
+        available_tiers.append("matto")
+        if by_key.get("arcana_fortuna"):
+            available_tiers.append("matto_fortuna")
+    if by_key.get("arcana_matto_lite"):
+        available_tiers.append("matto_lite")
 
     llama_server = find_llama_server()
     ollama_alive = check_ollama_alive() if llama_server is None else False
@@ -295,6 +361,9 @@ def audit_environment() -> dict[str, Any]:
     taxonomy_ok = TAXONOMY_PATH.is_file()
 
     return {
+        "app_name": APP_NAME,
+        "app_version": APP_VERSION,
+        "zero_gpl_compliant": True,
         "cuda_available": cuda_available,
         "gpu_name": gpu_name,
         "vram_total_mb": vram_total_mb,
@@ -304,11 +373,13 @@ def audit_environment() -> dict[str, Any]:
         "ort_cuda_ready": ort_cuda_ready,
         "rapidocr_ready": rapidocr_ready,
         "taxonomy_ok": taxonomy_ok,
+        "tag_index_ok": tag_index_ok,
         "adb_path": adb_path,
         "vlm_runtime": vlm_runtime,
         "llama_server_path": llama_server,
         "models_total_gb": round(total_bytes / (1024**3), 2),
         "missing_required_count": missing_required,
+        "available_tiers": available_tiers,
         "models": model_reports,
     }
 

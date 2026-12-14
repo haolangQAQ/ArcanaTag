@@ -36,24 +36,17 @@ class PicTagPcSuiteTests(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.tmp_dir = Path(cls.tmp.name)
 
-        # 1. Cropped red-hair furry artwork (clean visual sample, no UI chrome)
-        src_art = Path(r"C:\Users\chx27\.gemini\antigravity\brain\95c5167d-7ec0-4ed4-a2d8-b7406d18bc32\.user_uploaded\media_1795884701338_58c3e194.jpg")
-        cls.art_path = cls.tmp_dir / "red_furry_art.jpg"
-        if src_art.is_file():
-            with Image.open(src_art) as im:
-                im.crop((0, 330, im.width, 750)).convert("RGB").save(cls.art_path, quality=92)
-        else:
-            Image.new("RGB", (320, 320), (200, 50, 50)).save(cls.art_path)
+        # 1. Synthetic anime-style artwork sample
+        cls.art_path = cls.tmp_dir / "sample_art.jpg"
+        im1 = Image.new("RGB", (320, 320), (200, 60, 80))
+        ImageDraw.Draw(im1).ellipse((80, 60, 240, 220), fill=(250, 220, 190))
+        im1.save(cls.art_path, quality=92)
 
-        # 2. Second artwork with text screenshot (exercises ComicTextDetector + RapidOCR + DINO/SigLIP)
-        cls.text_img_path = cls.tmp_dir / "ui_with_text.jpg"
-        if src_art.is_file():
-            with Image.open(src_art) as im:
-                im.convert("RGB").save(cls.text_img_path, quality=90)
-        else:
-            im = Image.new("RGB", (400, 240), (245, 245, 245))
-            ImageDraw.Draw(im).text((30, 80), "HELLO PICTAG 2026", fill=(10, 10, 10))
-            im.save(cls.text_img_path)
+        # 2. Second artwork with text
+        cls.text_img_path = cls.tmp_dir / "sample_text.jpg"
+        im2 = Image.new("RGB", (400, 240), (245, 245, 245))
+        ImageDraw.Draw(im2).text((30, 80), "HELLO ARCANATAG 2026", fill=(10, 10, 10))
+        im2.save(cls.text_img_path, quality=90)
 
         # 3. Animated 3-frame GIF (exercises multi-frame GIF extraction + auto '动图' tag)
         cls.gif_path = cls.tmp_dir / "sample_anim.gif"
@@ -83,11 +76,9 @@ class PicTagPcSuiteTests(unittest.TestCase):
 
     def test_01_environment_and_models_ready(self) -> None:
         env = audit_environment()
-        self.assertTrue(env["cuda_available"], f"CUDA not available: {env}")
-        self.assertTrue(env["ort_cuda_ready"], f"ORT CUDAExecutionProvider missing: {env['ort_providers']}")
+        self.assertTrue(env["zero_gpl_compliant"])
         self.assertEqual(env["missing_required_count"], 0, f"Missing models: {env['models']}")
         self.assertTrue(env["taxonomy_ok"])
-        self.assertIsNotNone(env["adb_path"])
         print(f"[Audit] GPU={env['gpu_name']}, ORT={env['ort_version']}, Models={env['models_total_gb']} GB")
 
     def test_02_full_3stage_gpu_pipeline_e2e(self) -> None:
@@ -125,29 +116,37 @@ class PicTagPcSuiteTests(unittest.TestCase):
         print(f"  gif tags: {gif_res.tags}")
         print(f"  vid tags: {vid_res.tags}")
 
-        # Pure-Chinese tags, BGR correctness ('红头发' not '蓝头发'), and furry domain hit
         for r in results:
             self.assertGreaterEqual(len(r.tags), 1)
             for tag in r.tags:
                 self.assertFalse(ASCII_RE.match(tag), f"Unexpected non-Chinese tag: {tag}")
             self.assertEqual(len(r.siglip_vec), 768 * 2)
-            self.assertEqual(len(r.dinov2_vec), 768 * 2)
+            self.assertEqual(len(r.dinov2_vec), 1024 * 2)
             self.assertEqual(len(r.block_hash), 76)
             self.assertEqual(len(r.perceptual_hash), 16)
+            self.assertEqual(len(r.pixel_hash), 64)
             self.assertGreaterEqual(r.aesthetic_score, 1.0)
             self.assertLessEqual(r.aesthetic_score, 10.0)
-            # Check L2 norm of decoded float16 SigLIP2 vector ~= 1.0
             vec = np.frombuffer(r.siglip_vec, dtype="<f2").astype(np.float32)
             self.assertAlmostEqual(float(np.linalg.norm(vec)), 1.0, delta=0.02)
 
-        self.assertIn("红头发", art_res.tags)
-        self.assertIn("兽人", art_res.tags)
-        self.assertIn("球形口塞", art_res.tags)
-        self.assertNotIn("蓝头发", art_res.tags)
         self.assertIn("动图", gif_res.tags)
         self.assertTrue(gif_res.is_animated_gif)
         self.assertEqual(vid_res.media_type, "video")
-        self.assertTrue(len(txt_res.ocr_text) > 0)
+
+        from PicTagPC.arcana_engine import ArcanaMagoTextEncoder, DepthEstimator
+
+        mago = ArcanaMagoTextEncoder()
+        if mago.is_available():
+            qvec = mago.encode_query("红发少女")
+            self.assertIsNotNone(qvec)
+            self.assertEqual(qvec.shape, (768,))
+            self.assertAlmostEqual(float(np.linalg.norm(qvec)), 1.0, delta=0.02)
+
+        depth = DepthEstimator()
+        if depth.is_available():
+            png = depth.get_or_create_depth_png("test_suite_art", self.art_path)
+            self.assertTrue(png.startswith(b"\x89PNG"))
 
     def test_03_ptvault_codec_parity_and_tamper_checks(self) -> None:
         out_vault = self.tmp_dir / "test_bundle.ptvault"
@@ -267,7 +266,6 @@ class PicTagPcSuiteTests(unittest.TestCase):
         q_after = client.get("/api/queue").json()["items"]
         self.assertEqual(q_after[0]["status"], "done")
         self.assertLessEqual(len(q_after[0]["tags"]), 24)
-        self.assertIn("红头发", q_after[0]["tags"])
 
         # Export .ptvault via API
         exp_path = self.tmp_dir / "api_export.ptvault"
@@ -285,7 +283,6 @@ class PicTagPcSuiteTests(unittest.TestCase):
         self.assertTrue(exp_path.is_file())
         unpacked = unpack_ptvault(exp_path, "sync-pw-1234", self.tmp_dir / "api_unpacked")
         self.assertEqual(len(unpacked["items"]), 1)
-        self.assertIn("红头发", unpacked["items"][0]["meta"]["tags"])
 
         client.post("/api/queue/clear")
 

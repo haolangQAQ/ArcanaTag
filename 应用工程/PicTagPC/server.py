@@ -130,6 +130,12 @@ class QueueItem:
     entry_key: str = ""
     thumb_path: Path | None = None
     error: str = ""
+    pixel_hash: str = ""
+    trashed_at: float | None = None
+    album_ids: list[str] = field(default_factory=list)
+    tagged_at: float = 0.0
+    nsfw_score: float = 0.0
+    engine_id: str = ""
 
     def to_storage(self) -> dict[str, Any]:
         data = asdict(self)
@@ -141,13 +147,17 @@ class QueueItem:
 
     @classmethod
     def from_storage(cls, data: dict[str, Any]) -> QueueItem:
+        from dataclasses import fields
+
         data["file_path"] = Path(data["file_path"])
         if data.get("thumb_path"):
             data["thumb_path"] = Path(data["thumb_path"])
         for key in ("block_hash", "siglip_vec", "dinov2_vec"):
             data[key] = base64.b64decode(data.get(key, ""))
         data.setdefault("manual_tags", data.get("tags", []))
-        return cls(**data)
+        valid = {f.name for f in fields(cls)}
+        filtered = {k: v for k, v in data.items() if k in valid}
+        return cls(**filtered)
 
     def to_api(self) -> dict[str, Any]:
         return {
@@ -180,6 +190,14 @@ class QueueItem:
             "low_confidence": self.low_confidence,
             "thumb_url": f"/api/thumb/{self.item_id}?v={int(self.thumb_path.stat().st_mtime) if self.thumb_path and self.thumb_path.is_file() else 0}",
             "error": self.error,
+            "pixel_hash": self.pixel_hash,
+            "trashed_at": self.trashed_at,
+            "album_ids": self.album_ids,
+            "tagged_at": self.tagged_at,
+            "nsfw_score": self.nsfw_score,
+            "engine_id": self.engine_id,
+            "perceptual_hash": self.perceptual_hash,
+            "content_hash": self.content_hash,
         }
 
 
@@ -1113,6 +1131,10 @@ def _launch_tagging_locked(targets: list[str]) -> None:
     STATE.current_name = ""
     STATE.vram_peak_mb = 0
     cfg = EngineConfig(**STATE.job_options)
+    saved_settings = STATE.store.load_meta("settings", {})
+    if isinstance(saved_settings, dict):
+        cfg.tier = str(saved_settings.get("performance_tier") or "auto")
+        cfg.suppressed_tags = set(saved_settings.get("suppressed_tags") or [])
     thread = threading.Thread(target=_tagging_worker, args=(targets, cfg), daemon=True)
     STATE.worker_thread = thread
     thread.start()
@@ -1371,3 +1393,8 @@ def api_sync_usb(req: SyncRequest) -> dict[str, Any]:
         "remote_path": remote_path,
         "size_bytes": out_file.stat().st_size,
     }
+
+
+from .v1_routes import attach_v1_routes, set_exit_handler  # noqa: E402
+
+attach_v1_routes(app, STATE)

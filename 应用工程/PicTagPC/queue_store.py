@@ -74,3 +74,17 @@ class QueueStore:
             if outcome is not None:
                 item_id, value = outcome
                 db.execute("UPDATE targets SET outcome = ? WHERE item_id = ?", (value, item_id))
+
+    def load_meta(self, key: str, default: Any = None) -> Any:
+        if not self.path.is_file():
+            return default
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT value FROM state WHERE key = ?", (key,)).fetchone()
+            return json.loads(row[0]) if row else default
+
+    def save_meta(self, key: str, value: Any) -> None:
+        with closing(self._connect()) as db, db:
+            db.execute(
+                "INSERT INTO state VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, json.dumps(value, ensure_ascii=False)),
+            )

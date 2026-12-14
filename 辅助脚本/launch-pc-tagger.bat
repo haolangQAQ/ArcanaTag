@@ -2,10 +2,13 @@
 chcp 65001 >nul
 cd /d "%~dp0"
 
-rem 应用工程已收进「03-应用工程」，这里用 ROOT 显式拼接，避免 %~dp003 这种歧义写法
 set "ROOT=%~dp0"
 set "APPDIR=%~dp0..\应用工程"
 
+if exist "%ROOT%ArcanaTag桌面端.exe" (
+    start "" "%ROOT%ArcanaTag桌面端.exe"
+    exit /b 0
+)
 if exist "%ROOT%PicTag电脑打标端.exe" (
     start "" "%ROOT%PicTag电脑打标端.exe"
     exit /b 0

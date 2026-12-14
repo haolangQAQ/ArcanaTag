@@ -39,7 +39,7 @@ def _redirect_null_streams() -> None:
 def _set_windows_app_id() -> None:
     """Assign an explicit AppUserModelID so Windows taskbar pins use PicTag PC's own icon."""
     try:
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PicTag.DesktopTagger.1")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ArcanaTag.Desktop.1")
     except Exception:
         pass
 
@@ -130,7 +130,7 @@ def main() -> int:
 
     if not _server_alive(base_url):
         if not args.headless:
-            _show_message("PicTag 电脑打标端", "本地 AI 服务启动失败，请查看 PicTagPC/data/app.log。", 0x10)
+            _show_message("ArcanaTag 桌面端", "本地 AI 服务启动失败，请查看 PicTagPC/data/app.log。", 0x10)
         return 1
 
     if args.headless:
@@ -138,17 +138,19 @@ def main() -> int:
         while True:
             time.sleep(1.0)
 
+    from PicTagPC.server import set_exit_handler
     import webview
 
-    webview.create_window(
-        "PicTag 电脑打标端 · USB 零流量同步",
+    win = webview.create_window(
+        "ArcanaTag 桌面端 v1.0.0",
         base_url,
-        width=1340,
-        height=880,
+        width=1380,
+        height=900,
         min_size=(960, 640),
         background_color="#0b0f17",
         text_select=True,
     )
+    set_exit_handler(win.destroy)
     icon_arg = str(ICON_FILE) if ICON_FILE.is_file() else None
     webview.start(icon=icon_arg)
     PID_FILE.unlink(missing_ok=True)
@@ -172,5 +174,5 @@ if __name__ == "__main__":
         ensure_data_dirs()
         err = traceback.format_exc()
         ERROR_LOG_FILE.write_text(err, encoding="utf-8")
-        _show_message("PicTag 电脑打标端 · 启动异常", f"启动失败，错误已写入：\n{ERROR_LOG_FILE}", 0x10)
+        _show_message("ArcanaTag 桌面端 · 启动异常", f"启动失败，错误已写入：\n{ERROR_LOG_FILE}", 0x10)
         raise SystemExit(1)
