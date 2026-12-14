@@ -3,7 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Windows.Forms;
 
-namespace PicTagLauncher
+namespace ArcanaTagLauncher
 {
     internal static class Program
     {
@@ -11,20 +11,43 @@ namespace PicTagLauncher
         private static int Main()
         {
             string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
-            string pythonw = Path.Combine(baseDir, "PicTagDemo", ".venv", "Scripts", "pythonw.exe");
-            if (!File.Exists(pythonw))
+            string[] candidates = new[]
             {
-                pythonw = Path.Combine(baseDir, "PicTagDemo", ".venv", "Scripts", "python.exe");
-            }
-            string entryScript = Path.Combine(baseDir, "PicTagPC", "desktop_app.py");
+                Path.Combine(baseDir, "应用工程"),
+                baseDir,
+                Directory.GetParent(baseDir) != null
+                    ? Path.Combine(Directory.GetParent(baseDir).FullName, "应用工程")
+                    : ""
+            };
 
-            if (!File.Exists(pythonw) || !File.Exists(entryScript))
+            string appRoot = "";
+            string pythonw = "";
+            string entryScript = "";
+
+            foreach (string cand in candidates)
+            {
+                if (string.IsNullOrEmpty(cand)) continue;
+                string pyw = Path.Combine(cand, "PicTagDemo", ".venv", "Scripts", "pythonw.exe");
+                if (!File.Exists(pyw))
+                {
+                    pyw = Path.Combine(cand, "PicTagDemo", ".venv", "Scripts", "python.exe");
+                }
+                string entry = Path.Combine(cand, "PicTagPC", "desktop_app.py");
+                if (File.Exists(pyw) && File.Exists(entry))
+                {
+                    appRoot = cand;
+                    pythonw = pyw;
+                    entryScript = entry;
+                    break;
+                }
+            }
+
+            if (string.IsNullOrEmpty(appRoot))
             {
                 MessageBox.Show(
-                    "未找到运行环境或入口脚本：\n" +
-                    pythonw + "\n" + entryScript +
-                    "\n\n请确认 PicTag电脑打标端.exe 位于 pictag 根目录。",
-                    "PicTag 电脑打标端",
+                    "未找到运行环境或入口脚本。\n" +
+                    "请确认 ArcanaTag桌面端.exe 位于项目根目录或 应用工程 目录。",
+                    "ArcanaTag 桌面端 v1.0.0",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error
                 );
@@ -37,7 +60,7 @@ namespace PicTagLauncher
                 {
                     FileName = pythonw,
                     Arguments = "\"" + entryScript + "\"",
-                    WorkingDirectory = baseDir,
+                    WorkingDirectory = appRoot,
                     UseShellExecute = false,
                     CreateNoWindow = true,
                 };
@@ -47,8 +70,8 @@ namespace PicTagLauncher
             catch (Exception ex)
             {
                 MessageBox.Show(
-                    "启动 PicTag 电脑打标端失败：\n" + ex.Message,
-                    "PicTag 电脑打标端",
+                    "启动 ArcanaTag 桌面端失败：\n" + ex.Message,
+                    "ArcanaTag 桌面端 v1.0.0",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error
                 );
