@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import cv2
@@ -124,7 +125,7 @@ class PicTagPcSuiteTests(unittest.TestCase):
             self.assertEqual(len(r.dinov2_vec), 1024 * 2)
             self.assertEqual(len(r.block_hash), 76)
             self.assertEqual(len(r.perceptual_hash), 16)
-            self.assertEqual(len(r.pixel_hash), 64)
+            self.assertEqual(len(r.pixel_hash), 64 if r.media_type == "image" and not r.is_animated_gif else 0)
             self.assertGreaterEqual(r.aesthetic_score, 1.0)
             self.assertLessEqual(r.aesthetic_score, 10.0)
             vec = np.frombuffer(r.siglip_vec, dtype="<f2").astype(np.float32)
@@ -133,6 +134,10 @@ class PicTagPcSuiteTests(unittest.TestCase):
         self.assertIn("动图", gif_res.tags)
         self.assertTrue(gif_res.is_animated_gif)
         self.assertEqual(vid_res.media_type, "video")
+        from PicTagPC.media_utils import decode_scene_vectors
+        self.assertTrue(decode_scene_vectors(gif_res.scene_vectors, gif_res.duration_ms))
+        self.assertTrue(decode_scene_vectors(vid_res.scene_vectors, vid_res.duration_ms))
+        self.assertFalse(art_res.scene_vectors)
 
         from PicTagPC.arcana_engine import ArcanaMagoTextEncoder, DepthEstimator
 
@@ -147,6 +152,14 @@ class PicTagPcSuiteTests(unittest.TestCase):
         if depth.is_available():
             png = depth.get_or_create_depth_png("test_suite_art", self.art_path)
             self.assertTrue(png.startswith(b"\x89PNG"))
+
+    def test_rating_peak_samples_adjacent_frames_once(self) -> None:
+        from PicTagPC.media_utils import rating_neighbors
+
+        self.assertEqual([ms for ms, _ in rating_neighbors(self.gif_path, 120, [120])], [0, 240])
+        self.assertEqual(rating_neighbors(self.gif_path, 120, [0, 120, 240]), [])
+        self.assertEqual([ms for ms, _ in rating_neighbors(self.mp4_path, 800, [800])], [600, 1000])
+        self.assertEqual(rating_neighbors(self.mp4_path, 800, [600, 800, 1000]), [])
 
     def test_03_ptvault_codec_parity_and_tamper_checks(self) -> None:
         out_vault = self.tmp_dir / "test_bundle.ptvault"
@@ -218,10 +231,11 @@ class PicTagPcSuiteTests(unittest.TestCase):
         st = client.get("/api/status").json()
         self.assertTrue(st["env"]["cuda_available"])
         # ADB device listing works safely even with 0 physical phones plugged
-        usb_res = client.get("/api/usb/devices")
+        with patch("PicTagPC.usb_sync._run_adb", return_value=(0, "List of devices attached\n", "")):
+            usb_res = client.get("/api/usb/devices")
+            self.assertEqual(list_usb_devices(), [])
         self.assertEqual(usb_res.status_code, 200)
-        self.assertIn("devices", usb_res.json())
-        self.assertIsInstance(list_usb_devices(), list)
+        self.assertEqual(usb_res.json()["devices"], [])
 
         # Add media files via API
         add_res = client.post("/api/pick/files", json={"paths": [str(self.art_path)]})
@@ -265,7 +279,7 @@ class PicTagPcSuiteTests(unittest.TestCase):
 
         q_after = client.get("/api/queue").json()["items"]
         self.assertEqual(q_after[0]["status"], "done")
-        self.assertLessEqual(len(q_after[0]["tags"]), 24)
+        self.assertEqual(len(q_after[0]["tags"]), len(set(q_after[0]["tags"])))
 
         # Export .ptvault via API
         exp_path = self.tmp_dir / "api_export.ptvault"

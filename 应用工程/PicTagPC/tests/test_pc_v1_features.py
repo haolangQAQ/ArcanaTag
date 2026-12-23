@@ -1,4 +1,4 @@
-"""Comprehensive unit & API integration tests for ArcanaTag PC v1.0.0."""
+"""Comprehensive unit & API integration tests for ArcanaTag PC v1.1."""
 
 from __future__ import annotations
 

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ArcanaTag 桌面端 v1.0.0</title>
+  <title>ArcanaTag 桌面端 v1.1</title>
   <link rel="icon" href="/static/pictag_pc.ico" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
@@ -15,7 +15,7 @@
         <img src="/static/arcanatag-icon.png" alt="ArcanaTag" />
         <div>
           <div class="brand-title">ArcanaTag</div>
-          <div class="brand-ver">桌面端 v1.0.0</div>
+          <div class="brand-ver">桌面端 v1.1</div>
         </div>
       </div>
 
@@ -71,6 +71,8 @@
         <button class="chip active" data-filter-type="r18" data-val="all">全分级</button>
         <button class="chip" data-filter-type="r18" data-val="sfw">SFW</button>
         <button class="chip" data-filter-type="r18" data-val="r18">R18</button>
+        <button class="chip" data-filter-type="r18" data-val="review">待复核</button>
+        <button class="chip" data-filter-type="r18" data-val="confirmed">隐藏待复核</button>
         <span style="width:1px;height:16px;background:var(--border)"></span>
         <button class="chip active" data-filter-type="media" data-val="all">全媒体</button>
         <button class="chip" data-filter-type="media" data-val="image">图片</button>
@@ -109,6 +111,11 @@
       <div class="content-scroll" id="mainScroll">
         <section id="viewGallery" class="tab-view">
           <div id="galleryContainer" class="gallery-grid"></div>
+          <nav class="panel-card" aria-label="图库分页">
+            <button id="galleryPrev" class="btn btn-sm" disabled>上一页</button>
+            <span id="galleryPageRange" class="small-note" aria-live="polite"></span>
+            <button id="galleryNext" class="btn btn-sm" disabled>下一页</button>
+          </nav>
         </section>
 
         <section id="viewAlbums" class="tab-view hidden"></section>
@@ -164,9 +171,12 @@
       </div>
       <div id="lbMeta" class="small-note"></div>
       <div class="field">
-        <label>标签（点击 × 抑制该标签）</label>
-        <div id="lbTags" class="tag-cloud"></div>
+        <label>内容分级</label>
+        <strong id="lbRating"></strong>
+        <button id="lbConfirmGeneral" class="btn btn-sm hidden">确认为全年龄</button>
+        <button id="lbResetRating" class="btn btn-sm hidden">撤销人工分级</button>
       </div>
+      <div id="lbTags"></div>
       <div style="display:flex;gap:6px">
         <input id="lbAddTagInput" class="input" style="flex:1" placeholder="添加标签..." />
         <button id="lbAddTagBtn" class="btn btn-sm">添加</button>
@@ -181,7 +191,7 @@
       <div style="display:flex;align-items:center;gap:10px">
         <img src="/static/arcanatag-icon.png" alt="ArcanaTag" style="width:32px;height:32px;border-radius:8px" />
         <div>
-          <h3 style="margin:0">ArcanaTag 桌面端 v1.0.0 使用协议与免责声明</h3>
+          <h3 style="margin:0">ArcanaTag 桌面端 v1.1 使用协议与免责声明</h3>
           <div class="small-note">请完整阅读并下滑至底部后方可进入软件</div>
         </div>
       </div>

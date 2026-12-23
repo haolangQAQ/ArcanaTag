@@ -1,5 +1,7 @@
 """Use synthetic files and a fake ADB process to test USB cache behavior."""
 
+import os
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -7,7 +9,65 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 
-from PicTagPC import server, usb_sync
+from PicTagPC import config, server, usb_sync
+
+
+class UsbDiscoveryTests(TestCase):
+    def test_discovers_adb_from_android_project_properties(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        project = root / "PicTagAndroid"
+        project.mkdir()
+        sdk = root / "SDK with spaces"
+        adb = sdk / "platform-tools" / ("adb.exe" if os.name == "nt" else "adb")
+        adb.parent.mkdir(parents=True)
+        adb.touch()
+        escaped_sdk = str(sdk).replace("\\", "\\\\").replace(":", r"\:")
+        (project / "local.properties").write_text(f"sdk.dir={escaped_sdk}\n", encoding="utf-8")
+
+        with patch.dict(os.environ, {"ADB_PATH": "", "ANDROID_HOME": "", "ANDROID_SDK_ROOT": "", "LOCALAPPDATA": ""}):
+            with patch.object(config, "PROJECT_ROOT", root), patch.object(config, "DEFAULT_ADB_PATH", root / "missing"):
+                with patch.object(config.shutil, "which", return_value=None):
+                    self.assertEqual(config.find_adb_path(), str(adb))
+
+    def test_usb_endpoint_exposes_the_device_status_and_excludes_network_devices(self):
+        listing = (
+            "List of devices attached\n"
+            "phone-a device product:sdk model:Test_Phone usb:1-1 transport_id:1\n"
+            "phone-b unauthorized usb:1-2 transport_id:2\n"
+            "127.0.0.1:5555 device model:Network_Phone\n"
+            "emulator-5554 device\n"
+        )
+        with patch.object(usb_sync, "_run_adb", return_value=(0, listing, "")):
+            response = server.api_usb_devices()
+        self.assertEqual([d["serial"] for d in response["devices"]], ["phone-a", "phone-b"])
+        self.assertTrue(response["devices"][0]["ready"])
+        self.assertFalse(response["devices"][1]["ready"])
+        self.assertIn("USB 调试", response["devices"][1]["status_zh"])
+
+    def test_usb_endpoint_distinguishes_missing_adb_and_timeout(self):
+        with patch.object(usb_sync, "find_adb_path", return_value=None):
+            with self.assertRaises(HTTPException) as missing:
+                server.api_usb_devices()
+        self.assertEqual(missing.exception.status_code, 503)
+        with patch.object(usb_sync, "_run_adb", side_effect=subprocess.TimeoutExpired("adb", 10)):
+            with self.assertRaises(HTTPException) as timeout:
+                server.api_usb_devices()
+        self.assertEqual(timeout.exception.status_code, 504)
+
+    def test_common_folders_skip_absent_defaults_and_keep_media_from_existing_folders(self):
+        path = "/sdcard/DCIM/photo.png"
+        file = usb_sync.PhoneMediaEntry(path, "photo.png", "DCIM", 4, 1, "image")
+
+        def collect(*, serial, remote_dir, recursive):
+            if remote_dir == "/sdcard/DCIM":
+                return [file]
+            raise usb_sync.PhoneDirectoryMissing(remote_dir)
+
+        with patch.object(server, "collect_phone_dir_media", side_effect=collect):
+            with patch.object(server, "stat_remote_files", return_value={}) as stat:
+                paths, _ = server._resolve_usb_targets(server.UsbPullRequest(serial="phone-a", common_folders=True))
+        self.assertEqual(paths, [path])
+        stat.assert_called_once_with("phone-a", [path])
 
 
 class UsbCacheTests(TestCase):

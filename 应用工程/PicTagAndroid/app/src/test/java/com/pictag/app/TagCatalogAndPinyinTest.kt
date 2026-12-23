@@ -302,7 +302,7 @@ class TagCatalogAndPinyinTest {
     }
 
     @Test
-    fun sensitivityCapsTagCount() {
+    fun sensitivityOnlyChangesThresholds() {
         val many = (1..40).joinToString(prefix = "[", postfix = "]") { index ->
             """{"id":"tag_$index","zh":"标签$index","en":"tag $index","category":"通用",""" +
                 """"rules":[["tag_$index"]],"threshold":0.35}"""
@@ -316,10 +316,10 @@ class TagCatalogAndPinyinTest {
                 profile = TaggingProfile.ANIME,
                 sensitivity = sensitivity,
             )
-            assertEquals(sensitivity.name, sensitivity.maxTags, matched.size)
+            assertEquals(sensitivity.name, 40, matched.size)
         }
-        assertTrue(TaggingSensitivity.STRICT.maxTags < TaggingSensitivity.BALANCED.maxTags)
-        assertTrue(TaggingSensitivity.BALANCED.maxTags < TaggingSensitivity.RECALL.maxTags)
+        assertTrue(TaggingSensitivity.STRICT.thresholdDelta > TaggingSensitivity.BALANCED.thresholdDelta)
+        assertTrue(TaggingSensitivity.BALANCED.thresholdDelta > TaggingSensitivity.RECALL.thresholdDelta)
     }
 
     @Test
@@ -352,12 +352,14 @@ class TagCatalogAndPinyinTest {
     }
 
     @Test
-    fun sharedChineseNamesAreGroupedAndResolveToFirstEntry() {
+    fun sharedChineseNamesNeverSelectAnArbitraryThreshold() {
         val catalog = TagCatalog.fromJson(domainJson)
-        assertEquals(listOf("furry", "orc"), catalog.rulesByZh["兽人"]?.map { it.id })
-        assertEquals("furry", catalog.idByZh["兽人"])
-        assertEquals("furry", catalog.byZh["兽人"]?.id)
-        assertEquals("furry", catalog.enByZh["兽人"])
+        assertEquals(null, catalog.byZh["兽人"])
+        for (id in listOf("furry", "orc")) {
+            val label = catalog.labelFor(catalog.byId.getValue(id))
+            assertEquals(id, catalog.idByZh[label])
+            assertEquals(id, catalog.byZh[label]?.id)
+        }
         assertEquals(0.35f, TagCatalog.defaultThreshold(catalog.byId.getValue("white_pantyhose")), 0f)
         assertEquals(0.25f, TagCatalog.defaultThreshold(catalog.byId.getValue("furry")), 0f)
     }
@@ -409,9 +411,9 @@ class TagCatalogAndPinyinTest {
             }
         }
 
-        // Pure JTP-3 furry context + dual-model agreement boosts furry match without WD score
+        // hotfix.14: jtp only refines a confirmed furry subject; it cannot confirm one alone.
         val jtpOnly = catalog.mapScores(
-            scores = emptyMap(),
+            scores = mapOf("furry" to 0.80f, "pawpads" to 0.50f),
             jtpScores = mapOf("anthro" to 0.72f, "wolf" to 0.68f),
             profile = TaggingProfile.AUTO,
         ).map { it.first.id }
@@ -419,31 +421,21 @@ class TagCatalogAndPinyinTest {
     }
 
     @Test
-    fun bundledTaxonomyV3IsPureChineseAndCarriesE621Types() {
+    fun bundledTaxonomyHasConciseUniqueNamesAndExplicitTypes() {
         val context: Context = ApplicationProvider.getApplicationContext()
         val text = context.assets.open("taxonomy.json").bufferedReader().use { it.readText() }
         val catalog = TagCatalog.fromJson(text)
 
-        val asciiRegex = Regex("[A-Za-z]")
-        val leaks = catalog.defs.filter { asciiRegex.containsMatchIn(it.zh) }
-        assertTrue(
-            "All v3 taxonomy zh labels must have zero ASCII letters, found: ${leaks.take(5).map { it.id to it.zh }}",
-            leaks.isEmpty(),
-        )
-
-        val characterRules = catalog.defs.filter { it.tagType == "character" }
-        assertTrue("Expected > 2000 character rules", characterRules.size > 2000)
-        assertTrue(
-            "Every character rule must use （来自《...》里的角色） or （角色） suffix",
-            characterRules.all { it.zh.endsWith("里的角色）") || it.zh.endsWith("（角色）") },
-        )
-
-        val copyrightRules = catalog.defs.filter { it.tagType == "copyright" }
-        assertTrue("Expected >= 30 copyright rules", copyrightRules.size >= 30)
-        assertTrue(
-            "Every copyright rule must end with （作品名）",
-            copyrightRules.all { it.zh.endsWith("（作品名）") },
-        )
+        assertEquals(12639, catalog.defs.size)
+        assertEquals(catalog.defs.size, catalog.zhNames.toSet().size)
+        assertTrue(catalog.defs.all { it.zh.isNotBlank() && "里的角色）" !in it.zh && "（作品名）" !in it.zh })
+        assertEquals(2828, catalog.defs.count { it.tagType == "character" })
+        assertEquals(48, catalog.defs.count { it.tagType == "copyright" })
+        assertEquals("晓美焰", catalog.byId.getValue("akemi_homura").zh)
+        assertEquals("魔法少女小圆", catalog.byId.getValue("akemi_homura").work)
+        assertEquals("牵手", catalog.byId.getValue("holding_hands").zh)
+        assertEquals("从背后抱", catalog.byId.getValue("hug_from_behind").zh)
+        assertEquals("直杆乳钉", catalog.byId.getValue("nipple_bar").zh)
 
         val speciesRules = catalog.defs.filter { it.tagType == "species" }
         assertTrue("Expected >= 300 species rules, got ${speciesRules.size}", speciesRules.size >= 300)
@@ -487,7 +479,7 @@ class TagCatalogAndPinyinTest {
     }
 
     @Test
-    fun customMaxTagsCapsOutputFrom1To34() {
+    fun legacyTagLimitsDoNotClipAcceptedMatches() {
         val many = (1..40).joinToString(prefix = "[", postfix = "]") { index ->
             """{"id":"tag_$index","zh":"标签$index","en":"tag $index","category":"通用",""" +
                 """"rules":[["tag_$index"]],"threshold":0.35}"""
@@ -496,7 +488,7 @@ class TagCatalogAndPinyinTest {
         val scores = (1..40).associate { "tag_$it" to 0.90f }
 
         assertEquals(
-            1,
+            40,
             catalog.mapScores(
                 scores,
                 profile = TaggingProfile.ANIME,
@@ -505,7 +497,7 @@ class TagCatalogAndPinyinTest {
             ).size,
         )
         assertEquals(
-            8,
+            40,
             catalog.mapScores(
                 scores,
                 profile = TaggingProfile.ANIME,
@@ -514,7 +506,7 @@ class TagCatalogAndPinyinTest {
             ).size,
         )
         assertEquals(
-            34,
+            40,
             catalog.mapScores(
                 scores,
                 profile = TaggingProfile.ANIME,

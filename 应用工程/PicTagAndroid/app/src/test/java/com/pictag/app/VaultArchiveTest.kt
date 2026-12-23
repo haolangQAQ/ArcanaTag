@@ -15,6 +15,10 @@ import com.pictag.app.data.MediaFilterState
 import com.pictag.app.data.MediaTagEntity
 import com.pictag.app.data.SmartAlbumEntity
 import com.pictag.app.data.VaultArchiveManager
+import com.pictag.app.data.AiFeatureCodec
+import com.pictag.app.data.AiEngineRegistry
+import com.pictag.app.data.MediaAiFeatureEntity
+import com.pictag.app.data.SceneVectors
 import com.pictag.app.data.VaultBadPasswordException
 import com.pictag.app.data.suppressedTagList
 import com.pictag.app.data.tagList
@@ -210,6 +214,35 @@ class VaultArchiveTest {
         val smartRows = dstDb.albumDao().allSmartAlbumsOnce()
         assertEquals(1, smartRows.size)
         assertEquals(smartFilter, MediaFilterState.fromJson(smartRows.first().filterJson))
+    }
+
+    @Test
+    fun restoresVideoSceneVectorsAndAll147TagsAcrossTwoEncryptedVaults() = runBlocking {
+        val tags = (1..147).map { "标签$it" }
+        val row = media("clip.mp4", "synthetic-clip").copy(
+            mimeType = "video/mp4", mediaType = "video", durationMs = 5000L,
+            tagsJson = tagsToJson(tags), sampledMsJson = "[0,4500]",
+        )
+        writeMedia(srcDir, srcCrypto, row)
+        val id = srcDb.mediaDao().insert(row)
+        val scenes = SceneVectors().apply {
+            add(0L, FloatArray(768).apply { this[0] = 1f })
+            add(4500L, FloatArray(768).apply { this[1] = 1f })
+        }.encode()
+        val vector = AiFeatureCodec.encodeFloat16Vector(FloatArray(768) { 1f })
+        srcDb.mediaDao().upsertAiFeature(
+            MediaAiFeatureEntity(id, siglipVec = vector, visualEngineId = AiEngineRegistry.ID_MATTO_V1,
+                sceneVectors = scenes),
+        )
+        val output = ByteArrayOutputStream()
+        export(output)
+        assertEquals(1, restore(output.toByteArray()).importedMedia)
+        assertEquals(1, restore(output.toByteArray()).mergedExistingMedia)
+        val restored = dstDb.mediaDao().allOnce().single()
+        assertEquals(tags, restored.tagList())
+        val features = checkNotNull(dstDb.mediaDao().getAiFeature(restored.id))
+        assertArrayEquals(scenes, features.sceneVectors)
+        assertArrayEquals(vector, features.siglipVec)
     }
 
     @Test

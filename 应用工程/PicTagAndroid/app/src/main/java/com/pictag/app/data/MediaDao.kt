@@ -17,6 +17,22 @@ data class TagCountRow(
     val count: Int,
 )
 
+data class PixelHashBackfillWindow(val total: Int, val lastId: Long)
+data class IndexProbe(val id: Long, val vector: ByteArray?)
+
+data class SearchVectorRow(val mediaId: Long, val siglipVec: ByteArray, val sceneVectors: ByteArray?)
+data class MediaTagsJsonRow(val id: Long, val tagsJson: String)
+data class MediaBlockHash(val mediaId: Long, val blockHash: ByteArray)
+
+data class SeriesInputStamp(
+    val imageCount: Int,
+    val lastId: Long,
+    val lastImport: Long,
+    val lastTagUpdate: Long,
+    val featureCount: Int,
+    val lastFeatureUpdate: Long,
+)
+
 @Immutable
 data class VaultStats(
     val totalCount: Int = 0,
@@ -27,6 +43,8 @@ data class VaultStats(
     val favoriteCount: Int = 0,
     val totalBytes: Long = 0L,
     val failedCount: Int = 0,
+    /** Active media_tag rows: a separate "tag store" metric from completion coverage. */
+    val tagLinkCount: Int = 0,
 )
 
 data class ViewHistoryRow(
@@ -45,16 +63,25 @@ interface MediaDao {
     @Query("SELECT * FROM media WHERE trashedAt > 0 ORDER BY trashedAt DESC")
     fun observeTrash(): Flow<List<MediaEntity>>
 
-    @RawQuery(observedEntities = [MediaEntity::class, MediaTagEntity::class, MediaAiFeatureEntity::class, AlbumEntity::class, AlbumMediaCrossRef::class])
+    @RawQuery(observedEntities = [MediaEntity::class, MediaTagEntity::class, MediaConceptRow::class, MediaAiFeatureEntity::class, AlbumEntity::class, AlbumMediaCrossRef::class])
     fun pagedFiltered(query: SupportSQLiteQuery): PagingSource<Int, MediaEntity>
 
-    @RawQuery(observedEntities = [MediaEntity::class, MediaTagEntity::class, MediaAiFeatureEntity::class, AlbumEntity::class, AlbumMediaCrossRef::class])
+    @RawQuery(observedEntities = [MediaEntity::class])
+    fun pagedGrid(query: SupportSQLiteQuery): PagingSource<Int, GalleryGridRow>
+
+    @RawQuery(observedEntities = [MediaEntity::class, MediaTagEntity::class, MediaConceptRow::class, AlbumEntity::class, AlbumMediaCrossRef::class])
+    fun pagedGridWithIndex(query: SupportSQLiteQuery): PagingSource<Int, GalleryGridRow>
+
+    @RawQuery(observedEntities = [MediaEntity::class, MediaTagEntity::class, MediaConceptRow::class, MediaAiFeatureEntity::class, AlbumEntity::class, AlbumMediaCrossRef::class])
+    fun pagedGridByAesthetic(query: SupportSQLiteQuery): PagingSource<Int, GalleryGridRow>
+
+    @RawQuery(observedEntities = [MediaEntity::class, MediaTagEntity::class, MediaConceptRow::class, MediaAiFeatureEntity::class, AlbumEntity::class, AlbumMediaCrossRef::class])
     fun observeFilteredCount(query: SupportSQLiteQuery): Flow<Int>
 
-    @RawQuery(observedEntities = [MediaEntity::class, MediaTagEntity::class, MediaAiFeatureEntity::class, AlbumEntity::class, AlbumMediaCrossRef::class])
+    @RawQuery(observedEntities = [MediaEntity::class, MediaTagEntity::class, MediaConceptRow::class, MediaAiFeatureEntity::class, AlbumEntity::class, AlbumMediaCrossRef::class])
     fun observeFilteredPreview(query: SupportSQLiteQuery): Flow<List<MediaEntity>>
 
-    @RawQuery(observedEntities = [MediaEntity::class, MediaTagEntity::class, MediaAiFeatureEntity::class, AlbumEntity::class, AlbumMediaCrossRef::class])
+    @RawQuery(observedEntities = [MediaEntity::class, MediaTagEntity::class, MediaConceptRow::class, MediaAiFeatureEntity::class, AlbumEntity::class, AlbumMediaCrossRef::class])
     suspend fun filteredIds(query: SupportSQLiteQuery): List<Long>
 
     @Query(
@@ -77,7 +104,9 @@ interface MediaDao {
             "COALESCE(SUM(CASE WHEN tagStatus IN ('pending', 'retag_pending') THEN 1 ELSE 0 END), 0) AS pendingCount, " +
             "COALESCE(SUM(CASE WHEN tagStatus IN ('error', 'retag_error') THEN 1 ELSE 0 END), 0) AS failedCount, " +
             "COALESCE(SUM(CASE WHEN favorite = 1 THEN 1 ELSE 0 END), 0) AS favoriteCount, " +
-            "COALESCE(SUM(sizeBytes), 0) AS totalBytes " +
+            "COALESCE(SUM(sizeBytes), 0) AS totalBytes, " +
+            "(SELECT COUNT(*) FROM media_tag mt INNER JOIN media m2 ON m2.id = mt.mediaId " +
+            "WHERE m2.trashedAt = 0) AS tagLinkCount " +
             "FROM media WHERE trashedAt = 0",
     )
     fun observeVaultStats(): Flow<VaultStats>
@@ -95,6 +124,34 @@ interface MediaDao {
             "ORDER BY importedAt ASC",
     )
     suspend fun pendingTagging(retryFailed: Boolean): List<MediaEntity>
+
+    @Query("SELECT COALESCE(MAX(id), 0) FROM media")
+    suspend fun lastMediaId(): Long
+
+    @Query("SELECT * FROM media WHERE id > :afterId AND id <= :upperId AND trashedAt = 0 ORDER BY id LIMIT 200")
+    suspend fun retagPage(afterId: Long, upperId: Long): List<MediaEntity>
+
+    @Query("SELECT * FROM media WHERE id > :afterId AND id <= :upperId AND trashedAt = 0 " +
+        "AND tagStatus = 'done' ORDER BY id LIMIT 200")
+    suspend fun subjectRepairPage(afterId: Long, upperId: Long): List<MediaEntity>
+
+    @Query(
+        "SELECT * FROM media WHERE id > :afterId AND id <= :upperId AND trashedAt = 0 AND (" +
+            "(:retryFailed AND tagStatus IN ('error', 'retag_error')) OR " +
+            "(NOT :retryFailed AND tagStatus IN ('pending', 'retag_pending'))) ORDER BY id LIMIT 200",
+    )
+    suspend fun pendingPage(afterId: Long, upperId: Long, retryFailed: Boolean): List<MediaEntity>
+
+    @Query(
+        "SELECT m.* FROM media m LEFT JOIN media_ai_features af ON af.mediaId = m.id " +
+            "WHERE m.id > :afterId AND m.id <= :upperId AND m.trashedAt = 0 AND m.tagStatus = 'done' AND (" +
+            "af.mediaId IS NULL OR af.visualEngineId NOT IN (:engines) OR " +
+            "af.siglipVec IS NULL OR length(af.siglipVec) != 1536 OR (af.stageMask & 2) = 0 OR " +
+            "(m.mediaType = 'image' AND (af.dinov2Vec IS NULL OR length(af.dinov2Vec) != 2048 " +
+            "OR (af.stageMask & 32) = 0 OR (:jtp AND (af.wdJtpSparse IS NULL OR (af.stageMask & 4) = 0))))) " +
+            "ORDER BY m.id LIMIT 200",
+    )
+    suspend fun missingFeaturesPage(afterId: Long, upperId: Long, engines: List<String>, jtp: Boolean): List<MediaEntity>
 
     /**
      * #21 导入触发打标专用：只在给定 id 集合里取“仍未打标”的条目。
@@ -131,8 +188,19 @@ interface MediaDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMediaTags(tags: List<MediaTagEntity>)
 
+    @Query("SELECT EXISTS(SELECT 1 FROM media_tag t INNER JOIN media m ON m.id = t.mediaId " +
+        "WHERE t.tag = :name AND m.trashedAt = 0)")
+    suspend fun hasActiveTag(name: String): Boolean
+
     @Query("SELECT * FROM media_tag WHERE mediaId = :mediaId")
     suspend fun getMediaTags(mediaId: Long): List<MediaTagEntity>
+
+    @Query("SELECT * FROM media_tag WHERE mediaId IN (:ids)")
+    suspend fun mediaTagsFor(ids: List<Long>): List<MediaTagEntity>
+
+    /** hotfix.15: pagination for the one-time legacy tagsJson ↔ media_tag reconciliation. */
+    @Query("SELECT id, tagsJson FROM media WHERE id > :afterId ORDER BY id LIMIT :limit")
+    suspend fun mediaTagsJsonPage(afterId: Long, limit: Int): List<MediaTagsJsonRow>
 
     /** 批量读取全部标签：导出/归档避免逐媒体查询造成 N+1（WP6 9.1）。 */
     @Query("SELECT * FROM media_tag")
@@ -169,18 +237,57 @@ interface MediaDao {
     suspend fun setFavoriteWithClock(ids: List<Long>, favorite: Boolean, updatedAt: Long)
 
     @Query(
-        "UPDATE media SET isR18 = :isR18, tagsUpdatedAt = :updatedAt, tagStatus = CASE " +
+        "UPDATE media SET isR18 = :isR18, manualR18 = :isR18, ratingEditedAt = :updatedAt, ratingReview = 0, ratingStale = 0, " +
+            "tagsUpdatedAt = :updatedAt, tagStatus = CASE " +
             "WHEN tagStatus = 'pending' THEN 'retag_pending' WHEN tagStatus = 'error' THEN 'retag_error' ELSE tagStatus END " +
             "WHERE id = :id",
     )
     suspend fun setR18WithClock(id: Long, isR18: Boolean, updatedAt: Long)
 
+    @Query("UPDATE media SET isR18 = :isR18 WHERE id = :id AND manualR18 IS NULL")
+    suspend fun setImportedRating(id: Long, isR18: Boolean)
+
     @Query(
-        "UPDATE media SET isR18 = :isR18, tagsUpdatedAt = :updatedAt, tagStatus = CASE " +
+        "UPDATE media SET isR18 = :isR18, manualR18 = :isR18, ratingEditedAt = :updatedAt, ratingReview = 0, ratingStale = 0, " +
+            "tagsUpdatedAt = :updatedAt, tagStatus = CASE " +
             "WHEN tagStatus = 'pending' THEN 'retag_pending' WHEN tagStatus = 'error' THEN 'retag_error' ELSE tagStatus END " +
             "WHERE id IN (:ids)",
     )
     suspend fun setR18BatchWithClock(ids: List<Long>, isR18: Boolean, updatedAt: Long)
+
+    @Query(
+        "UPDATE media SET ratingReview = :review, ratingStale = :stale, modelR18 = :suggestion, " +
+            "sampledMsJson = :samples, timedTagsJson = :evidence WHERE id = :id",
+    )
+    suspend fun updateTagEvidence(
+        id: Long,
+        review: Boolean,
+        stale: Boolean,
+        samples: String,
+        evidence: String,
+        suggestion: Boolean?,
+    )
+
+    @Query(
+        "UPDATE media SET manualR18 = NULL, isR18 = COALESCE(modelR18, isR18), " +
+            "ratingReview = CASE WHEN modelR18 IS NULL THEN 1 ELSE ratingReview END, " +
+            "ratingStale = CASE WHEN modelR18 IS NULL THEN 1 ELSE 0 END, " +
+            "ratingEditedAt = :now, tagsUpdatedAt = MAX(tagsUpdatedAt, :now) WHERE id = :id",
+    )
+    suspend fun resetRating(id: Long, now: Long)
+
+    /**
+     * hotfix.15: clear only the automatic rating. Manual rating, tags, suppressed words,
+     * favorites and albums are untouched; tagsUpdatedAt follows the existing rating clock.
+     */
+    @Query(
+        "UPDATE media SET isR18 = COALESCE(manualR18, 0), modelR18 = NULL, ratingReview = 0, ratingStale = 0, " +
+            "ratingEditedAt = :now, tagsUpdatedAt = MAX(tagsUpdatedAt, :now) WHERE trashedAt = 0",
+    )
+    suspend fun resetAutoRating(now: Long)
+
+    @Query("SELECT * FROM media_concept ORDER BY mediaId")
+    suspend fun allConcepts(): List<MediaConceptRow>
 
     @Query("UPDATE media SET collectionsUpdatedAt = :updatedAt WHERE id IN (:ids)")
     suspend fun touchCollectionsUpdatedAt(ids: List<Long>, updatedAt: Long)
@@ -294,8 +401,61 @@ interface MediaDao {
     @Query("SELECT * FROM media WHERE trashedAt = 0")
     suspend fun allOnce(): List<MediaEntity>
 
+    @Query("SELECT * FROM media WHERE trashedAt = 0 AND mediaType = 'image'")
+    suspend fun allActiveImagesOnce(): List<MediaEntity>
+
+    @Query("SELECT * FROM media WHERE trashedAt = 0 AND id IN (:ids)")
+    suspend fun activeMediaByIds(ids: List<Long>): List<MediaEntity>
+
+    @Query(
+        "SELECT m.id, CASE WHEN af.visualEngineId IN (:engines) AND (af.stageMask & 2) != 0 " +
+            "AND LENGTH(af.siglipVec) = 1536 THEN af.siglipVec ELSE NULL END AS vector " +
+            "FROM media m LEFT JOIN media_ai_features af ON m.id = af.mediaId " +
+            "WHERE m.trashedAt = 0 AND m.tagStatus = 'done' AND m.id > :afterId ORDER BY m.id LIMIT 256",
+    )
+    suspend fun indexProbe(afterId: Long, engines: List<String>): List<IndexProbe>
+
+    @RawQuery
+    suspend fun rankedGridRows(query: SupportSQLiteQuery): List<GalleryGridRow>
+
+    @Query("SELECT DISTINCT mediaId FROM media_concept WHERE source = 'manual' AND conceptId IN (:ids)")
+    suspend fun manuallyTagged(ids: List<String>): List<Long>
+
+    @Query(
+        "SELECT af.mediaId, af.siglipVec, af.sceneVectors FROM media_ai_features af INNER JOIN media m ON m.id = af.mediaId " +
+            "WHERE af.mediaId IN (:ids) AND m.trashedAt = 0 AND af.visualEngineId IN (:engines) " +
+            "AND af.siglipVec IS NOT NULL AND LENGTH(af.siglipVec) = 1536 ORDER BY af.mediaId LIMIT 500",
+    )
+    suspend fun searchVectorBatch(ids: List<Long>, engines: List<String>): List<SearchVectorRow>
+
+    @Query("SELECT * FROM media WHERE trashedAt = 0 AND mediaType = 'image' AND id IN (:ids)")
+    suspend fun activeSeriesMembers(ids: List<Long>): List<MediaEntity>
+
+    @Query(
+        "SELECT m.id || ':' || m.width || ':' || m.height || ':' || length(m.displayName) || ':' || m.displayName || ':' || " +
+            "m.importedAt || ':' || m.tagsUpdatedAt || ':' || COALESCE(m.contentHash, '') || ':' || " +
+            "COALESCE(m.perceptualHash, '') || ':' || COALESCE(m.encryptedThumbName, '') || ':' || " +
+            "COALESCE(m.pixelHash, '') || ':' || m.pixelHashVersion || ':' || m.pixelHashStatus || ':' || " +
+            "m.pixelHashAlgorithm || ':' || m.pixelHashSourceVersion || ':' || COALESCE(af.updatedAt, 0) AS revision " +
+            "FROM media m LEFT JOIN media_ai_features af ON af.mediaId = m.id " +
+            "WHERE m.trashedAt = 0 AND m.mediaType = 'image' AND m.id > :after ORDER BY m.id LIMIT 500",
+    )
+    suspend fun seriesRevisions(after: Long): List<String>
+
+    @Query(
+        "SELECT COUNT(*) AS imageCount, COALESCE(MAX(m.id), 0) AS lastId, " +
+            "COALESCE(MAX(m.importedAt), 0) AS lastImport, COALESCE(MAX(m.tagsUpdatedAt), 0) AS lastTagUpdate, " +
+            "COUNT(af.mediaId) AS featureCount, COALESCE(MAX(af.updatedAt), 0) AS lastFeatureUpdate " +
+            "FROM media m LEFT JOIN media_ai_features af ON af.mediaId = m.id " +
+            "WHERE m.trashedAt = 0 AND m.mediaType = 'image'",
+    )
+    suspend fun seriesInputStamp(): SeriesInputStamp
+
     @Query("SELECT * FROM media ORDER BY id ASC")
     suspend fun allIncludingTrashOnce(): List<MediaEntity>
+
+    @Query("SELECT * FROM media WHERE id > :cursor ORDER BY id LIMIT 80")
+    suspend fun translationPage(cursor: Long): List<MediaEntity>
 
     @Query("UPDATE media SET tagStatus = :status WHERE id = :id")
     suspend fun setTagStatus(id: Long, status: String)
@@ -318,7 +478,7 @@ interface MediaDao {
      */
     @Query(
         "UPDATE media SET tagStatus='pending', tagsJson='[]', tagsUpdatedAt=0, taggedAt=0, isR18=0, " +
-            "needsReview=0, lowConfidenceTagsJson='[]' WHERE trashedAt = 0",
+            "needsReview=0, lowConfidenceTagsJson='[]', ratingStale=0 WHERE trashedAt = 0",
     )
     suspend fun resetTaggingColumnsOnly()
 
@@ -330,7 +490,7 @@ interface MediaDao {
 
     @Query(
         "UPDATE media SET tagStatus='pending', tagsJson='[]', tagsUpdatedAt=0, taggedAt=0, isR18=0, " +
-            "needsReview=0, lowConfidenceTagsJson='[]' WHERE id IN (:ids)",
+            "needsReview=0, lowConfidenceTagsJson='[]', ratingStale=0 WHERE id IN (:ids)",
     )
     suspend fun resetTagging(ids: List<Long>)
 
@@ -340,6 +500,54 @@ interface MediaDao {
         resetTagging(ids)
         deleteMediaTags(ids)
     }
+
+    // ── hotfix.15: explicit "clear then retag" mode ─────────────────────────
+    /**
+     * Clears automatic tagging results for every active item.
+     *
+     * Kept on purpose: embeddings, blockHash, sampledMsJson / timedTagsJson (video
+     * checkpoints), and — unless [clearManual] — manualR18 / suppressedTagsJson.
+     * `media_tag` / `media_concept` rows are cleared separately (auto-only vs all).
+     */
+    @Query(
+        "UPDATE media SET tagStatus='pending', tagsJson='[]', tagsUpdatedAt=0, taggedAt=0, isR18=0, " +
+            "needsReview=0, lowConfidenceTagsJson='[]', modelR18=NULL, ratingReview=0, ratingStale=0, ratingEditedAt=0, " +
+            "manualR18 = CASE WHEN :clearManual THEN NULL ELSE manualR18 END, " +
+            "suppressedTagsJson = CASE WHEN :clearManual THEN '[]' ELSE suppressedTagsJson END " +
+            "WHERE trashedAt = 0",
+    )
+    suspend fun clearAutoTaggingAll(clearManual: Boolean)
+
+    @Query(
+        "UPDATE media SET tagStatus='pending', tagsJson='[]', tagsUpdatedAt=0, taggedAt=0, isR18=0, " +
+            "needsReview=0, lowConfidenceTagsJson='[]', modelR18=NULL, ratingReview=0, ratingStale=0, ratingEditedAt=0, " +
+            "manualR18 = CASE WHEN :clearManual THEN NULL ELSE manualR18 END, " +
+            "suppressedTagsJson = CASE WHEN :clearManual THEN '[]' ELSE suppressedTagsJson END " +
+            "WHERE trashedAt = 0 AND id IN (:ids)",
+    )
+    suspend fun clearAutoTaggingSelected(ids: List<Long>, clearManual: Boolean)
+
+    @Query(
+        "DELETE FROM media_tag WHERE mediaId IN (SELECT id FROM media WHERE trashedAt = 0) " +
+            "AND source != 'manual'",
+    )
+    suspend fun deleteAllActiveAutoMediaTags()
+
+    @Query("DELETE FROM media_tag WHERE mediaId IN (:ids) AND source != 'manual'")
+    suspend fun deleteSelectedAutoMediaTags(ids: List<Long>)
+
+    /** Sparse tag-mapping heads are invalidated in clear mode so failed items cannot reuse old labels. */
+    @Query(
+        "UPDATE media_ai_features SET wdJtpSparse = NULL, stageMask = stageMask & ~4 & ~16 " +
+            "WHERE mediaId IN (SELECT id FROM media WHERE trashedAt = 0)",
+    )
+    suspend fun invalidateActiveSparseHeads()
+
+    @Query(
+        "UPDATE media_ai_features SET wdJtpSparse = NULL, stageMask = stageMask & ~4 & ~16 " +
+            "WHERE mediaId IN (:ids)",
+    )
+    suspend fun invalidateSelectedSparseHeads(ids: List<Long>)
 
     @Query("DELETE FROM media WHERE id = :id")
     suspend fun deleteById(id: Long)
@@ -354,19 +562,31 @@ interface MediaDao {
     @Query("SELECT * FROM media_ai_features WHERE mediaId = :mediaId LIMIT 1")
     suspend fun getAiFeature(mediaId: Long): MediaAiFeatureEntity?
 
+    @Query("SELECT * FROM media_ai_features WHERE mediaId IN (:ids)")
+    suspend fun archiveFeatures(ids: List<Long>): List<MediaAiFeatureEntity>
+
     @Query("SELECT * FROM media_ai_features WHERE mediaId = :mediaId LIMIT 1")
     fun observeAiFeature(mediaId: Long): Flow<MediaAiFeatureEntity?>
 
-    @Query(
-        "SELECT af.* FROM media_ai_features af " +
-            "INNER JOIN media m ON m.id = af.mediaId " +
-            "WHERE m.trashedAt = 0",
-    )
-    suspend fun allActiveAiFeatures(): List<MediaAiFeatureEntity>
+    @Query("SELECT mediaId, aestheticScore FROM media_ai_features WHERE mediaId IN (:ids)")
+    suspend fun aestheticScores(ids: List<Long>): List<AlbumCoverScore>
+
+    @Query("SELECT * FROM media WHERE trashedAt = 0 AND id > :after ORDER BY id LIMIT 256")
+    suspend fun recommendationBatch(after: Long): List<MediaEntity>
+
+    @Query("SELECT mediaId, siglipVec, dinov2Vec, wdJtpSparse, blockHash, textRatio, updatedAt, visualEngineId " +
+        "FROM media_ai_features WHERE mediaId IN (:ids)")
+    suspend fun seriesFeatures(ids: List<Long>): List<SeriesFeatureProjection>
 
     @Query(
-        "SELECT mediaId, faceCenterX, faceCenterY, faceBoxNorm, faceCount, " +
-            "aestheticScore, textRatio, stageMask FROM media_ai_features",
+        "SELECT af.mediaId, af.blockHash FROM media_ai_features af JOIN media m ON m.id = af.mediaId " +
+            "WHERE m.trashedAt = 0 AND m.mediaType = 'image' AND af.blockHash IS NOT NULL",
+    )
+    suspend fun activeImageBlockHashes(): List<MediaBlockHash>
+
+    @Query(
+        "SELECT mediaId, faceCenterX, faceCenterY, faceBoxNorm FROM media_ai_features " +
+            "WHERE faceCenterX IS NOT NULL OR faceCenterY IS NOT NULL OR faceBoxNorm IS NOT NULL",
     )
     fun observeAiFeatureSummaries(): Flow<List<AiFeatureSummary>>
 
@@ -403,7 +623,7 @@ interface MediaDao {
      * 返回受影响行数，供上层决定是否提示"需要重新建立索引"。
      */
     @Query(
-        "UPDATE media_ai_features SET siglipVec = NULL, dinov2Vec = NULL, " +
+        "UPDATE media_ai_features SET siglipVec = NULL, dinov2Vec = NULL, sceneVectors = NULL, " +
             "stageMask = stageMask & ~2 & ~8 & ~32 & ~64, visualEngineId = '' " +
             "WHERE visualEngineId != :engineId",
     )
@@ -460,22 +680,32 @@ interface MediaDao {
      * 阶段位只能说明"尝试过"，不能证明数据完整（WP5 8.2 的防御性回填）。
      */
     @Query(
-        "SELECT * FROM media WHERE trashedAt = 0 AND mediaType = 'image' AND `pixelHashStatus` != 3 AND (" +
-            "`pixelHash` IS NULL OR `pixelHashVersion` != :version OR `pixelHashStatus` IN (0, 4)) " +
-            "ORDER BY importedAt ASC LIMIT :limit",
+        "SELECT * FROM media WHERE id > :afterId AND id <= :lastId AND " +
+            "trashedAt = 0 AND mediaType = 'image' AND `pixelHashStatus` != 3 AND (" +
+            "COALESCE(`pixelHash`, '') = '' OR `pixelHashVersion` != :version OR `pixelHashStatus` != 2 " +
+            "OR pixelHashAlgorithm != :algorithm OR (length(contentHash) = 64 " +
+            "AND printf('%016x', pixelHashSourceVersion) != lower(substr(contentHash, 1, 16)))) " +
+            "ORDER BY id ASC LIMIT :limit",
     )
-    suspend fun mediaMissingPixelHash(version: Int, limit: Int): List<MediaEntity>
+    suspend fun mediaMissingPixelHash(
+        version: Int, afterId: Long, lastId: Long, limit: Int, algorithm: Int = PixelHash.ALGORITHM_ID,
+    ): List<MediaEntity>
 
     @Query(
-        "SELECT COUNT(*) FROM media WHERE trashedAt = 0 AND mediaType = 'image' AND `pixelHashStatus` != 3 AND (" +
-            "`pixelHash` IS NULL OR `pixelHashVersion` != :version OR `pixelHashStatus` IN (0, 4))",
+        "SELECT COUNT(*) AS total, COALESCE(MAX(id), 0) AS lastId FROM media " +
+            "WHERE trashedAt = 0 AND mediaType = 'image' AND `pixelHashStatus` != 3 AND (" +
+            "COALESCE(`pixelHash`, '') = '' OR `pixelHashVersion` != :version OR `pixelHashStatus` != 2 " +
+            "OR pixelHashAlgorithm != :algorithm OR (length(contentHash) = 64 " +
+            "AND printf('%016x', pixelHashSourceVersion) != lower(substr(contentHash, 1, 16))))",
     )
-    suspend fun countMissingPixelHash(version: Int): Int
+    suspend fun pixelHashBackfillWindow(version: Int, algorithm: Int = PixelHash.ALGORITHM_ID): PixelHashBackfillWindow
 
     @Query(
         "UPDATE media SET `pixelHash` = :hash, `pixelHashAlgorithm` = :algorithm, " +
             "`pixelHashVersion` = :version, `pixelHashStatus` = :status, " +
-            "`pixelHashError` = :error, `pixelHashSourceVersion` = :sourceVersion WHERE id = :id",
+            "`pixelHashError` = :error, `pixelHashSourceVersion` = :sourceVersion WHERE id = :id " +
+            "AND trashedAt = 0 AND contentHash IS :expectedContentHash AND encryptedName = :expectedEncryptedName " +
+            "AND sourceUri IS :expectedSourceUri",
     )
     suspend fun setPixelHash(
         id: Long,
@@ -485,7 +715,10 @@ interface MediaDao {
         status: Int,
         error: Int,
         sourceVersion: Long,
-    )
+        expectedContentHash: String?,
+        expectedEncryptedName: String,
+        expectedSourceUri: String?,
+    ): Int
 
     @Query(
         "SELECT * FROM media WHERE trashedAt = 0 AND `pixelHash` IS NOT NULL AND " +
@@ -496,6 +729,9 @@ interface MediaDao {
     /** 启动 reconciliation 用的文件名投影（只读两个加密文件名列）。 */
     @Query("SELECT encryptedName, encryptedThumbName FROM media")
     suspend fun encryptedNames(): List<EncryptedNameRow>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM media WHERE encryptedName = :name OR encryptedThumbName = :name)")
+    suspend fun referencesFile(name: String): Boolean
 
     /** 导入预筛用的轻量投影：不再把整行实体（含 tagsJson 等大字段）读进内存。 */
     @Query("SELECT id, displayName, sizeBytes, sourceUri FROM media WHERE trashedAt = 0")

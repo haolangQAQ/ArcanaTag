@@ -5,6 +5,8 @@ plugins {
     id("com.google.devtools.ksp")
 }
 
+val emuAbi = providers.gradleProperty("emuAbi").orNull == "true"
+
 android {
     namespace = "com.pictag.app"
     compileSdk = 35
@@ -14,14 +16,15 @@ android {
         applicationId = "com.pictag.app"
         minSdk = 29
         targetSdk = 35
-        // 1.0.0 正式版：全新图标、统一 Arcana 模型命名、完整免责声明与 GitHub Release 发布
-        versionCode = 146
-        versionName = "1.0.0"
+        versionCode = 164
+        versionName = "1.1"
 
         ndk {
             // The tagging models and the user's device are 64-bit. Shipping
             // 32-bit/x86 copies wasted ~50 MB and made the APK slower to install.
             abiFilters += "arm64-v8a"
+            // Test-only: x86_64 debug build for the local emulator (release must stay arm64 only).
+            if (emuAbi) abiFilters += "x86_64"
         }
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -34,6 +37,18 @@ android {
         noCompress += "gguf"
     }
 
+    // Compatibility builds reuse the existing upgrade certificate.
+    val distribution = providers.gradleProperty("arcanaDistribution").orNull == "true"
+    fun signingEnv(key: String) = requireNotNull(System.getenv(key)?.takeIf { it.isNotBlank() }) {
+        "Distribution signing requires $key"
+    }
+    if (distribution) signingConfigs.create("distribution") {
+        storeFile = file(signingEnv("ARCANA_KEYSTORE"))
+        storePassword = signingEnv("ARCANA_STORE_PASSWORD")
+        keyAlias = signingEnv("ARCANA_KEY_ALIAS")
+        keyPassword = signingEnv("ARCANA_KEY_PASSWORD")
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -44,13 +59,13 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName(if (distribution) "distribution" else "debug")
         }
     }
 
     lint {
-        checkReleaseBuilds = false
-        abortOnError = false
+        checkReleaseBuilds = true
+        abortOnError = true
     }
 
     buildFeatures {
@@ -73,6 +88,8 @@ android {
 
     sourceSets {
         getByName("test").resources.srcDir("$projectDir/schemas")
+        // Run the same layout assertions on the JVM and on a device.
+        getByName("testDebug").java.srcDir("src/androidTest/java/com/pictag/app/ui")
     }
 
     compileOptions {
@@ -105,6 +122,8 @@ dependencies {
     implementation("androidx.navigation:navigation-compose:2.8.3")
     implementation("androidx.datastore:datastore-preferences:1.1.1")
     implementation("androidx.core:core-ktx:1.13.1")
+    // Media3 parses local containers and uses the device's video decoders.
+    implementation("androidx.media3:media3-exoplayer:1.9.4")
     implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("androidx.room:room-runtime:2.6.1")
     implementation("androidx.room:room-ktx:2.6.1")
@@ -121,8 +140,13 @@ dependencies {
     implementation(files("libs/llama-android-0.1.1.aar"))
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
+    androidTestImplementation(platform("androidx.compose:compose-bom:2024.10.01"))
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test:runner:1.6.2")
+    testImplementation(platform("androidx.compose:compose-bom:2024.10.01"))
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    testImplementation("androidx.test.ext:junit:1.2.1")
     testImplementation("junit:junit:4.13.2")
     testImplementation("androidx.room:room-testing:2.6.1")
     testImplementation("androidx.test:core:1.6.1")

@@ -27,6 +27,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -185,6 +186,80 @@ internal fun DiagnosticLogSheet(onDismiss: () -> Unit) {
                     },
                 ) { Text("清空") }
             }
+
+            val recentSession by com.pictag.app.data.TaggingSessionController.snapshot.collectAsState()
+            recentSession?.let { snap ->
+                val remaining = (snap.totalKnown - snap.completed).coerceAtLeast(0)
+                Text(
+                    "最近打标 · 成功 ${snap.succeeded} · 失败 ${snap.failed} · 跳过 ${snap.skipped}" +
+                        " · 剩余 $remaining · 重试 ${snap.retries} 次",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            var anonymousEnabled by remember {
+                mutableStateOf(com.pictag.app.data.TaggingDiagnostics.enabled)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = {
+                    anonymousEnabled = !anonymousEnabled
+                    com.pictag.app.data.TaggingDiagnostics.configure(context, anonymousEnabled)
+                }) { Text(if (anonymousEnabled) "关闭匿名打标诊断" else "启用匿名打标诊断") }
+                OutlinedButton(enabled = anonymousEnabled, onClick = {
+                    scope.launch {
+                        val file = withContext(Dispatchers.IO) {
+                            runCatching { com.pictag.app.data.TaggingDiagnostics.flush() }.getOrNull()
+                        }
+                        if (file == null) {
+                            notice = "暂无匿名打标事件"
+                            return@launch
+                        }
+                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                        val share = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        context.startActivity(Intent.createChooser(share, "导出匿名打标诊断"))
+                    }
+                }) { Text("导出匿名诊断") }
+            }
+            var ratingTraceEnabled by remember {
+                mutableStateOf(com.pictag.app.data.RatingTrace.enabled)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = {
+                    ratingTraceEnabled = !ratingTraceEnabled
+                    com.pictag.app.data.RatingTrace.configure(context, ratingTraceEnabled)
+                    if (!ratingTraceEnabled) notice = "R18 评分轨迹已关闭并清空"
+                }) { Text(if (ratingTraceEnabled) "关闭 R18 评分轨迹" else "启用 R18 评分轨迹") }
+                OutlinedButton(enabled = ratingTraceEnabled, onClick = {
+                    scope.launch {
+                        val file = withContext(Dispatchers.IO) {
+                            runCatching { com.pictag.app.data.RatingTrace.exportFile(context) }.getOrNull()
+                        }
+                        if (file == null) {
+                            notice = "暂无 R18 评分轨迹"
+                            return@launch
+                        }
+                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                        val share = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        context.startActivity(Intent.createChooser(share, "导出 R18 评分轨迹"))
+                    }
+                }) { Text("导出 R18 轨迹") }
+                OutlinedButton(enabled = ratingTraceEnabled, onClick = {
+                    com.pictag.app.data.RatingTrace.clear(context)
+                    notice = "R18 评分轨迹已清空"
+                }) { Text("清空 R18 轨迹") }
+            }
+            Text(
+                "R18 评分轨迹仅保存在本机（不记录文件名/路径/像素），用于离线校准分级阈值。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
 
             Box(
                 modifier = Modifier

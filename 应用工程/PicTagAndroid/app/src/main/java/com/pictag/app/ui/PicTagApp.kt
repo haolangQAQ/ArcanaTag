@@ -1,5 +1,7 @@
 package com.pictag.app.ui
 
+import com.pictag.app.data.displayFraction
+
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -83,14 +85,17 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
@@ -103,12 +108,14 @@ import com.pictag.app.PickerGuard
 import com.pictag.app.TaggingAlertKind
 import com.pictag.app.data.Album
 import com.pictag.app.data.AppSettings
+import com.pictag.app.data.TaggingSensitivity
 import com.pictag.app.data.MediaFilterState
 import com.pictag.app.data.MediaItem
 import com.pictag.app.data.PendingImport
 import com.pictag.app.data.TagCatalog
 import com.pictag.app.data.sampleTagNames
 import com.pictag.app.data.sortAlbumEntities
+import com.pictag.app.data.GalleryStackPlan
 import com.pictag.app.data.resolveMemoryTierGb
 import com.pictag.app.data.toTaggingOptions
 import com.pictag.app.data.toUi
@@ -131,7 +138,7 @@ fun PicTagApp(
     onSortChange: (String, Boolean) -> Unit,
     onTouchParticlesChange: (Boolean) -> Unit = {},
     onBiometricUnlockChange: (Boolean) -> Unit = {},
-    onTaggingDefaultsChange: (com.pictag.app.data.TaggingOptions) -> Unit,
+    onTaggingDefaultsChange: ((com.pictag.app.data.TaggingOptions) -> com.pictag.app.data.TaggingOptions) -> Unit,
     onFlagSecureChange: (Boolean) -> Unit,
     onSetPin: (String) -> Unit,
     onClearPin: () -> Unit,
@@ -141,8 +148,8 @@ fun PicTagApp(
     onAdjustTagThreshold: (tagId: String, defaultThreshold: Float, delta: Float) -> Unit,
     onClearTagThresholds: () -> Unit,
     onMergeTagThresholds: (Map<String, Float>) -> Unit = {},
-    onIgnoreSeriesSignature: (String) -> Unit = {},
-    onClearIgnoredSeriesSignatures: () -> Unit = {},
+    onIgnoreSeriesSignatures: suspend (Set<String>) -> Unit = {},
+    onClearIgnoredSeriesSignatures: suspend () -> Unit = {},
     onTrashRetentionDaysChange: (Int) -> Unit = {},
     onOnboardingCompletedChange: (Boolean) -> Unit = {},
     onAlbumLayoutChange: (String) -> Unit = {},
@@ -161,6 +168,7 @@ fun PicTagApp(
     val viewModel: GalleryViewModel = viewModel()
     LaunchedEffect(isDecoyMode) {
         viewModel.setDecoyMode(isDecoyMode)
+        if (!isDecoyMode) viewModel.restoreInterruptedTagging()
     }
     // 让「重新打标所选」等不带参数的重打入口跟随当前设置（领域、严格度、自定义阈值）。
     val appContext = androidx.compose.ui.platform.LocalContext.current.applicationContext
@@ -169,7 +177,21 @@ fun PicTagApp(
     val memoryTierGb = remember(settings.performanceTier, detectedTierGb) {
         settings.resolveMemoryTierGb(appContext, detectedTierGb)
     }
-    val taggingDefaults = remember(settings, memoryTierGb) { settings.toTaggingOptions(memoryTierGb) }
+    var pendingSensitivity by remember(isDecoyMode) { mutableStateOf<TaggingSensitivity?>(null) }
+    var pendingLimit by remember(isDecoyMode) { mutableStateOf<Int?>(null) }
+    LaunchedEffect(settings.taggingSensitivity) {
+        if (pendingSensitivity?.name == settings.taggingSensitivity) pendingSensitivity = null
+    }
+    LaunchedEffect(settings.taggingMaxTags) {
+        if (pendingLimit == settings.taggingMaxTags) pendingLimit = null
+    }
+    val effectiveSettings = remember(settings, pendingSensitivity, pendingLimit) {
+        settings.copy(
+            taggingSensitivity = pendingSensitivity?.name ?: settings.taggingSensitivity,
+            taggingMaxTags = pendingLimit ?: settings.taggingMaxTags,
+        )
+    }
+    val taggingDefaults = remember(effectiveSettings, memoryTierGb) { effectiveSettings.toTaggingOptions(memoryTierGb) }
     LaunchedEffect(taggingDefaults) {
         viewModel.updateTaggingDefaults(taggingDefaults)
     }
@@ -182,11 +204,12 @@ fun PicTagApp(
     val vaultStats by viewModel.vaultStats.collectAsStateWithLifecycle()
     val albumRows by viewModel.albums.collectAsStateWithLifecycle()
     // 新建文件夹默认置顶。首次加载不写排序；之后发现的新 id 插到自定义排序头部。
-    val knownAlbumIds = remember { mutableStateListOf<Long>() }
+    val knownAlbumIds = remember { HashSet<Long>() }
     LaunchedEffect(albumRows) {
         val fresh = albumRows.filter { it.album.id !in knownAlbumIds && it.album.createdAt > 0L }
         val hadBaseline = knownAlbumIds.isNotEmpty()
-        knownAlbumIds.addAll(albumRows.map { it.album.id })
+        knownAlbumIds.clear()
+        albumRows.mapTo(knownAlbumIds) { it.album.id }
         if (hadBaseline) {
             fresh.maxByOrNull { it.album.createdAt }?.let { onPrependAlbumOrderId(it.album.id) }
         }
@@ -200,14 +223,23 @@ fun PicTagApp(
     val moveOriginalUris by viewModel.moveOriginalUris.collectAsStateWithLifecycle()
     val exportState by viewModel.exportState.collectAsStateWithLifecycle()
     val taggingState by viewModel.taggingState.collectAsStateWithLifecycle()
+    val missingSearchCount by viewModel.missingSearchCount.collectAsStateWithLifecycle()
+    val indexBusy = taggingState.running || importState.running || importScanState.running || pendingImport != null
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(isDecoyMode, indexBusy, taggingDefaults.visualEngineId, lifecycle) {
+        if (isDecoyMode || indexBusy) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+            kotlinx.coroutines.delay(12_000L)
+            viewModel.checkSearchIndex(taggingDefaults)
+        }
+    }
     val maintenanceState by viewModel.maintenanceState.collectAsStateWithLifecycle()
     val taggingAlert by viewModel.taggingAlert.collectAsStateWithLifecycle()
-    val aiFeatureSummaries by viewModel.aiFeatureSummaries.collectAsStateWithLifecycle()
+    val aiFeatureSummaries = viewModel.aiFeatureSummaries.collectAsStateWithLifecycle()
     val optimisticFavorites by viewModel.optimisticFavorites.collectAsStateWithLifecycle()
     val diagnostics by viewModel.diagnostics.collectAsStateWithLifecycle()
     val deletePromptUris by viewModel.deletePromptUris.collectAsStateWithLifecycle()
     val trashEntities by viewModel.trash.collectAsStateWithLifecycle()
-    val databaseError by viewModel.databaseError.collectAsStateWithLifecycle()
     LaunchedEffect(isDecoyMode, settings.trashRetentionDays) {
         if (!isDecoyMode) {
             viewModel.cleanupTrash(settings.trashRetentionDays)
@@ -247,106 +279,45 @@ fun PicTagApp(
     val trashItems = remember(trashEntities, isDecoyMode) {
         if (isDecoyMode) emptyList() else trashEntities.map { it.toUi() }
     }
-    val albums = remember(albumRows, isDecoyMode) {
-        if (isDecoyMode) emptyList()
-        else albumRows.map { row ->
-            val ordered = sortAlbumEntities(
-                items = row.items.filter { it.trashedAt == 0L },
-                links = row.links,
-                sortMode = row.album.sortMode,
-            )
-            Album(
-                id = row.album.id,
-                name = row.album.name,
-                itemIds = ordered.map { it.id },
-                coverMediaId = row.album.coverMediaId,
-                sortMode = row.album.sortMode,
-                readMode = row.album.readMode,
-                lastReadMediaId = row.album.lastReadMediaId,
-                lastReadIndex = row.album.lastReadIndex,
-                clusterKind = row.album.clusterKind,
-                collapseInGallery = row.album.collapseInGallery,
-                layoutMode = row.album.layoutMode,
-                gridColumns = row.album.gridColumns,
-                createdAt = row.album.createdAt,
-            )
-        }
-    }
-    val albumItemsById = remember(albumRows, isDecoyMode) {
-        if (isDecoyMode) emptyMap()
-        else albumRows.asSequence()
-            .flatMap { it.items.asSequence() }
-            .filter { it.trashedAt == 0L }
-            .associate { it.id to it.toUi() }
-    }
-    val collapseStacksEnabled = settings.autoStackAlbumsInGallery
-    // 总开关开启时，≥2 张的多图相册自动堆叠；单夹显式关闭的除外。
-    val autoStackAlbumIds = remember(albumRows, settings.autoStackAlbumsInGallery, settings.albumStackDisabledIds) {
-        if (!settings.autoStackAlbumsInGallery) {
-            emptySet()
-        } else {
-            albumRows.asSequence()
-                .filter { it.album.id !in settings.albumStackDisabledIds }
-                .filter { row -> row.items.count { it.trashedAt == 0L } >= 2 }
-                .map { it.album.id }
-                .toSet()
-        }
-    }
-    val collapsedStackByCoverId = remember(
-        albumRows,
-        albumItemsById,
-        isDecoyMode,
-        settings.autoStackAlbumsInGallery,
-        settings.albumStackDisabledIds,
-    ) {
-        if (isDecoyMode || !settings.autoStackAlbumsInGallery) {
-            emptyMap()
-        } else {
-            val map = LinkedHashMap<Long, Pair<Album, List<MediaItem>>>()
-            albumRows.forEach { row ->
-                val a = row.album
-                if (a.id in settings.albumStackDisabledIds) return@forEach
-                val activeEntities = sortAlbumEntities(
+    val albums by produceState(emptyList<Album>(), albumRows, isDecoyMode, settings.albumStackDisabledIds) {
+        value = withContext(Dispatchers.Default) {
+            if (isDecoyMode) emptyList()
+            else albumRows.map { row ->
+                val ordered = sortAlbumEntities(
                     items = row.items.filter { it.trashedAt == 0L },
                     links = row.links,
-                    sortMode = a.sortMode,
+                    sortMode = row.album.sortMode,
                 )
-                if (activeEntities.size < 2) return@forEach
-                val activeIdSet = activeEntities.mapTo(HashSet()) { it.id }
-                val effectiveCoverId = a.coverMediaId?.takeIf { it in activeIdSet }
-                    ?: row.links
-                        .asSequence()
-                        .filter { it.mediaId in activeIdSet }
-                        .sortedWith(
-                            compareBy<com.pictag.app.data.AlbumMediaCrossRef> { it.addedAt }
-                                .thenBy { it.mediaId },
-                        )
-                        .firstOrNull()?.mediaId
-                    ?: activeEntities.first().id
-                val members = activeEntities.mapNotNull { albumItemsById[it.id] ?: it.toUi() }
-                if (members.size >= 2) {
-                    val albumObj = Album(
-                        id = a.id,
-                        name = a.name,
-                        itemIds = activeEntities.map { it.id },
-                        coverMediaId = a.coverMediaId,
-                        sortMode = a.sortMode,
-                        readMode = a.readMode,
-                        lastReadMediaId = a.lastReadMediaId,
-                        lastReadIndex = a.lastReadIndex,
-                        clusterKind = a.clusterKind,
-                        collapseInGallery = a.collapseInGallery,
-                        layoutMode = a.layoutMode,
-                        gridColumns = a.gridColumns,
-                        createdAt = a.createdAt,
-                    )
-                    map[effectiveCoverId] = albumObj to members
-                }
+                Album(
+                    id = row.album.id,
+                    name = row.album.name,
+                    itemIds = ordered.map { it.id },
+                    coverMediaId = row.album.coverMediaId,
+                    sortMode = row.album.sortMode,
+                    readMode = row.album.readMode,
+                    lastReadMediaId = row.album.lastReadMediaId,
+                    lastReadIndex = row.album.lastReadIndex,
+                    clusterKind = row.album.clusterKind,
+                    collapseInGallery = row.album.id !in settings.albumStackDisabledIds,
+                    layoutMode = row.album.layoutMode,
+                    gridColumns = row.album.gridColumns,
+                    createdAt = row.album.createdAt,
+                )
             }
-            map
         }
     }
 
+    val albumItemsById by produceState(emptyMap<Long, MediaItem>(), albumRows, isDecoyMode) {
+        value = withContext(Dispatchers.Default) {
+            if (isDecoyMode) emptyMap()
+            else albumRows.asSequence()
+                .flatMap { it.items.asSequence() }
+                .filter { it.trashedAt == 0L }
+                .associate { it.id to it.toUi() }
+        }
+    }
+
+    val collapseStacksEnabled = settings.autoStackAlbumsInGallery
     val navController = rememberNavController()
     val scope = rememberCoroutineScope()
     val homePagerState = rememberPagerState(pageCount = { HOME_PAGE_COUNT })
@@ -359,6 +330,7 @@ fun PicTagApp(
     val scrollToTopRequests = remember { mutableStateMapOf<Int, Int>() }
     var showTagSheet by remember { mutableStateOf(false) }
     var showDuplicateScan by remember { mutableStateOf(false) }
+    var seriesPreview by remember { mutableStateOf(false) }
     var showSeriesOrganizer by remember { mutableStateOf(false) }
     var seriesFocusMediaId by remember { mutableStateOf<Long?>(null) }
     var showViewHistory by remember { mutableStateOf(false) }
@@ -412,14 +384,37 @@ fun PicTagApp(
     var r18 by remember { mutableStateOf("all") }
     var mediaKind by remember { mutableStateOf("all") }
     var viewerIds by remember { mutableStateOf<List<Long>>(emptyList()) }
+    var viewerMatches by remember { mutableStateOf<Map<Long, Long>>(emptyMap()) }
     // #2 打开的是哪一张：唯一真相是 mediaId，不再保存容易错位的裸下标。
     var viewerMediaId by remember { mutableStateOf<Long?>(null) }
     var viewerAlbumId by remember { mutableStateOf<Long?>(null) }
     var exportItem by remember { mutableStateOf<MediaItem?>(null) }
 
-    // 只要用户没关掉总开关、也没在搜索（搜索需要看到命中项本身），堆叠就该生效。
-    // 旧实现还要求 标签/类型/R18 筛选全为空，导致"设了筛选 → 堆叠静默消失"，这是"堆叠没生效"的第二个根因。
-    val effectiveCollapseStacks = collapseStacksEnabled && query.isBlank()
+    val effectiveCollapseStacks = collapseStacksEnabled && query.isBlank() && !isDecoyMode &&
+        selectedTags.isEmpty() && excludedTags.isEmpty() && tagCountMode == "all"
+    val collapsedStackByCoverId = remember(
+        albums, albumItemsById, effectiveCollapseStacks, mediaKind, r18, settings.albumStackDisabledIds,
+    ) {
+        val groups = LinkedHashMap<Long, Pair<Album, List<MediaItem>>>()
+        val preferences = LinkedHashMap<Long, List<Long>>()
+        if (effectiveCollapseStacks) for (album in albums) {
+            if (album.id in settings.albumStackDisabledIds) continue
+            val items = album.itemIds.mapNotNull(albumItemsById::get)
+                .filter { GalleryStackPlan.matches(it.entity, mediaKind, r18) }
+            if (items.size < 2) continue
+            val ids = items.map { it.id }
+            val cover = album.coverMediaId?.takeIf { it in ids }
+            preferences[album.id] = if (cover == null) ids else listOf(cover) + ids.filterNot { it == cover }
+            groups[album.id] = album.copy(itemIds = ids) to items
+        }
+        GalleryStackPlan.assign(preferences).mapValues { (cover, id) ->
+            val (album, items) = groups.getValue(id)
+            album.copy(coverMediaId = cover) to items
+        }
+    }
+    val autoStackAlbumIds = remember(collapsedStackByCoverId) {
+        collapsedStackByCoverId.values.mapTo(HashSet()) { it.first.id }
+    }
 
     val galleryFilter = MediaFilterState(
         favoritesOnly = false,
@@ -435,6 +430,7 @@ fun PicTagApp(
         shuffleSeed = shuffleSeed,
         collapseClusterStacks = effectiveCollapseStacks,
         autoStackAlbumIds = autoStackAlbumIds,
+        stackCoverIds = collapsedStackByCoverId.keys,
     )
     val favoritesFilter = MediaFilterState(
         favoritesOnly = true,
@@ -458,36 +454,38 @@ fun PicTagApp(
 
     fun handlePickedUris(uris: List<Uri>, append: Boolean, allowTreeLink: Boolean = false) {
         if (uris.isEmpty()) return
-        val fullMediaPerm = hasLocalMediaPermission(context) && !isPartialMediaAccessOnly(context)
-        var allGranted = true
-        uris.forEach { uri ->
-            val ok = if (uri.authority == MediaStore.AUTHORITY) {
-                fullMediaPerm
-            } else if (allowTreeLink) {
-                true
-            } else {
-                runCatching {
-                    context.contentResolver.takePersistableUriPermission(
-                        uri,
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                    )
+        viewModel.checkImportAccess(uris, append) {
+            val fullMediaPerm = hasLocalMediaPermission(context) && !isPartialMediaAccessOnly(context)
+            var allGranted = true
+            uris.forEach { uri ->
+                val ok = if (uri.authority == MediaStore.AUTHORITY) {
+                    fullMediaPerm
+                } else if (allowTreeLink) {
                     true
-                }.getOrDefault(false)
+                } else {
+                    runCatching {
+                        context.contentResolver.takePersistableUriPermission(
+                            uri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                        )
+                        true
+                    }.getOrDefault(false)
+                }
+                if (!ok) allGranted = false
             }
-            if (!ok) allGranted = false
+            val persistedSet = runCatching {
+                context.contentResolver.persistedUriPermissions
+                    .filter { it.isReadPermission }
+                    .map { it.uri }
+                    .toSet()
+            }.getOrDefault(emptySet())
+            val allowLink = allGranted && uris.all { uri ->
+                allowTreeLink ||
+                    (uri.authority == MediaStore.AUTHORITY && fullMediaPerm) ||
+                    uri in persistedSet
+            }
+            allowLink
         }
-        val persistedSet = runCatching {
-            context.contentResolver.persistedUriPermissions
-                .filter { it.isReadPermission }
-                .map { it.uri }
-                .toSet()
-        }.getOrDefault(emptySet())
-        val allowLink = allGranted && uris.all { uri ->
-            allowTreeLink ||
-                (uri.authority == MediaStore.AUTHORITY && fullMediaPerm) ||
-                uri in persistedSet
-        }
-        viewModel.prepareImport(uris, allowExternalLink = allowLink, append = append)
     }
 
     val importLauncher = rememberLauncherForActivityResult(
@@ -519,7 +517,7 @@ fun PicTagApp(
             // /#7：点击后立刻给扫描反馈，真正的文件树遍历在 IO 线程分批进行。
             viewModel.beginFolderScan()
             scope.launch {
-                val collected = withContext(Dispatchers.IO) {
+                val collected = try { withContext(Dispatchers.IO) {
                     collectDocumentTreeUris(
                         context,
                         treeUri,
@@ -527,6 +525,11 @@ fun PicTagApp(
                         maxFiles = 2000,
                         onProgress = { viewModel.updateFolderScan(it) },
                     )
+                } } catch (failure: Exception) {
+                    viewModel.endFolderScan()
+                    if (failure is kotlinx.coroutines.CancellationException) throw failure
+                    Toast.makeText(context, "无法读取这个文件夹，请重新选择", Toast.LENGTH_SHORT).show()
+                    return@launch
                 }
                 if (collected.isEmpty()) {
                     viewModel.endFolderScan()
@@ -633,6 +636,7 @@ fun PicTagApp(
     fun openViewerList(list: List<MediaItem>, index: Int) {
         if (isDecoyMode || list.isEmpty()) return
         viewerAlbumId = null
+        viewerMatches = list.mapNotNull { item -> item.semanticMatchMs?.let { item.id to it } }.toMap()
         viewerIds = list.map { it.id }
         // #2 立刻把裸下标换算成 mediaId，后续全部按 mediaId 定位。
         viewerMediaId = list.getOrNull(index.coerceIn(0, list.lastIndex))?.id ?: list.first().id
@@ -640,6 +644,7 @@ fun PicTagApp(
 
     fun openAlbumViewer(album: Album, list: List<MediaItem>, index: Int) {
         if (isDecoyMode || list.isEmpty()) return
+        viewerMatches = emptyMap()
         viewerAlbumId = album.id
         viewerIds = list.map { it.id }
         viewerMediaId = list.getOrNull(index.coerceIn(0, list.lastIndex))?.id ?: list.first().id
@@ -651,6 +656,7 @@ fun PicTagApp(
             val ids = viewModel.loadFilteredIds(filter)
             if (ids.isNotEmpty()) {
                 viewerAlbumId = null
+                viewerMatches = emptyMap()
                 viewerIds = ids
                 viewerMediaId = targetMediaId
             }
@@ -675,23 +681,8 @@ fun PicTagApp(
         ((screenWidthDp.toFloat() / cols) * appDensity.density).toInt().coerceIn(96, 512)
     }
 
-    // ── aiFeatureSummaries 按 item 隔离（上轮遗留性能点）───────────────────
-    // 原来直接把"全表 Flow → Map"塞进 CompositionLocal：打标回写一次，整张图库所有缩略图
-    // 都会因为 CompositionLocal 值变了而重组。现在改成稳定的 SnapshotStateMap，
-    // 只对"值真的变了的那一条"做 put —— 读 map[id] 是按 key 细粒度订阅的。
-    val aiSummaryStateMap = remember {
-        androidx.compose.runtime.mutableStateMapOf<Long, com.pictag.app.data.AiFeatureSummary>()
-    }
-    LaunchedEffect(aiFeatureSummaries) {
-        val alive = aiFeatureSummaries.keys
-        aiSummaryStateMap.keys.toList().forEach { if (it !in alive) aiSummaryStateMap.remove(it) }
-        aiFeatureSummaries.forEach { (id, summary) ->
-            if (aiSummaryStateMap[id] != summary) aiSummaryStateMap[id] = summary
-        }
-    }
-
     CompositionLocalProvider(
-        LocalAiFeatureSummaries provides aiSummaryStateMap,
+        LocalAiFeatureSummaries provides aiFeatureSummaries,
         // #14 收藏只做单条覆盖，不重建分页流。
         LocalOptimisticFavorites provides optimisticFavorites,
         LocalThumbTargetPx provides thumbTargetPx,
@@ -703,34 +694,6 @@ fun PicTagApp(
             .background(MaterialTheme.colorScheme.background),
     ) {
         MechaAmbientBackdrop()
-        // /#7：非阻塞扫描提示，点击导入后立即出现，不拦截触摸。
-        if (!isDecoyMode && importScanState.running) {
-            Card(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 12.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                ),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    androidx.compose.material3.CircularProgressIndicator(
-                        modifier = Modifier
-                            .height(16.dp)
-                            .width(16.dp),
-                        strokeWidth = 2.dp,
-                    )
-                    Text(
-                        text = importScanState.stage.ifBlank { "正在扫描文件…" },
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-            }
-        }
         NavHost(
             navController = navController,
             startDestination = "home",
@@ -763,7 +726,7 @@ fun PicTagApp(
                                 if (jumpRise.value != 0f) translationY = jumpRise.value
                             },
                         userScrollEnabled = !homeSelectionActive && pendingImport == null && !showMediaPicker && !showViewHistory && viewerMediaId == null && !showDuplicateScan,
-                        beyondViewportPageCount = 1,
+                        beyondViewportPageCount = 0,
                     ) { page ->
                         when (page) {
                             0 -> GalleryScreen(
@@ -981,7 +944,7 @@ fun PicTagApp(
                                 scrollToTopRequest = scrollToTopRequests[page] ?: 0,
                             )
                             else -> SettingsScreen(
-                                settings = settings,
+                                settings = effectiveSettings,
                                 isDecoyMode = isDecoyMode,
                                 tagCatalog = tagCatalog,
                                 vaultStats = vaultStats,
@@ -1000,19 +963,35 @@ fun PicTagApp(
                                 onClearPin = onClearPin,
                                 onSetDecoyPin = onSetDecoyPin,
                                 onClearDecoyPin = onClearDecoyPin,
-                                onTagPending = { viewModel.tagPending(taggingDefaults) },
-                                onRetryFailedTagging = { viewModel.tagPending(taggingDefaults, retryFailed = true) },
+                                onTagPending = { density -> viewModel.tagPending(taggingDefaults.copy(sensitivity = density)) },
+                                onRetryFailedTagging = { density ->
+                                    viewModel.tagPending(taggingDefaults.copy(sensitivity = density), retryFailed = true)
+                                },
                                 taggingRunning = taggingState.running,
                                 taggingState = taggingState,
-                                onTaggingDefaultsChange = onTaggingDefaultsChange,
+                                onTaggingDefaultsChange = { change ->
+                                    val next = change(taggingDefaults)
+                                    if (next.sensitivity != taggingDefaults.sensitivity) pendingSensitivity = next.sensitivity
+                                    if (next.automaticTagLimit != taggingDefaults.automaticTagLimit) pendingLimit = next.automaticTagLimit
+                                    viewModel.updateTaggingDefaults(next)
+                                    onTaggingDefaultsChange(change)
+                                },
                                 onSetTagThreshold = onSetTagThreshold,
                                 onClearTagThresholds = onClearTagThresholds,
-                                onDiagnose = { viewModel.diagnoseLatest() },
+                                onDiagnose = { viewModel.diagnoseLatest(taggingDefaults) },
                                 onClearDiagnostics = { viewModel.clearDiagnostics() },
                                 diagnostics = diagnostics,
-                                onResetAndRetag = {
-                                    viewModel.resetAndRetagAll(taggingDefaults)
+                                onResetAndRetag = { density, clearBeforeRetag, clearManualTags ->
+                                    viewModel.retagAll(
+                                        taggingDefaults.copy(sensitivity = density),
+                                        clearBeforeRetag = clearBeforeRetag,
+                                        clearManualTags = clearManualTags,
+                                    )
                                 },
+                                onRepairSubjects = { density ->
+                                    viewModel.repairSubjects(taggingDefaults.copy(sensitivity = density))
+                                },
+                                onResetAutoRating = { viewModel.resetAutoRating() },
                                 bottomNavSpace = navSpace,
                                 isActivePage = settledNavPage == page,
                                 scrollToTopRequest = scrollToTopRequests[page] ?: 0,
@@ -1049,6 +1028,7 @@ fun PicTagApp(
                                 onSlimHistoricalThumbs = { viewModel.slimHistoricalThumbnails() },
                                 onArchiveLargePngs = { viewModel.archiveLargePngsToWebp() },
                                 onLoadSlimPreview = { viewModel.previewStorageSlim() },
+                                missingSearchCount = if (isDecoyMode) null else missingSearchCount,
                                 onBackfillMissingAiFeatures = { viewModel.backfillMissingAiFeatures(taggingDefaults) },
                                 onReplayOnboarding = { showOnboardingReplay = true },
                                 autoStackAlbumsInGallery = settings.autoStackAlbumsInGallery,
@@ -1103,204 +1083,18 @@ fun PicTagApp(
             }
         }
 
-        val message = if (isDecoyMode) {
-            null
-        } else {
-            databaseError?.let { "数据库错误：$it" }
-                ?: vaultArchiveState.message
-                ?: exportState.message
-                ?: importState.message
-                ?: taggingState.message
-                ?: maintenanceState.message
-        }
         if (!isDecoyMode) {
-            var progressOverlayExpanded by rememberSaveable { mutableStateOf(true) }
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .widthIn(max = 360.dp)
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp)
-                    .padding(
-                        bottom = if (currentRoute == "home" && !homeSelectionActive) {
-                            bottomNavHeight + 12.dp
-                        } else {
-                            16.dp
-                        },
-                    ),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                val anyProgress = importState.running || vaultArchiveState.running ||
-                    exportState.running || maintenanceState.running || taggingState.running
-                if (anyProgress && !progressOverlayExpanded) {
-                    CollapsedProgressPill(
-                        fraction = when {
-                            taggingState.running -> taggingState.fraction
-                            importState.running -> importState.fraction
-                            maintenanceState.running -> maintenanceState.fraction
-                            exportState.running -> exportState.fraction
-                            else -> vaultArchiveState.fraction
-                        },
-                        label = when {
-                            importState.running -> "导入中"
-                            taggingState.running -> if (taggingState.failedCount > 0) {
-                                "打标中 · 失败${taggingState.failedCount}"
-                            } else {
-                                "打标中"
-                            }
-                            maintenanceState.running -> "优化中"
-                            exportState.running -> "导出中"
-                            else -> "处理中"
-                        },
-                        onExpand = { progressOverlayExpanded = true },
-                        modifier = Modifier.align(Alignment.End),
-                    )
-                } else {
-                if (anyProgress) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
-                    ) {
-                        Surface(
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier
-                                .size(30.dp)
-                                .clip(CircleShape)
-                                .clickable { progressOverlayExpanded = false },
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    Icons.Default.ExpandMore,
-                                    contentDescription = "收起进度浮窗",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-                        }
-                    }
-                }
-                if (importState.running) {
-                    ImportProgressHudCard(
-                        state = importState,
-                        onTogglePause = { viewModel.togglePauseImport() },
-                        onCancel = { viewModel.cancelImport() },
-                    )
-                }
-                if (vaultArchiveState.running && (currentRoute != "home" || settledNavPage != 3)) {
-                    TransferProgressHudCard(
-                        state = vaultArchiveState,
-                        fallbackTitle = "正在处理 .ptvault 归档…",
-                    )
-                }
-                if (exportState.running) {
-                    TransferProgressHudCard(
-                        state = exportState,
-                        fallbackTitle = "正在加密导出…",
-                    )
-                }
-                if (maintenanceState.running) {
-                    TransferProgressHudCard(
-                        state = maintenanceState,
-                        fallbackTitle = "正在优化本地存储…",
-                    )
-                }
-                if (taggingState.running) {
-                    TaggingProgressHudCard(
-                        state = taggingState,
-                        onTogglePause = { viewModel.togglePauseTagging() },
-                        onStop = { viewModel.stopTaggingNow() },
-                    )
-                }
-                }
-                if (message != null) {
-                    var showFailureDetails by remember { mutableStateOf(false) }
-                    val activeFailures = if (message == taggingState.message) {
-                        taggingState.failures
-                    } else {
-                        emptyList()
-                    }
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                        ),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Text(message, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                            if (activeFailures.isNotEmpty()) {
-                                TextButton(onClick = { showFailureDetails = true }) {
-                                    Text("查看失败项")
-                                }
-                            }
-                            TextButton(
-                                onClick = {
-                                    when {
-                                        databaseError != null -> Unit
-                                        vaultArchiveState.message != null -> viewModel.clearVaultArchiveMessage()
-                                        exportState.message != null -> viewModel.clearExportMessage()
-                                        importState.message != null -> viewModel.clearImportMessage()
-                                        taggingState.message != null -> viewModel.clearTaggingMessage()
-                                        else -> viewModel.clearMaintenanceMessage()
-                                    }
-                                },
-                            ) {
-                                Text(if (databaseError != null) "关闭" else "知道了")
-                            }
-                        }
-                    }
-                    if (showFailureDetails && activeFailures.isNotEmpty()) {
-                        AlertDialog(
-                            onDismissRequest = { showFailureDetails = false },
-                            title = { Text("打标失败项目 (${activeFailures.size})") },
-                            text = {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(max = 360.dp)
-                                        .verticalScroll(rememberScrollState()),
-                                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    activeFailures.forEach { failure ->
-                                        Column(modifier = Modifier.fillMaxWidth()) {
-                                            Text(
-                                                failure.fileName,
-                                                fontSize = 13.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            Text(
-                                                failure.reason,
-                                                fontSize = 12.sp,
-                                                color = MaterialTheme.colorScheme.error,
-                                                modifier = Modifier.padding(top = 2.dp),
-                                            )
-                                        }
-                                    }
-                                }
-                            },
-                            confirmButton = {
-                                TextButton(onClick = {
-                                    showFailureDetails = false
-                                    viewModel.tagPending(taggingDefaults, retryFailed = true)
-                                }) {
-                                    Text("重试")
-                                }
-                            },
-                            dismissButton = {
-                                TextButton(onClick = { showFailureDetails = false }) {
-                                    Text("关闭")
-                                }
-                            },
-                        )
-                    }
-                }
-            }
+            TransferFeedback(
+                viewModel = viewModel,
+                taggingDefaults = taggingDefaults,
+                archiveVisibleInSettings = currentRoute == "home" && settledNavPage == 3,
+                bottomPadding = when {
+                    currentRoute == "home" && !homeSelectionActive ->
+                        bottomNavHeight + (if (settledNavPage == 0) 76.dp else 12.dp)
+                    else -> 16.dp
+                },
+                modifier = Modifier.align(Alignment.BottomEnd),
+            )
         }
     }
 
@@ -1517,6 +1311,7 @@ fun PicTagApp(
     }
 
     AnimatedVisibility(
+        modifier = Modifier.zIndex(if (showSeriesOrganizer && seriesPreview) 2f else 0f),
         visible = !isDecoyMode && viewerMediaId != null,
         enter = fadeIn(tween(150, easing = FastOutSlowInEasing)) +
             scaleIn(
@@ -1533,6 +1328,7 @@ fun PicTagApp(
         if (!isDecoyMode && initialMediaId != null) {
             ViewerOverlay(
                 viewerIds = viewerIds,
+                viewerMatches = viewerMatches,
                 initialMediaId = initialMediaId,
                 albums = albums,
                 exportState = exportState,
@@ -1543,6 +1339,7 @@ fun PicTagApp(
                 favoriteTags = favoriteTags,
                 viewModel = viewModel,
                 onClose = {
+                    seriesPreview = false
                     viewerMediaId = null
                     viewerAlbumId = null
                 },
@@ -1586,8 +1383,7 @@ fun PicTagApp(
                 },
                 tagThresholds = settings.tagThresholds,
                 onAdjustTagThreshold = { tagZh, delta ->
-                    // 同一个中文名可能对应多个词条，一起调整；原子读改写在 SettingsRepository 里完成。
-                    tagCatalog?.rulesByZh?.get(tagZh).orEmpty().forEach { rule ->
+                    tagCatalog?.byZh?.get(tagZh)?.let { rule ->
                         onAdjustTagThreshold(rule.id, TagCatalog.defaultThreshold(rule), delta)
                     }
                 },
@@ -1600,6 +1396,7 @@ fun PicTagApp(
                 ignoredSeriesSignatures = settings.ignoredSeriesSignatures,
                 onSwitchViewerIds = { nextIds, nextMediaId ->
                     if (nextIds.isNotEmpty()) {
+                        viewerMatches = emptyMap()
                         viewerIds = nextIds
                         viewerMediaId = nextMediaId
                     }
@@ -1628,13 +1425,17 @@ fun PicTagApp(
         SeriesOrganizerSheet(
             viewModel = viewModel,
             ignoredSignatures = settings.ignoredSeriesSignatures,
-            onIgnoreSignature = onIgnoreSeriesSignature,
+            onIgnoreSignatures = onIgnoreSeriesSignatures,
+            previewVisible = seriesPreview && viewerMediaId != null,
             onClearIgnored = onClearIgnoredSeriesSignatures,
-            onOpenPreview = ::openViewerList,
+            onOpenPreview = { items, index ->
+                seriesPreview = true
+                openViewerList(items, index)
+            },
             onCreatedOrMerged = { msg, _ ->
                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             },
-            onDismiss = { showSeriesOrganizer = false },
+            onDismiss = { seriesPreview = false; showSeriesOrganizer = false },
             focusMediaId = seriesFocusMediaId,
         )
     }
@@ -1718,6 +1519,9 @@ fun PicTagApp(
             )
         }
     }
+    if (!isDecoyMode && importScanState.running) {
+        ImportScanDialog(importScanState)
+    }
     }
 }
 
@@ -1751,4 +1555,239 @@ private fun collectDocumentTreeUris(
         }
     }
     return collected
+}
+
+@Composable
+private fun TransferFeedback(
+    viewModel: GalleryViewModel,
+    taggingDefaults: com.pictag.app.data.TaggingOptions,
+    archiveVisibleInSettings: Boolean,
+    bottomPadding: Dp,
+    modifier: Modifier = Modifier,
+) {
+    val databaseError by viewModel.databaseError.collectAsStateWithLifecycle()
+    val importState by viewModel.importState.collectAsStateWithLifecycle()
+    val exportState by viewModel.exportState.collectAsStateWithLifecycle()
+    val vaultArchiveState by viewModel.vaultArchiveState.collectAsStateWithLifecycle()
+    val maintenanceState by viewModel.maintenanceState.collectAsStateWithLifecycle()
+    val taggingState by viewModel.taggingState.collectAsStateWithLifecycle()
+    val message = databaseError?.let { "数据库错误：$it" }
+        ?: vaultArchiveState.message
+        ?: exportState.message
+        ?: importState.message
+        ?: taggingState.message
+        ?: maintenanceState.message
+    var progressOverlayExpanded by rememberSaveable { mutableStateOf(true) }
+    Column(
+        modifier = modifier
+            .widthIn(max = 360.dp)
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp)
+            .padding(bottom = bottomPadding),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        val anyProgress = importState.running || vaultArchiveState.running ||
+            exportState.running || maintenanceState.running || taggingState.running
+        if (anyProgress && !progressOverlayExpanded) {
+            CollapsedProgressPill(
+                fraction = when {
+                    importState.running && taggingState.running -> null
+                    importState.running -> importState.displayFraction
+                    taggingState.running -> taggingState.displayFraction
+                    maintenanceState.running -> maintenanceState.displayFraction
+                    exportState.running -> exportState.displayFraction
+                    else -> vaultArchiveState.displayFraction
+                },
+                label = when {
+                    importState.running && taggingState.running ->
+                        "导入 ${importState.processed}/${importState.total} · 已打标 ${taggingState.processed}"
+                    importState.running -> "导入中"
+                    taggingState.running -> when {
+                        taggingState.phase == "cancelling" -> "正在停止打标"
+                        taggingState.paused -> "打标已暂停"
+                        taggingState.failedCount > 0 -> "打标中 · 失败${taggingState.failedCount}"
+                        else -> if (importState.message != null) "导入结束 · 打标中" else "打标中"
+                    }
+                    maintenanceState.running -> "优化中"
+                    exportState.running -> "导出中"
+                    else -> "处理中"
+                },
+                onExpand = { progressOverlayExpanded = true },
+                modifier = Modifier.align(Alignment.End),
+            )
+        } else {
+        if (anyProgress) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .clickable { progressOverlayExpanded = false },
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Default.ExpandMore,
+                            contentDescription = "收起进度浮窗",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+        }
+        if (importState.running) {
+            ImportProgressHudCard(
+                state = importState,
+                onTogglePause = { viewModel.togglePauseImport() },
+                onCancel = { viewModel.cancelImport() },
+            )
+        }
+        if (vaultArchiveState.running && !archiveVisibleInSettings) {
+            TransferProgressHudCard(
+                state = vaultArchiveState,
+                fallbackTitle = "正在处理 .ptvault 归档…",
+            )
+        }
+        if (exportState.running) {
+            TransferProgressHudCard(
+                state = exportState,
+                fallbackTitle = "正在加密导出…",
+            )
+        }
+        if (maintenanceState.running) {
+            TransferProgressHudCard(
+                state = maintenanceState,
+                fallbackTitle = "正在优化本地存储…",
+            )
+        }
+        if (taggingState.running) {
+            TaggingProgressHudCard(
+                state = taggingState,
+                onTogglePause = { viewModel.togglePauseTagging() },
+                onStop = { viewModel.stopTaggingNow() },
+            )
+        }
+        }
+        if (message != null) {
+            var showFailureDetails by remember { mutableStateOf(false) }
+            val activeFailures = if (message == taggingState.message) {
+                taggingState.failures
+            } else {
+                emptyList()
+            }
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                ),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(message, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                    if (activeFailures.isNotEmpty()) {
+                        TextButton(onClick = { showFailureDetails = true }) {
+                            Text("查看失败项")
+                        }
+                    }
+                    TextButton(
+                        onClick = {
+                            when {
+                                databaseError != null -> Unit
+                                vaultArchiveState.message != null -> viewModel.clearVaultArchiveMessage()
+                                exportState.message != null -> viewModel.clearExportMessage()
+                                importState.message != null -> viewModel.clearImportMessage()
+                                taggingState.message != null -> viewModel.clearTaggingMessage()
+                                else -> viewModel.clearMaintenanceMessage()
+                            }
+                        },
+                    ) {
+                        Text(if (databaseError != null) "关闭" else "知道了")
+                    }
+                }
+            }
+            if (showFailureDetails && activeFailures.isNotEmpty()) {
+                AlertDialog(
+                    onDismissRequest = { showFailureDetails = false },
+                    title = { Text("打标失败项目 (${activeFailures.size})") },
+                    text = {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 360.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            activeFailures.forEach { failure ->
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Text(
+                                        failure.fileName,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        failure.reason,
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.padding(top = 2.dp),
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            showFailureDetails = false
+                            viewModel.tagPending(taggingDefaults, retryFailed = true)
+                        }) {
+                            Text("重试")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showFailureDetails = false }) {
+                            Text("关闭")
+                        }
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImportScanDialog(scan: com.pictag.app.TransferUiState) {
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = {},
+        properties = androidx.compose.ui.window.DialogProperties(
+            dismissOnBackPress = false, dismissOnClickOutside = false,
+        ),
+    ) {
+        Card(shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp)) {
+            androidx.compose.foundation.layout.Column(
+                Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Text("准备导入", style = MaterialTheme.typography.titleMedium)
+                val total = scan.total
+                val count = scan.processed.coerceIn(0, total.coerceAtLeast(0))
+                if (total > 0) {
+                    androidx.compose.material3.LinearProgressIndicator(
+                        progress = { count.toFloat() / total }, modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(scan.label.trimEnd('…') + "  $count / $total", style = MaterialTheme.typography.bodyMedium)
+                } else {
+                    androidx.compose.material3.LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Text(scan.stage, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        }
+    }
 }

@@ -10,6 +10,7 @@ import com.pictag.app.data.CryptoManager
 import com.pictag.app.data.DepthEstimator
 import com.pictag.app.data.MarianTranslator
 import com.pictag.app.data.MediaRepository
+import com.pictag.app.data.TaggingSessionController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -29,6 +30,14 @@ enum class AppInitState {
     FAILED,
 }
 
+@Suppress("DEPRECATION")
+internal fun cacheTrimForMemoryLevel(level: Int): Boolean? = when {
+    level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> null
+    level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> true
+    level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> false
+    else -> null
+}
+
 class PicTagApplication : Application() {
     lateinit var container: AppContainer
         private set
@@ -46,35 +55,15 @@ class PicTagApplication : Application() {
         container.prewarm(appScope)
         registerComponentCallbacks(
             object : ComponentCallbacks2 {
-                @Suppress("DEPRECATION")
                 override fun onTrimMemory(level: Int) {
-                    // WP2 5.3：onTrimMemory 运行在主线程，这里只**发释放请求**，
-                    // 真正的 Session close 调度到受控后台执行器（只执行一次）。
-                    val taggingActive = com.pictag.app.data.TaggingRuntime.isRunning()
+                    val evictAll = cacheTrimForMemoryLevel(level) ?: return
                     appScope.launch {
-                        if (taggingActive) {
-                            // 后台打标运行时绝不能释放正在推理的主模型会话；
-                            // 仅释放闲置深度/翻译/辅助会话与大图缓存。
-                            if (level >= TRIM_MEMORY_RUNNING_LOW) {
-                                container.releaseAuxTaggingMemory()
-                            }
-                        } else {
-                            if (level >= TRIM_MEMORY_BACKGROUND) {
-                                container.releaseTaggingMemory(all = true)
-                            } else if (level >= TRIM_MEMORY_RUNNING_LOW) {
-                                container.releaseTaggingMemory(all = false)
-                            }
+                        container.trimImageCaches(evictAll = evictAll)
+                        if (evictAll) {
+                            TaggingSessionController.trimIdleModels { container.releaseTaggingMemory() }
                         }
-                        if (level >= TRIM_MEMORY_BACKGROUND) {
-                            container.trimImageCaches(evictAll = true)
-                        } else if (level >= TRIM_MEMORY_RUNNING_LOW) {
-                            container.trimImageCaches(evictAll = false)
-                        }
-                        // #9 深度模型 Session 也占内存（26 MB 模型 + 激活）。
-                        if (level >= TRIM_MEMORY_RUNNING_LOW) {
-                            DepthEstimator.releaseSession()
-                            MarianTranslator.release()
-                        }
+                        DepthEstimator.releaseSession()
+                        MarianTranslator.release()
                     }
                 }
 
@@ -82,11 +71,7 @@ class PicTagApplication : Application() {
 
                 override fun onLowMemory() {
                     appScope.launch {
-                        if (com.pictag.app.data.TaggingRuntime.isRunning()) {
-                            container.releaseAuxTaggingMemory()
-                        } else {
-                            container.releaseTaggingMemory(all = true)
-                        }
+                        TaggingSessionController.trimIdleModels { container.releaseTaggingMemory() }
                         container.trimImageCaches(evictAll = true)
                         DepthEstimator.releaseSession()
                         MarianTranslator.release()
@@ -94,26 +79,19 @@ class PicTagApplication : Application() {
                 }
             },
         )
-        cacheDir.listFiles()?.forEach { file ->
-            if (file.name.startsWith("full_") ||
-                file.name.startsWith("video_") ||
-                file.name.startsWith("tag_")
-            ) {
-                file.delete()
+        val startedAt = System.currentTimeMillis()
+        appScope.launch {
+            cacheDir.listFiles()?.forEach { file ->
+                if (file.lastModified() < startedAt && file.isFile && (
+                    file.name.startsWith("full_") || file.name.startsWith("video_") ||
+                        file.name.startsWith("tag_") || file.name.startsWith("compat_video_")
+                    )) file.delete()
             }
-        }
-        // Clean up duplicate ~203 MB extracted ONNX files left by older app versions;
-        // models are now memory-mapped directly from uncompressed APK assets.
-        Thread(
-            {
-                runCatching {
-                    java.io.File(filesDir, "models").deleteRecursively()
-                }
-            },
-            "pictag-reclaim-models",
-        ).apply {
-            isDaemon = true
-            start()
+            // Preserve manually installed GGUF files when external app storage is unavailable.
+            java.io.File(filesDir, "models").listFiles()?.forEach { file ->
+                if (file.isFile && file.name in setOf("wd14.onnx", "jtp3.onnx") &&
+                    file.lastModified() < startedAt) file.delete()
+            }
         }
     }
 }
@@ -124,7 +102,8 @@ class AppContainer(context: Context) {
     private val database: AppDatabase by lazy {
         AppDatabase.open(appContext, crypto.databasePassphrase())
     }
-    private val autoTagger: AutoTagger by lazy { AutoTagger(appContext) }
+    private val autoTaggerLazy = lazy { AutoTagger(appContext) }
+    private val autoTagger: AutoTagger by autoTaggerLazy
 
     // ── 启动初始化状态机（WP2 5.3）────────────────────────────────────
     private val _initState = MutableStateFlow(AppInitState.INITIALIZING)
@@ -146,7 +125,7 @@ class AppContainer(context: Context) {
     fun prewarm(scope: CoroutineScope) {
         if (initJob?.isActive == true) return
         if (_initState.value == AppInitState.READY) return
-        initJob = scope.launch { runInit() }
+        initJob = scope.launch { runInit(scope) }
     }
 
     /** 预热失败后的显式重试（界面提供重试入口）。 */
@@ -154,10 +133,10 @@ class AppContainer(context: Context) {
         if (initJob?.isActive == true) return
         _initState.value = AppInitState.INITIALIZING
         _initError.value = null
-        initJob = scope.launch { runInit() }
+        initJob = scope.launch { runInit(scope) }
     }
 
-    private suspend fun runInit() {
+    private suspend fun runInit(scope: CoroutineScope) {
         initMutex.withLock {
             if (_initState.value == AppInitState.READY) return
             val started = SystemClock.elapsedRealtime()
@@ -166,11 +145,19 @@ class AppContainer(context: Context) {
                 crypto.databasePassphrase()
                 // 2) 真实打开数据库，触发 Room/SQLCipher 初始化与迁移检查。
                 database.openHelper.writableDatabase
-                // 3) 导入耐久性：隔离未登记的加密/临时文件（先隔离，不删除）。
-                runCatching { repositoryLazy.value.reconcileOrphanMediaFiles() }
-                    .onFailure { AppLogger.w("Startup", "reconcileOrphanMediaFiles 失败: ${it.message}") }
+                val cutoff = System.currentTimeMillis() - 86_400_000L
                 _initState.value = AppInitState.READY
                 _initError.value = null
+                scope.launch(Dispatchers.IO) {
+                    // hotfix.15: one-time reconciliation of legacy tagsJson-only manual tags.
+                    runCatching { repositoryLazy.value.reconcileLegacyManualTagsIfNeeded() }
+                        .onFailure { AppLogger.w("Startup", "老标签对账失败 ${it.message}") }
+                    kotlinx.coroutines.delay(3_000L)
+                    runCatching { repositoryLazy.value.reconcileOrphanMediaFiles(cutoff) }
+                        .onFailure { AppLogger.w("Startup", "文件核对失败 ${it.message}") }
+                    runCatching { repositoryLazy.value.tagJobs.pruneFinished(cutoff - 6 * 86_400_000L) }
+                        .onFailure { AppLogger.w("Startup", "任务清理失败 ${it.message}") }
+                }
                 AppLogger.i(
                     "Startup",
                     "初始化完成 elapsed=${SystemClock.elapsedRealtime() - started}ms",
@@ -185,12 +172,8 @@ class AppContainer(context: Context) {
         }
     }
 
-    fun releaseTaggingMemory(all: Boolean) {
-        if (all) autoTagger.releaseAllSessions() else autoTagger.releaseHighSession()
-    }
-
-    fun releaseAuxTaggingMemory() {
-        autoTagger.releaseAuxSessionsOnly()
+    fun releaseTaggingMemory() {
+        if (autoTaggerLazy.isInitialized()) autoTagger.releaseAllSessions()
     }
 
     private val repositoryLazy = lazy {

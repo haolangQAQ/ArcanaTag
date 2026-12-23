@@ -5,6 +5,7 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.graphics.drawable.AnimatedImageDrawable
+import android.graphics.drawable.Drawable
 import android.widget.ImageView
 import android.widget.Toast
 import androidx.compose.ui.viewinterop.AndroidView
@@ -142,6 +143,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -162,15 +165,18 @@ import com.pictag.app.data.Album
 import com.pictag.app.data.CropSaveMode
 import com.pictag.app.data.MediaItem
 import com.pictag.app.data.PlaybackVideoSource
+import com.pictag.app.data.displayFraction
 import com.pictag.app.data.SeriesClusterCandidate
 import com.pictag.app.data.SimilarMediaMatch
 import com.pictag.app.data.TRASH_RETENTION_DAYS
 import com.pictag.app.data.TagCatalog
+import com.pictag.app.data.suppressedTagList
 import com.pictag.app.data.ViewerLocator
 import com.pictag.app.data.isExternalLink
 import com.pictag.app.data.toUi
 import com.pictag.app.ui.theme.LocalPicTagAccents
 import com.pictag.app.ui.theme.PicTagTokens
+import com.pictag.app.ui.theme.PicTagType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -184,6 +190,7 @@ import kotlin.math.abs
 @Composable
 internal fun ViewerOverlay(
     viewerIds: List<Long>,
+    viewerMatches: Map<Long, Long> = emptyMap(),
     initialMediaId: Long,
     albums: List<Album>,
     exportState: TransferUiState,
@@ -447,7 +454,7 @@ internal fun ViewerOverlay(
         currentPHash,
     ) {
         val entity = current?.entity
-        value = if (entity == null || currentPHash.isNullOrBlank()) {
+        value = if (entity == null || entity.mediaType != "image" || currentPHash.isNullOrBlank()) {
             emptyList()
         } else {
             viewModel.findSimilarMedia(entity)
@@ -589,7 +596,9 @@ internal fun ViewerOverlay(
             ) {
                 lazyListItemsIndexed(activeIds, key = { _, id -> id }) { _, pageId ->
                     val pageEntity by viewModel.observeMedia(pageId).collectAsStateWithLifecycle(initialValue = null)
-                    val pageItem = remember(pageEntity) { pageEntity?.toUi() }
+                    val pageItem = remember(pageEntity, viewerMatches) {
+                        pageEntity?.toUi()?.copy(semanticMatchMs = viewerMatches[pageId])
+                    }
                     if (pageItem == null) {
                         Box(
                             modifier = Modifier
@@ -652,7 +661,9 @@ internal fun ViewerOverlay(
             ) { page ->
                 val pageId = activeIds[page]
                 val pageEntity by viewModel.observeMedia(pageId).collectAsStateWithLifecycle(initialValue = null)
-                val pageItem = remember(pageEntity) { pageEntity?.toUi() }
+                val pageItem = remember(pageEntity, viewerMatches) {
+                    pageEntity?.toUi()?.copy(semanticMatchMs = viewerMatches[pageId])
+                }
                 if (diffLockActive && pagerState.currentPage != page) {
                     // 差分锁定：只允许当前这一帧存在，其余页留空，杜绝透出其它帧。
                     Box(modifier = Modifier.fillMaxSize())
@@ -1146,7 +1157,7 @@ internal fun ViewerOverlay(
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     AntigravityProgressBar(
-                                        progress = if (exportState.fraction <= 0.005f) null else exportState.fraction,
+                                        progress = exportState.displayFraction,
                                         height = 6.dp,
                                     )
                                 }
@@ -1162,20 +1173,6 @@ internal fun ViewerOverlay(
                                 Text(
                                     "发现 ${duplicateGroup.size} 个内容完全相同的文件",
                                     color = Color(0xFF8AB4F8),
-                                    fontSize = 12.sp,
-                                )
-                            }
-                        }
-                        if (similarGroup.isNotEmpty()) {
-                            ViewerPill(
-                                onClick = {
-                                    keepSimilarId = current.id
-                                    showSimilar = true
-                                },
-                            ) {
-                                Text(
-                                    "发现 ${similarGroup.size} 个相似画面（最高 ${similarGroup.first().similarityPercent}%）",
-                                    color = Color(0xFFFACC15),
                                     fontSize = 12.sp,
                                 )
                             }
@@ -1223,7 +1220,7 @@ internal fun ViewerOverlay(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             AntigravityProgressBar(
-                                progress = if (exportState.fraction <= 0.005f) null else exportState.fraction,
+                                progress = exportState.displayFraction,
                                 height = 6.dp,
                             )
                         }
@@ -1236,7 +1233,7 @@ internal fun ViewerOverlay(
                             .fillMaxWidth()
                             .heightIn(max = 220.dp)
                             .verticalScroll(detailsScrollState)
-                            .padding(start = 20.dp, end = 20.dp, top = 32.dp),
+                            .padding(start = 20.dp, end = 20.dp, top = 12.dp),
                     ) {
                         if (exportState.running) {
                             Card(
@@ -1257,7 +1254,7 @@ internal fun ViewerOverlay(
                                         fontSize = 12.sp,
                                     )
                                     AntigravityProgressBar(
-                                        progress = if (exportState.fraction <= 0.005f) null else exportState.fraction,
+                                        progress = exportState.displayFraction,
                                         height = 6.dp,
                                     )
                                 }
@@ -1268,22 +1265,59 @@ internal fun ViewerOverlay(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
+                            val ratingLabel = when {
+                                item.entity.manualR18 != null -> if (item.isR18) "R18 · 手动" else "全年龄 · 手动"
+                                item.entity.ratingReview && item.entity.ratingStale ->
+                                    if (item.isR18) "待复核 · 上次 R18" else "待复核 · 上次全年龄"
+                                item.entity.ratingReview -> "分级待复核"
+                                item.isR18 -> "R18"
+                                item.entity.tagStatus == "done" -> "全年龄"
+                                else -> "分级未识别"
+                            }
                             Surface(
                                 onClick = { onToggleR18(item.id) },
-                                shape = RoundedCornerShape(50),
+                                shape = CircleShape,
                                 color = if (item.isR18) {
                                     MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.9f)
                                 } else {
                                     Color.White.copy(alpha = 0.14f)
                                 },
+                                modifier = Modifier.semantics {
+                                    contentDescription = if (item.isR18) "$ratingLabel，改为全年龄" else "$ratingLabel，标为 R18"
+                                },
                             ) {
                                 Text(
-                                    if (item.isR18) "R18 · 点按取消" else "全龄 · 点按标 R18",
-                                    color = if (item.isR18) MaterialTheme.colorScheme.onErrorContainer else Color.White.copy(alpha = 0.88f),
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    ratingLabel,
+                                    style = PicTagType.condensedPill,
+                                    color = if (item.isR18) MaterialTheme.colorScheme.onErrorContainer else Color.White.copy(alpha = 0.9f),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                                 )
+                            }
+                            if (item.entity.manualR18 != null || item.entity.ratingReview) {
+                                val manual = item.entity.manualR18 != null
+                                val suggestion = when (item.entity.modelR18) {
+                                    true -> "R18"
+                                    false -> "全年龄"
+                                    null -> "待复核"
+                                }
+                                Surface(
+                                    onClick = {
+                                        if (manual) viewModel.resetRating(item.id)
+                                        else viewModel.setR18(listOf(item.id), false)
+                                    },
+                                    shape = CircleShape,
+                                    color = Color.White.copy(alpha = 0.12f),
+                                    modifier = Modifier.semantics {
+                                        contentDescription = if (manual) "恢复自动分级，模型建议 $suggestion" else "确认为全年龄"
+                                    },
+                                ) {
+                                    Text(
+                                        if (manual) "恢复自动" else "确认为全年龄",
+                                        color = Color.White,
+                                        style = PicTagType.condensedPill,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    )
+                                }
                             }
                             if (item.tags.isEmpty()) {
                                 Surface(
@@ -1292,9 +1326,9 @@ internal fun ViewerOverlay(
                                     color = Color.White.copy(alpha = 0.12f),
                                 ) {
                                     Text(
-                                        "未打标 · 点此编辑",
+                                        "添加标签",
                                         color = Color.White.copy(alpha = 0.85f),
-                                        fontSize = 12.sp,
+                                        style = PicTagType.condensedPill,
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                                     )
                                 }
@@ -1302,7 +1336,8 @@ internal fun ViewerOverlay(
                                 val orderedTags = remember(item.tags, favoriteTags) {
                                     item.tags.sortedByDescending { it in favoriteTags }
                                 }
-                                orderedTags.take(18).forEach { tag ->
+                                val previewTagCount = 3
+                                orderedTags.take(previewTagCount).forEach { tag ->
                                     val isFavTag = tag in favoriteTags
                                     val overlayColors = viewerTagOverlayColors(resolveTagVisualKind(tag, tagCatalog))
                                     Box {
@@ -1331,7 +1366,7 @@ internal fun ViewerOverlay(
                                                     overlayColors != null -> overlayColors.second
                                                     else -> Color.White.copy(alpha = 0.95f)
                                                 },
-                                                fontSize = 12.sp,
+                                                style = PicTagType.condensedPill,
                                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                                             )
                                         }
@@ -1382,16 +1417,16 @@ internal fun ViewerOverlay(
                                         )
                                     }
                                 }
-                                if (item.tags.size > 18) {
+                                if (item.tags.size > previewTagCount) {
                                     Surface(
                                         onClick = { showTags = true },
                                         shape = RoundedCornerShape(50),
                                         color = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
                                     ) {
                                         Text(
-                                            "+${item.tags.size - 18}",
+                                            "+${item.tags.size - previewTagCount}",
                                             color = Color.White,
-                                            fontSize = 12.sp,
+                                            style = PicTagType.monoNumber,
                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                                         )
                                     }
@@ -1407,9 +1442,9 @@ internal fun ViewerOverlay(
                                 contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp),
                             ) {
                                 Text(
-                                    "发现 ${duplicateGroup.size} 个内容完全相同的文件",
+                                    "重复 · ${duplicateGroup.size} 项",
                                     color = Color(0xFF8AB4F8),
-                                    fontSize = 12.sp,
+                                    style = PicTagType.condensedPill,
                                 )
                             }
                         }
@@ -1422,9 +1457,9 @@ internal fun ViewerOverlay(
                                 contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp),
                             ) {
                                 Text(
-                                    "发现 ${similarGroup.size} 个相似画面（最高相似度 ${similarGroup.first().similarityPercent}%）",
+                                    "相似 · ${similarGroup.size} 项",
                                     color = Color(0xFFFACC15),
-                                    fontSize = 12.sp,
+                                    style = PicTagType.condensedPill,
                                 )
                             }
                         }
@@ -1496,7 +1531,7 @@ internal fun ViewerOverlay(
                                         border = BorderStroke(0.75.dp, Color(0xFFFDE047).copy(alpha = 0.55f)),
                                     ) {
                                         Text(
-                                            "✦ 发现${cluster.kind.badge} ${cluster.items.size} 张 · 建夹整理",
+                                            "✦ ${cluster.kind.badge} · ${cluster.items.size} 张",
                                             color = Color(0xFFFEF08A),
                                             fontSize = 11.sp,
                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -1601,7 +1636,7 @@ internal fun ViewerOverlay(
                     onAlbums = { showAlbums = true },
                     onTags = { showTags = true },
                     onCrop = if (!isVideoPage) ({ showCropOverlay = true }) else null,
-                    onFindSimilar = { showAiSimilar = true },
+                    onFindSimilar = if (!isVideoPage) ({ showAiSimilar = true }) else null,
                     onExport = { onExport(item) },
                     onTrash = { pendingTrashItem = item },
                     modifier = Modifier.onSizeChanged {
@@ -1880,7 +1915,7 @@ internal fun ViewerOverlay(
         )
     }
 
-    if (showSimilar && current != null && similarGroup.isNotEmpty()) {
+    if (showSimilar && current != null && !isVideoPage && similarGroup.isNotEmpty()) {
         val candidates = listOf(current to 100) + similarGroup.map { it.entity.toUi() to it.similarityPercent }
         val selectedId = keepSimilarId ?: current.id
         AlertDialog(
@@ -2054,6 +2089,8 @@ internal fun ViewerOverlay(
             item = current,
             albums = albums.filter { current.id in it.itemIds }.map { it.name },
             onToggleR18 = { onToggleR18(current.id) },
+            onSetRating = { value -> viewModel.setR18(listOf(current.id), value) },
+            onResetRating = { viewModel.resetRating(current.id) },
             onRename = {
                 showInfo = false
                 showRenameDialog = true
@@ -2098,7 +2135,7 @@ internal fun ViewerOverlay(
         )
     }
 
-    if (showAiSimilar && current != null) {
+    if (showAiSimilar && current != null && !isVideoPage) {
         SimilarMediaSheet(
             target = current,
             viewModel = viewModel,
@@ -2211,6 +2248,8 @@ private fun MediaInfoDialog(
     item: MediaItem,
     albums: List<String>,
     onToggleR18: () -> Unit,
+    onSetRating: (Boolean) -> Unit,
+    onResetRating: () -> Unit,
     onRename: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -2257,6 +2296,26 @@ private fun MediaInfoDialog(
                     },
                 )
                 InfoFieldRow("文件大小", formatBytes(item.entity.sizeBytes))
+                val sampling = remember(item.entity.sampledMsJson) {
+                    runCatching {
+                        val points = org.json.JSONArray(item.entity.sampledMsJson)
+                        (0 until points.length()).map { points.getLong(it) }.distinct().sorted()
+                    }.getOrDefault(emptyList())
+                }
+                if (sampling.isNotEmpty()) {
+                    InfoFieldRow("已采样 ${sampling.size} 个位置", sampling.joinToString("、") { formatDuration(it) })
+                }
+                val catalog = TagCatalog.cachedOrNull()
+                val byGroup = remember(item.tags, catalog) {
+                    item.tags.groupBy { tag ->
+                        when (catalog?.byZh?.get(tag)?.category) {
+                            "人物与兽人", "动漫角色", "身体与服装", "姿势与表情" -> "角色与外貌服饰"
+                            "行为与癖好" -> "XP 与玩法"
+                            else -> "其他标签"
+                        }
+                    }
+                }
+                for ((group, labels) in byGroup) InfoFieldRow(group, labels.joinToString("、"))
                 if (item.durationMs != null && item.durationMs > 0) {
                     InfoFieldRow("时长", formatDuration(item.durationMs))
                 }
@@ -2297,12 +2356,28 @@ private fun MediaInfoDialog(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("R18 分级标记", style = MaterialTheme.typography.titleSmall)
                         Text(
-                            if (item.isR18) "当前为 R18 内容" else "当前为常规内容",
+                            when {
+                                item.entity.manualR18 != null -> if (item.isR18) "人工锁定为 R18" else "人工锁定为全年龄"
+                                item.entity.ratingReview && item.entity.ratingStale ->
+                                    "分级证据不足；当前显示的是上次结果（${if (item.isR18) "R18" else "全年龄"}），待复核"
+                                item.entity.ratingReview -> "分级证据不足，待复核"
+                                item.isR18 -> "当前为 R18 内容"
+                                item.entity.tagStatus == "done" -> "全年龄"
+                                else -> "待识别"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     Switch(checked = item.isR18, onCheckedChange = { onToggleR18() })
+                }
+                if (item.entity.manualR18 != null) {
+                    TextButton(onClick = onResetRating) { Text("撤销人工分级") }
+                } else if (item.entity.ratingReview) {
+                    Row {
+                        TextButton(onClick = { onSetRating(false) }) { Text("确认为全年龄") }
+                        TextButton(onClick = { onSetRating(true) }) { Text("确认为 R18") }
+                    }
                 }
             }
         },
@@ -2457,7 +2532,7 @@ internal fun ViewerActionBar(
     onAlbums: () -> Unit,
     onTags: () -> Unit,
     onCrop: (() -> Unit)? = null,
-    onFindSimilar: () -> Unit = {},
+    onFindSimilar: (() -> Unit)? = null,
     onExport: () -> Unit,
     onTrash: () -> Unit,
     modifier: Modifier = Modifier,
@@ -2491,7 +2566,9 @@ internal fun ViewerActionBar(
                 if (onCrop != null) {
                     ViewerAction(Icons.Default.Crop, "裁剪", onClick = onCrop)
                 }
-                ViewerAction(Icons.Default.AutoAwesome, "相似", onClick = onFindSimilar)
+                if (item.type == "image" && onFindSimilar != null) {
+                    ViewerAction(Icons.Default.AutoAwesome, "相似", onClick = onFindSimilar)
+                }
                 ViewerAction(Icons.Default.Upload, "导出", onClick = onExport)
                 ViewerAction(Icons.Default.Delete, "删除", tint = Color(0xFFFF7A88), onClick = onTrash)
             }
@@ -2966,11 +3043,45 @@ internal fun VideoViewerPage(
     LaunchedEffect(item.id) {
         preview = viewModel.loadThumbnail(item.entity)
     }
-    val videoSource by produceState<PlaybackVideoSource?>(initialValue = null, item.id, attempt) {
+    var compatible by remember(item.id, attempt) { mutableStateOf(false) }
+    var shortCompat by remember(item.id, attempt) { mutableStateOf(false) }
+    val canTryShortCompat = !item.entity.isExternalLink &&
+        com.pictag.app.data.ShortVideoRemuxPolicy.acceptsSource(item.entity.sizeBytes, item.entity.durationMs)
+    val requestShortCompat: (() -> Unit)? = if (canTryShortCompat && !shortCompat) ({
+        loading = true
+        shortCompat = true
+    }) else null
+    var videoSource by remember(item.id, attempt, compatible, shortCompat) { mutableStateOf<PlaybackVideoSource?>(null) }
+    var loadError by remember(item.id, attempt, compatible, shortCompat) { mutableStateOf("无法读取视频文件") }
+    LaunchedEffect(item.id, attempt, compatible, shortCompat) {
         loading = true
         progress = 0f
-        value = viewModel.prepareVideoSource(item.entity) { progress = it }
+        val opened = try {
+            if (shortCompat) {
+                viewModel.remuxSilentShortVideoForPlayback(item.entity).also {
+                    if (it == null) loadError = "短片兼容播放未能打开原视频"
+                }
+            } else if (compatible) viewModel.openVideoDescriptor(item.entity) { progress = it }
+            else viewModel.prepareVideoSource(item.entity) { progress = it }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            loadError = when {
+                failure.message?.contains("ENOSPC") == true -> "临时存储空间不足，无法准备视频"
+                item.entity.isExternalLink -> "无法读取原视频，请检查文件和访问权限"
+                else -> "读取或解密视频失败，请检查文件完整性"
+            }
+            null
+        }
+        videoSource = opened
         loading = false
+        if (opened != null) {
+            try {
+                kotlinx.coroutines.awaitCancellation()
+            } finally {
+                opened.close()
+            }
+        }
     }
     val previewBitmap = remember(preview) { preview?.asImageBitmap() }
     Box(
@@ -2981,9 +3092,12 @@ internal fun VideoViewerPage(
     ) {
         val activeSource = videoSource
         if (activeSource != null) {
-            key(item.id, attempt) {
+            key(item.id, activeSource) {
                 VideoPlayer(
                     source = activeSource,
+                    onCompatibilityNeeded = { compatible = true },
+                    preferMedia3 = !compatible && !shortCompat,
+                    onShortCompatRequested = requestShortCompat,
                     preview = preview,
                     chromeVisible = chromeVisible,
                     onChromeVisibleChange = onChromeVisibleChange,
@@ -3036,7 +3150,11 @@ internal fun VideoViewerPage(
                         )
                     }
                     Text(
-                        "正在准备视频 ${(progress * 100).toInt()}%",
+                        when {
+                            shortCompat -> "正在准备短片兼容播放…"
+                            compatible -> "正在切换兼容播放 ${(progress * 100).toInt()}%"
+                            else -> "正在准备视频 ${(progress * 100).toInt()}%"
+                        },
                         color = Color.White.copy(alpha = 0.9f),
                         fontSize = 13.sp,
                         modifier = Modifier.padding(start = 10.dp),
@@ -3045,8 +3163,9 @@ internal fun VideoViewerPage(
             }
         } else {
             ViewerErrorMessage(
-                text = "无法打开这个视频",
+                text = loadError,
                 onRetry = { attempt++ },
+                onCompatibility = requestShortCompat,
             )
         }
     }

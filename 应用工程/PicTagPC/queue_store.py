@@ -34,6 +34,21 @@ class QueueStore:
             self._ready = True
         return db
 
+    def gallery_page(self, offset: int, limit: int) -> tuple[list[dict[str, Any]], int]:
+        """Read a default gallery page while the complete queue is being restored."""
+        if not self.path.is_file():
+            return [], 0
+        with closing(self._connect()) as db:
+            db.execute("BEGIN")
+            visible = "COALESCE(json_extract(value, '$.trashed_at'), 0) = 0"
+            total = db.execute(f"SELECT COUNT(*) FROM entries WHERE {visible}").fetchone()[0]
+            page = db.execute(
+                f"SELECT value FROM entries WHERE {visible} "
+                "ORDER BY COALESCE(json_extract(value, '$.imported_at'), 0) DESC, item_id LIMIT ? OFFSET ?",
+                (limit, offset),
+            )
+            return [json.loads(row[0]) for row in page], total
+
     def load(self) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, str]]:
         if not self.path.is_file():
             return [], {}, {}

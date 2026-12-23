@@ -89,6 +89,8 @@ data class FortunaSideOutputs(
     }
 }
 
+data class TimedConcept(val id: String, val timeMs: Long, val score: Float)
+
 data class TaggingResult(
     val tags: List<String>,
     val isR18: Boolean,
@@ -96,6 +98,13 @@ data class TaggingResult(
     val tagConfidences: Map<String, Float> = emptyMap(),
     val memoryDowngraded: Boolean = false,
     val wdRawProbs: FloatArray? = null,
+    val jtpRawProbs: FloatArray? = null,
+    val semantic: FloatArray? = null,
+    val visual: FloatArray? = null,
+    val ratingReview: Boolean = false,
+    val concepts: Map<String, Float> = emptyMap(),
+    val sampledMs: List<Long> = emptyList(),
+    val timedTags: List<TimedConcept> = emptyList(),
     val wdCategories: IntArray? = null,
     val blockHash: ByteArray? = null,
     val faceCenterX: Float? = null,
@@ -105,8 +114,11 @@ data class TaggingResult(
     val aestheticScore: Float = 0f,
     val textRatio: Float = 0f,
     val videoRepJpeg: ByteArray? = null,
+    val sceneVectors: ByteArray? = null,
     /** 命运之轮侧挂分支输出；非命运之轮档位或门控跳过时为 null。 */
     val fortuna: FortunaSideOutputs? = null,
+    /** Video/GIF only: per-frame decode/score/scene coverage; static images leave it null. */
+    val coverage: FrameCoverage? = null,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -117,6 +129,11 @@ data class TaggingResult(
             tagConfidences == other.tagConfidences &&
             memoryDowngraded == other.memoryDowngraded &&
             wdRawProbs.contentEquals(other.wdRawProbs) &&
+            jtpRawProbs.contentEquals(other.jtpRawProbs) &&
+            semantic.contentEquals(other.semantic) &&
+            visual.contentEquals(other.visual) &&
+            ratingReview == other.ratingReview && concepts == other.concepts &&
+            sampledMs == other.sampledMs && timedTags == other.timedTags &&
             wdCategories.contentEquals(other.wdCategories) &&
             blockHash.contentEquals(other.blockHash) &&
             faceCenterX == other.faceCenterX &&
@@ -125,8 +142,10 @@ data class TaggingResult(
             faceCount == other.faceCount &&
             aestheticScore == other.aestheticScore &&
             textRatio == other.textRatio &&
+            sceneVectors.contentEquals(other.sceneVectors) &&
             videoRepJpeg.contentEquals(other.videoRepJpeg) &&
-            fortuna == other.fortuna
+            fortuna == other.fortuna &&
+            coverage == other.coverage
     }
 
     override fun hashCode(): Int {
@@ -136,6 +155,13 @@ data class TaggingResult(
         result = 31 * result + tagConfidences.hashCode()
         result = 31 * result + memoryDowngraded.hashCode()
         result = 31 * result + (wdRawProbs?.contentHashCode() ?: 0)
+        result = 31 * result + (jtpRawProbs?.contentHashCode() ?: 0)
+        result = 31 * result + (semantic?.contentHashCode() ?: 0)
+        result = 31 * result + (visual?.contentHashCode() ?: 0)
+        result = 31 * result + ratingReview.hashCode()
+        result = 31 * result + concepts.hashCode()
+        result = 31 * result + sampledMs.hashCode()
+        result = 31 * result + timedTags.hashCode()
         result = 31 * result + (wdCategories?.contentHashCode() ?: 0)
         result = 31 * result + (blockHash?.contentHashCode() ?: 0)
         result = 31 * result + (faceCenterX?.hashCode() ?: 0)
@@ -144,6 +170,7 @@ data class TaggingResult(
         result = 31 * result + faceCount
         result = 31 * result + aestheticScore.hashCode()
         result = 31 * result + textRatio.hashCode()
+        result = 31 * result + (sceneVectors?.contentHashCode() ?: 0)
         result = 31 * result + (videoRepJpeg?.contentHashCode() ?: 0)
         result = 31 * result + (fortuna?.hashCode() ?: 0)
         return result
@@ -162,6 +189,8 @@ internal class StudentHeads(
     val jtp: FloatArray,
     val gate: FloatArray,
     val aesthetic: Float,
+    val semantic: FloatArray = FloatArray(0),
+    val visual: FloatArray = FloatArray(0),
     /** 命运之轮侧挂分支输出；未启用/门控跳过时为 null。 */
     val fortuna: FortunaSideOutputs? = null,
 )
@@ -184,14 +213,6 @@ data class TagDiagnostics(
     val aestheticScore: Float = 0f,
     val faceCount: Int = 0,
     val textRatio: Float = 0f,
-)
-
-data class JtpStageOutput(
-    val fusedTags: List<String>,
-    val fusedConfidences: Map<String, Float>,
-    val isR18: Boolean,
-    val jtpRawProbs: FloatArray,
-    val wdJtpSparse: ByteArray,
 )
 
 internal data class NudeDetections(
@@ -222,16 +243,7 @@ private data class JtpTagEntry(
     val implications: List<String>,
 )
 
-/**
- * 9-model offline AI engine with zero-copy mmap (`MappedByteBuffer`) and strict 3-stage
- * memory-isolated scheduling:
- *
- * - Stage 1 (Light Group, ~205 MB total): WD ConvNeXt v3 INT8 + A3 NudeNet 640m INT8 +
- * A6 NSFW MobileNetV2 + C2 DBNet Text INT8 + C4 Anime Face YOLOv8n INT8 + C6 CAFormer-S36 Aesthetic INT8.
- * - Stage 2 (~90 MB): S3 SigLIP2 Vision INT8 (only opens after Stage 1 closes).
- * - Stage 3 (~279 MB): B3 RedRocket JTP-3 Hydra INT4 (only opens after Stage 2 closes).
- * - Search (~93 MB, on-demand with 30s idle release): Chinese-CLIP Text Q8 + `BertWordPieceTokenizer`.
- */
+/** Serializes access to the mapped ONNX session and its release. */
 internal class ManagedCloseable(
     private val closeBlock: () -> Unit,
 ) {
@@ -340,7 +352,7 @@ open class AutoTagger(private val context: Context) {
     private var camieTagNames: List<String> = emptyList()
     private var camieHeadIndex: IntArray = IntArray(0)
 
-    @Volatile private var nudeSlot: ManagedOrtSession? = null
+    @Volatile private var animeRatingSlot: ManagedOrtSession? = null
     @Volatile private var nsfwSlot: ManagedOrtSession? = null
     @Volatile private var c2Slot: ManagedOrtSession? = null
     @Volatile private var c4Slot: ManagedOrtSession? = null
@@ -374,10 +386,10 @@ open class AutoTagger(private val context: Context) {
     private var wdTagNames: List<String> = emptyList()
     private var wdTagCategories: IntArray = IntArray(0)
     private var wdTagIndex: Map<String, Int> = emptyMap()
+    private var wdScoreColumns = IntArray(0)
     /** v3.2.2：mask_d=0（未参与蒸馏）与 R18 黑名单列一律强清零，避免脏 logits 出假标签。 */
     private var wdSuppressed: BooleanArray = BooleanArray(0)
     private var jtpEntries: List<JtpTagEntry> = emptyList()
-    private var jtpIndex: Map<String, Int> = emptyMap()
     private var catalog: TagCatalog? = null
 
     private var modelStatus: String = "未加载"
@@ -390,7 +402,31 @@ open class AutoTagger(private val context: Context) {
      */
     @Volatile
     private var options: TaggingOptions = TaggingOptions()
+    private val ratingThreshold get() = BinaryRating.threshold(options.thresholdOverrides)
     private var lastThreads: Int = 3
+    private val experts = VisualExperts(
+        open = { spec ->
+            val mapped = requireMappedAsset("models/${spec.file}", spec.sha, spec.name)
+            val session = createPlainSessionFromBuffer(mapped, lastThreads)
+            ManagedOrtSession(session, mapped, session.inputNames.single())
+        },
+        readVocabulary = {
+            val bytes = requireNotNull(readVerifiedAssetBytes(
+                "models/wd-convnext-v3-tags.csv",
+                "298633d94d0031d2081c0893f29c82eab7f0df00b08483ba8f29d1e979441217",
+            )) { "动作识别词表校验失败" }
+            String(bytes, Charsets.UTF_8)
+        },
+    )
+    private val ratingPipeline = RatingPipeline(experts, ::ratingPass, { ratingThreshold })
+    private var expertColumns: Set<String> = emptySet()
+    private var sharedColumns: Set<String> = emptySet()
+    private var subjectColumns: Set<String> = emptySet()
+    private val crossCheck: Set<String>
+        get() = if (visualEngineId == AiEngineRegistry.ID_FORTUNA_V1 && !options.repairSubjectsOnly)
+            sharedColumns else subjectColumns
+    private var detailIds: Set<String> = emptySet()
+    @Volatile private var wdRegisteredProvider = TaggingAcceleration.CPU
 
     open fun configure(options: TaggingOptions) {
         this.options = options
@@ -431,9 +467,9 @@ open class AutoTagger(private val context: Context) {
      * 不能用固定等待时间假装"已经释放"。
      */
     fun inFlightInferenceCount(): Int = listOfNotNull(
-        wdSlot, camieSlot, nudeSlot, nsfwSlot, c2Slot, c4Slot,
+        wdSlot, camieSlot, animeRatingSlot, nsfwSlot, c2Slot, c4Slot,
         siglipVisionSlot, dinoSlot, jtpSlot, siglipTextSlot, fortunaSideSlot,
-    ).sumOf { it.inFlightCount() }
+    ).sumOf { it.inFlightCount() } + experts.inFlight()
 
     /** True only after Stage 1 native ORT sessions actually loaded on device. */
     open fun supportsAiBackfill(): Boolean = wdSlot?.isActive == true
@@ -475,7 +511,6 @@ open class AutoTagger(private val context: Context) {
         val activeAux = ""
         modelStatus = "零拷贝内存映射 · Student v3.2.2 (${wdTagNames.size}词条)" +
             (if (activeAux.isNotEmpty()) "+$activeAux" else "") +
-            (if (FortunaTierGate.supportsSideAdapter(visualEngineId)) " · 命运之轮侧挂就绪" else "") +
             " + 按需辅助模型 · 多视野精细增强"
     }
 
@@ -527,27 +562,22 @@ open class AutoTagger(private val context: Context) {
     fun releaseStage1Sessions() {
         releaseWd14Session()
         releaseFortunaSideSession()
-        releaseNudeSession()
+        releaseAnimeRatingSession()
+        experts.release()
         releaseNsfwSession()
         releaseC2Session()
         releaseC4Session()
     }
 
-    /** 后台打标收到内存告警时仅通知可选辅助模型延迟释放，绝不销毁正在运行的主推理会话。 */
     @Synchronized
-    fun releaseAuxSessionsOnly() {
-        releaseCamieSession()
-        releaseFortunaSideSession()
-        releaseNudeSession()
-        releaseNsfwSession()
-        releaseC2Session()
-        releaseSiglipTextSession()
-    }
-
-    @Synchronized
-    private fun ensureNudeLoaded(): ManagedOrtSession? {
-        // v1.2.9：nudenet_640m 已移除，R18 初筛由 nsfw_mobilenet_v2 兜底。
-        return null
+    private fun ensureAnimeRatingLoaded(): ManagedOrtSession? {
+        animeRatingSlot?.takeIf { it.isActive }?.let { return it }
+        val mapped = mapAssetBuffer(
+            "models/anime-rating-mobilenetv3.onnx",
+            "76e5c44704421e2b6431a2dbb395f8943e205e59f415a5614b16f0601b55544d",
+        ) ?: return null
+        val created = createPlainSessionFromBuffer(mapped, lastThreads)
+        return ManagedOrtSession(created, mapped, created.inputNames.first()).also { animeRatingSlot = it }
     }
 
     @Synchronized
@@ -580,11 +610,21 @@ open class AutoTagger(private val context: Context) {
     private fun ensurePpOcrDetLoaded(): ManagedOrtSession? {
         ppOcrDetSlot?.takeIf { it.isActive }?.let { return it }
         return runCatching {
-            val mapped = mapAssetBuffer(ASSET_PPOCR_DET, PPOCR_DET_SHA256) ?: return null
+            val mapped = mapAssetBuffer(ASSET_PPOCR_DET, PPOCR_DET_SHA256)
+            if (mapped == null) {
+                if (ppOcrDetMissingLogged.compareAndSet(false, true)) {
+                    AppLogger.w("AutoTagger", "event=ocr_unavailable asset=$ASSET_PPOCR_DET")
+                    TaggingDiagnostics.workerEvent("ocr_unavailable", "det")
+                }
+                return null
+            }
             val created = createPlainSessionFromBuffer(mapped, lastThreads)
             ManagedOrtSession(created, mapped, created.inputNames.first()).also { ppOcrDetSlot = it }
         }.onFailure { AppLogger.e("AutoTagger", "PP-OCR det 加载失败", it) }.getOrNull()
     }
+
+    private val ppOcrDetMissingLogged = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val ppOcrRecMissingLogged = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /** PP-OCRv4 rec 会话 + 词表（两者都就绪才返回）。 */
     private fun ensurePpOcrRecLoaded(): ManagedOrtSession? {
@@ -595,18 +635,31 @@ open class AutoTagger(private val context: Context) {
                 }
             }.getOrNull()
         }
-        if (ppOcrKeys.isNullOrEmpty()) return null
+        if (ppOcrKeys.isNullOrEmpty()) {
+            if (ppOcrRecMissingLogged.compareAndSet(false, true)) {
+                AppLogger.w("AutoTagger", "event=ocr_unavailable asset=$ASSET_PPOCR_KEYS")
+                TaggingDiagnostics.workerEvent("ocr_unavailable", "keys")
+            }
+            return null
+        }
         ppOcrRecSlot?.takeIf { it.isActive }?.let { return it }
         return runCatching {
-            val mapped = mapAssetBuffer(ASSET_PPOCR_REC, PPOCR_REC_SHA256) ?: return null
+            val mapped = mapAssetBuffer(ASSET_PPOCR_REC, PPOCR_REC_SHA256)
+            if (mapped == null) {
+                if (ppOcrRecMissingLogged.compareAndSet(false, true)) {
+                    AppLogger.w("AutoTagger", "event=ocr_unavailable asset=$ASSET_PPOCR_REC")
+                    TaggingDiagnostics.workerEvent("ocr_unavailable", "rec")
+                }
+                return null
+            }
             val created = createPlainSessionFromBuffer(mapped, lastThreads)
             ManagedOrtSession(created, mapped, created.inputNames.first()).also { ppOcrRecSlot = it }
         }.onFailure { AppLogger.e("AutoTagger", "PP-OCR rec 加载失败", it) }.getOrNull()
     }
 
-    private fun releaseNudeSession() {
-        val old = nudeSlot
-        nudeSlot = null
+    private fun releaseAnimeRatingSession() {
+        val old = animeRatingSlot
+        animeRatingSlot = null
         old?.requestClose()
     }
 
@@ -702,11 +755,11 @@ open class AutoTagger(private val context: Context) {
      * 只看档位/内存/温控三条纯条件（[FortunaTierGate]），不看资产是否存在——
      * 资产缺失由 [ensureFortunaSideLoaded] 返回 null 兜底，两者职责分开才好测。
      */
-    internal fun shouldRunFortunaSide(): Boolean = FortunaTierGate.shouldRunSideAdapter(
-        engineId = visualEngineId,
-        memoryTierGb = options.memoryTierGb,
-        thermalStatus = currentThermalStatus(),
-    )
+    internal fun shouldRunFortunaSide(): Boolean {
+        // hotfix.15 审查：侧挂输出目前没有标签/R18/落库/搜索消费者，暂停热路径。
+        // 保留 FortunaTierGate 与资产，待有真实消费者后再打开。
+        return false
+    }
 
     /** 诊断页/日志用：侧挂分支当前为什么跑或不跑。 */
     internal fun fortunaSideStatus(): String {
@@ -715,7 +768,7 @@ open class AutoTagger(private val context: Context) {
             memoryTierGb = options.memoryTierGb,
             thermalStatus = currentThermalStatus(),
         )
-        return reason ?: "命运之轮侧挂分支启用（${AiEngineRegistry.ID_FORTUNA_V1}）"
+        return reason ?: "命运之轮侧挂已暂停（暂无消费者）"
     }
 
     /**
@@ -772,10 +825,28 @@ open class AutoTagger(private val context: Context) {
             wdTagIndex = table.names.withIndex().associate { it.value to it.index }
         }
         if (catalog == null) {
-            catalog = TagCatalog.load(context)
+            val loaded = TagCatalog.load(context)
+            wdScoreColumns = loaded.scoreNames().mapNotNull { name ->
+                wdTagIndex[name]?.takeUnless { wdSuppressed[it] }
+            }.toIntArray()
+            val missing = loaded.scoreNames().filterTo(HashSet()) { name ->
+                wdTagIndex[name]?.let { wdSuppressed[it] } != false
+            }
+            val details = loaded.defs.filter { rule ->
+                rule.tagType == "general" && (ActionRules.prioritize(rule) ||
+                    rule.rules.any { group -> group.any(missing::contains) })
+            }
+            sharedColumns = loaded.scoreNames() - missing - RATING_NAMES
+            subjectColumns = loaded.defs.asSequence().filter(SubjectPolicy::targets)
+                .flatMap { it.rules.flatten() }.filter { it in sharedColumns }.toHashSet()
+            detailIds = details.mapTo(HashSet()) { it.id } - RATING_NAMES
+            expertColumns = missing + details.flatMap { it.rules.flatten() } +
+                setOf("furry", "furry_male", "furry_female", "comic", "realistic", "photorealistic", "3d", "cosplay", "no_humans")
+            catalog = loaded
         }
     }
 
+    @Synchronized
     private fun ensureJtpMetadataLoaded() {
         if (jtpEntries.isNotEmpty()) return
         val bytes = readVerifiedAssetBytes(ASSET_JTP_TAGS, JTP_TAGS_SHA256)
@@ -803,7 +874,6 @@ open class AutoTagger(private val context: Context) {
             "JTP-3 词表数量异常：${list.size}，应为 $JTP_TAG_COUNT"
         }
         jtpEntries = list
-        jtpIndex = list.withIndex().associate { it.value.tag to it.index }
     }
 
     private fun cleanupLegacyExtractedModels() {
@@ -961,9 +1031,10 @@ open class AutoTagger(private val context: Context) {
         onStage: (String, Float) -> Unit = { _, _ -> },
     ): TaggingResult {
         ensureLoaded {}
+        val itemTraceId = if (RatingTrace.enabled) java.util.UUID.randomUUID().toString() else null
         val gifInfo = GifHeaderParser.inspect(file)
         if (gifInfo.isGif && gifInfo.frameCount > 1) {
-            return tagAnimatedGif(file, displayName, gifInfo, onStage)
+            return tagAnimatedGif(file, displayName, gifInfo, onStage, itemTraceId)
         }
         onStage("正在解码图片…", TaggingStageWeights.DECODE)
         val rawDecoded = if (gifInfo.isGif) {
@@ -971,22 +1042,23 @@ open class AutoTagger(private val context: Context) {
         } else {
             decodeBitmap(file)
         } ?: throw IllegalStateException("无法解码图片")
-        val decoded = if (gifInfo.isGif) compositeOnWhite(rawDecoded) else rawDecoded
+        val decoded = compositeOnWhite(rawDecoded)
         val bitmap = limitBitmap(decoded, 2048)
         return try {
+            recordVisualModelConfig()
+            TaggingDiagnostics.workerEvent("decode_end")
             onStage("正在识别主画面特征…", TaggingStageWeights.MAIN_MODEL)
-            val wd = runWdConvNext(bitmap)
+            val wd = runWdConvNext(bitmap, includeFeatures = !options.repairSubjectsOnly)
             val wdProbs = wd.probs
-            val fullScores = wd.scores
+            val fullScores = HashMap(wd.scores)
+            val assessment = readRatingScore(bitmap, fullScores, traceId = itemTraceId, frameMs = 0L, cropId = "full")
             val studentGate = wd.gate
             // c6 已移除：直接复用 student_pro 自带的 aesthetic_score（同一路输出，精度不变）。
             val studentAesthetic = wd.aesthetic
-            var fusedScores: MutableMap<String, Float> = HashMap(fullScores)
+            var fusedScores: MutableMap<String, Float> = fullScores
             var usedHigh = false
 
-            // 批量打标默认关闭多视野裁剪：这是批量提速最大的一刀。
-            // 只有单图手动「精标」（manualPrecise && HIGH）才跑 TTA。
-            val shouldRunTta = if (!TaggingGates.shouldRunMultiCrop(options.mode, options.manualPrecise)) {
+            val shouldRunTta = if (options.repairSubjectsOnly || !TaggingGates.shouldRunMultiCrop(options.mode, options.manualPrecise)) {
                 false
             } else when (options.mode) {
                 TaggingMode.HIGH -> true
@@ -1020,35 +1092,22 @@ open class AutoTagger(private val context: Context) {
                                 "多视野局部增强识别 (${idx + 1}/${crops.size})…",
                                 TaggingStageWeights.detailCrop(idx + 1, crops.size),
                             )
-                            cropScores += runWdConvNext(crop).scores
+                            cropScores += detailScores(crop)
                         }
                     } finally {
                         crops.forEach { it.recycle() }
                     }
-                    fusedScores = mergeMultiCropScores(fullScores, cropScores)
+                    fusedScores = mergeMultiCropScores(fullScores, cropScores, subjectColumns)
                 }
             }
 
-            // v2 Camie 双模型融合：16G+ 全量；8G/12G 按路由触发或串行高精开关
-            if (shouldRunCamie(fusedScores)) {
-                onStage("正在运行高精融合模型…", TaggingStageWeights.CAMIE_FUSION)
-                val camieProbs = runCamie(bitmap)
-                if (camieProbs != null) {
-                    fusedScores = HashMap(
-                        fuseDanbooruScores(fusedScores, camieScoresByName(camieProbs))
-                    )
-                }
-                // 8G/12G 串行策略：融合完立即释放，避免两个大模型同时常驻
-                if (options.memoryTierGb < 16) releaseCamieSession()
-            }
-
-            onStage("正在检测私密分级与身体细节…", TaggingStageWeights.NUDE_DETECT)
-            // 路径 B：Marqo NSFW（index 0 = NSFW）。它同时是 R18 判定与「是否疑似涉敏」的信号，
-            // 必须无条件跑一次——旧实现用已经失效的 A6 224px 模型做门控，门控恒为 0，
-            // 等于把通用视觉辅助整条路关掉。
-            val marqoNsfw = runMarqoNsfw(bitmap)
-            val nudeDetections = if (marqoNsfw > 0f) {
-                NudeDetections(explicitMax = marqoNsfw)
+            onStage("正在识别动作、场景并复核分级…", TaggingStageWeights.NUDE_DETECT)
+            val rawRating = assessment.value
+            val extra = predictSpecialists(wd, rawRating)
+            val safetyScore = extra.rating ?: rawRating
+            val safetyNsfw = safetyScore ?: 0f
+            val nudeDetections = if (safetyNsfw > 0f) {
+                NudeDetections(explicitMax = safetyNsfw)
             } else {
                 NudeDetections()
             }
@@ -1057,7 +1116,7 @@ open class AutoTagger(private val context: Context) {
             onStage("正在分析文字气泡、人脸焦点与画质…", TaggingStageWeights.SIDE_MODELS)
             // 门控：文字检测只在可能含气泡/文字时才跑（普通图直接跳过）。
             val gateNow = studentGate
-            val c2Result = if (TaggingGates.shouldRunTextDetector(gateNow, fusedScores)) {
+            val c2Result = if (!options.repairSubjectsOnly && TaggingGates.shouldRunTextDetector(gateNow, fusedScores)) {
                 runC2TextDetector(bitmap)
             } else {
                 C2TextResult()
@@ -1065,29 +1124,29 @@ open class AutoTagger(private val context: Context) {
             val c4Result = runC4AnimeFace(bitmap)
             // 已移除 c6_aesthetic_q8：直接复用 student_pro 输出的美学分。
             val aestheticScore = studentAesthetic
-            val blockSig = AiFeatureCodec.computeBlockSignature(bitmap, c2Result.cellBoxes)
+            val blockSig = if (options.repairSubjectsOnly) null else AiFeatureCodec.computeBlockSignature(bitmap, c2Result.cellBoxes)
 
             onStage("正在汇总领域标签…", TaggingStageWeights.FINALIZE)
             val mapped = catalog!!.mapScoresDetailed(
+                domain = assessment.subjectDomain,
+                actions = extra.actions,
                 scores = fusedScores,
                 thresholdOverrides = options.thresholdOverrides,
                 profile = options.profile,
                 sensitivity = options.sensitivity,
                 includeCharacterTags = options.includeCharacterTags,
-                maxTags = options.clampedMaxTags,
+                jtpScores = if (options.enableFurryJtp) buildJtpScoreMap(wd.jtp) else emptyMap(),
             )
             val gifMatches = if (gifInfo.isGif) {
                 listOfNotNull(catalog!!.byId["animated_gif"]?.let { it to 0.96f })
             } else {
                 emptyList()
             }
-            val filenameMatches = catalog!!.filenameTags(displayName)
+            val filenameMatches = filenameHints(displayName)
             val mergedPairs = mergeTagPairs(
                 matches = gifMatches + filenameMatches + mapped.matched,
-                maxTags = options.clampedMaxTags,
             )
-            val wdExplicit = fusedScores["explicit"] ?: 0f
-            val isR18 = computeFusedR18(wdExplicit, nudeDetections.explicitMax, 0f)
+            val isR18 = safetyNsfw >= ratingThreshold
             TaggingResult(
                 tags = mergedPairs.map { it.first },
                 isR18 = isR18,
@@ -1095,6 +1154,11 @@ open class AutoTagger(private val context: Context) {
                 tagConfidences = mergedPairs.toMap(),
                 memoryDowngraded = false,
                 wdRawProbs = wdProbs,
+                jtpRawProbs = wd.jtp.takeIf { options.enableFurryJtp && it.isNotEmpty() },
+                semantic = wd.semantic.takeIf { it.isNotEmpty() },
+                visual = wd.visual.takeIf { it.isNotEmpty() },
+                ratingReview = safetyScore == null && !isR18,
+                concepts = mapped.matched.associate { it.first.id to it.second },
                 wdCategories = wdTagCategories,
                 blockHash = blockSig,
                 faceCenterX = c4Result.centerX,
@@ -1115,15 +1179,23 @@ open class AutoTagger(private val context: Context) {
         displayName: String,
         gifInfo: GifInfo,
         onStage: (String, Float) -> Unit,
+        traceId: String? = null,
     ): TaggingResult {
         val tagScores = HashMap<String, Float>()
         val tagHits = HashMap<String, Int>()
+        val countSamples = ArrayList<TimedConcept>()
         var framesSeen = 0
-        var isR18 = false
+        var positiveCount = 0
+        var gifPeak = 0f
+        var peakMs = 0L
+        val seenSignatures = ArrayList<IntArray>()
         var usedHigh = false
         var lastSignature: IntArray? = null
 
-        var bestFrameProbs: FloatArray? = null
+        val sampledMs = ArrayList<Long>()
+        val evidence = LinkedHashMap<String, TimedConcept>()
+        var ratingAvailable = false
+        var bestHeads: StudentHeads? = null
         var bestFrameBitmap: Bitmap? = null
         var bestFrameEnergy = -1f
         var bestFrameBlockHash: ByteArray? = null
@@ -1132,11 +1204,19 @@ open class AutoTagger(private val context: Context) {
         var bestTextRatio = 0f
         var repJpeg: ByteArray? = null
 
-        val durationMs = gifInfo.totalDurationMs.coerceAtLeast(400)
-        val sampleCount = if (options.videoKeyframes) 4 else 6
-        val sampleTimesMs = (0 until sampleCount).map { idx ->
-            ((idx + 0.5) * durationMs / sampleCount).toInt().coerceIn(0, (durationMs - 1).coerceAtLeast(0))
-        }
+        val durationMs = gifInfo.totalDurationMs.coerceAtLeast(1).toLong()
+        val scenes = SceneVectors()
+        val sampleTimesMs = VideoSampling.frameTimesUs(durationMs).map { (it / 1000).toInt() }.distinct().toMutableList()
+        val sampleCount = sampleTimesMs.size
+        val primaryCount = sampleTimesMs.size
+        var baseDecoded = 0
+        var baseSkipped = 0
+        var baseScored = 0
+        var baseMissing = 0
+        var extraPlanned = 0
+        var extraScored = 0
+        var extraMissing = 0
+        var coverage = FrameCoverage(basePlanned = primaryCount)
 
         @Suppress("DEPRECATION")
         val movie = runCatching { android.graphics.Movie.decodeFile(file.absolutePath) }
@@ -1145,9 +1225,18 @@ open class AutoTagger(private val context: Context) {
         var fallbackDecoded = false
 
         try {
-            for (index in sampleTimesMs.indices) {
+            var position = 0
+            while (position < sampleTimesMs.size || position == primaryCount) {
+                if (position == primaryCount) {
+                    if (movie == null) break
+                    sampleTimesMs += FrameEvidence.detailProbesMs(
+                        tagHits, evidence, detailIds, sampledMs, durationMs, 0.65f,
+                    ).map { it.toInt() }
+                    if (position == sampleTimesMs.size) break
+                }
+                val index = position++
                 if (Thread.currentThread().isInterrupted) throw InterruptedException("打标已取消")
-                val baseFrac = 0.05f + 0.78f * index / sampleTimesMs.size
+                val baseFrac = 0.05f + 0.78f * index / (primaryCount + 2)
                 onStage("读取动图关键帧 ${index + 1}/${sampleTimesMs.size}…", baseFrac)
                 val frame = if (movie != null) {
                     drawMovieFrameAt(movie, sampleTimesMs[index], 640)
@@ -1156,8 +1245,11 @@ open class AutoTagger(private val context: Context) {
                     fallbackDecoded = true
                     decodeStaticGifFallback(file, 640) ?: break
                 }
+                if (index < primaryCount) baseDecoded++ else extraPlanned++
                 val limited = limitBitmap(frame, 640)
                 try {
+                    val timeMs = sampleTimesMs[index].toLong()
+                    sampledMs += timeMs
                     val sig = computeFrameSignature(limited)
                     val skip = shouldSkipVideoFrame(
                         isFlat = isFlatFrame(sig),
@@ -1165,24 +1257,34 @@ open class AutoTagger(private val context: Context) {
                         framesAnalysed = framesSeen,
                         isLastSample = index == sampleTimesMs.lastIndex,
                     )
-                    if (skip) continue
+                    if (skip && (index < primaryCount || isFlatFrame(sig))) {
+                        if (index < primaryCount) baseSkipped++
+                        continue
+                    }
+                    // A loop or a detail probe can decode A again after B. Only distinct frames vote.
+                    if (seenSignatures.any { it.contentEquals(sig) }) {
+                        if (index < primaryCount) baseSkipped++
+                        continue
+                    }
+                    seenSignatures.add(sig)
                     lastSignature = sig
                     framesSeen++
 
                     onStage("识别动图关键帧 ${index + 1}/${sampleTimesMs.size}…", baseFrac + 0.05f)
-                    val frameWd = runWdConvNext(limited)
-                    val wdProbs = frameWd.probs
-                    val fullScores = frameWd.scores
-                    val fusedScores: MutableMap<String, Float> = if (options.mode == TaggingMode.HIGH && framesSeen == 1) {
-                        val crops = extractDetailCrops(limited).take(1)
+                    val frameWd = runWdConvNext(limited, includeFeatures = !options.repairSubjectsOnly)
+                    scenes.add(timeMs, frameWd.semantic)
+                    val fullScores = HashMap(frameWd.scores)
+                    val assessment = readRatingScore(limited, fullScores, traceId = traceId, frameMs = timeMs, cropId = "gif")
+                    val fusedScores: MutableMap<String, Float> = if (!options.repairSubjectsOnly && options.mode == TaggingMode.HIGH && framesSeen == 1) {
+                        val crops = extractDetailCrops(limited, firstOnly = true)
                         if (crops.isNotEmpty()) {
                             usedHigh = true
                             val cropScores = try {
-                                crops.map { runWdConvNext(it).scores }
+                                crops.map(::detailScores)
                             } finally {
                                 crops.forEach { it.recycle() }
                             }
-                            mergeMultiCropScores(fullScores, cropScores)
+                            mergeMultiCropScores(fullScores, cropScores, subjectColumns)
                         } else {
                             HashMap(fullScores)
                         }
@@ -1190,36 +1292,55 @@ open class AutoTagger(private val context: Context) {
                         HashMap(fullScores)
                     }
 
-                    // 视频抽帧同样跑一次 Marqo（p(NSFW)，index 0）；不再依赖已失效的 A6 门控。
-                    val marqoNsfw = runMarqoNsfw(limited)
-                    val nudeDetections = if (marqoNsfw > 0f) {
-                        NudeDetections(explicitMax = marqoNsfw)
+                    val rawRating = assessment.value
+                    val extra = predictSpecialists(frameWd, rawRating)
+                    val score = extra.rating ?: rawRating
+                    val safetyNsfw = score ?: 0f
+                    if (score != null) {
+                        ratingAvailable = true
+                        if (index < primaryCount) baseScored++ else extraScored++
+                    } else {
+                        if (index < primaryCount) baseMissing++ else extraMissing++
+                    }
+                    val nudeDetections = if (safetyNsfw > 0f) {
+                        NudeDetections(explicitMax = safetyNsfw)
                     } else {
                         NudeDetections()
                     }
                     applyNudeDetections(fusedScores, nudeDetections)
 
-                    if (computeFusedR18(fusedScores["explicit"] ?: 0f, nudeDetections.explicitMax, 0f)) {
-                        isR18 = true
+                    if (safetyNsfw >= ratingThreshold) {
+                        gifPeak = maxOf(gifPeak, safetyNsfw)
+                        positiveCount++
+                        peakMs = timeMs
                     }
 
                     val mapped = catalog!!.mapScoresDetailed(
+                        domain = assessment.subjectDomain,
+                        actions = extra.actions,
                         scores = fusedScores,
                         thresholdOverrides = options.thresholdOverrides,
                         profile = options.profile,
                         sensitivity = options.sensitivity,
                         includeCharacterTags = options.includeCharacterTags,
+                        jtpScores = if (options.enableFurryJtp) buildJtpScoreMap(frameWd.jtp) else emptyMap(),
                     )
                     for ((definition, confidence) in mapped.matched) {
+                        if (definition.id in FrameEvidence.totalIds) {
+                            countSamples += TimedConcept(definition.id, timeMs, confidence)
+                        }
                         tagScores[definition.id] = maxOf(tagScores[definition.id] ?: 0f, confidence)
                         tagHits[definition.id] = (tagHits[definition.id] ?: 0) + 1
+                        if (confidence > (evidence[definition.id]?.score ?: 0f)) {
+                            evidence[definition.id] = TimedConcept(definition.id, timeMs, confidence)
+                        }
                     }
 
                     val energy = mapped.matched.sumOf { it.second.toDouble() }.toFloat() +
                         mapped.matched.size * 0.04f
                     if (bestFrameBitmap == null || energy > bestFrameEnergy) {
                         bestFrameEnergy = energy
-                        bestFrameProbs = wdProbs
+                        bestHeads = frameWd
                         bestAesthetic = frameWd.aesthetic
                         bestFrameBitmap?.recycle()
                         bestFrameBitmap = limited.copy(Bitmap.Config.ARGB_8888, false)
@@ -1230,51 +1351,101 @@ open class AutoTagger(private val context: Context) {
                 }
             }
 
+            // A single rating peak requires evidence from a distinct adjacent frame.
+            if (positiveCount == 1 && gifPeak < BinaryRating.STRONG && movie != null) {
+                val step = (durationMs / (sampleCount * 2)).coerceIn(20L, 250L)
+                for (time in listOf(peakMs - step, peakMs + step)) {
+                    if (time !in 0 until durationMs || time in sampledMs) continue
+                    if (Thread.currentThread().isInterrupted) throw InterruptedException("打标已取消")
+                    val neighbor = drawMovieFrameAt(movie, time.toInt(), 640)
+                    try {
+                        sampledMs += time
+                        val sig = computeFrameSignature(neighbor)
+                        if (seenSignatures.any { it.contentEquals(sig) }) continue
+                        seenSignatures.add(sig)
+                        extraPlanned++
+                        val neighborWd = runWdConvNext(neighbor, includeFeatures = true)
+                        val raw = readRatingScore(
+                            neighbor, HashMap(neighborWd.scores), traceId = traceId, frameMs = time,
+                            cropId = "gif_neighbor",
+                        ).value
+                        val score = predictSpecialists(neighborWd, raw).rating ?: raw
+                        if (score == null) {
+                            extraMissing++
+                            continue
+                        }
+                        extraScored++
+                        ratingAvailable = true
+                        if (score >= ratingThreshold) {
+                            positiveCount++
+                            break
+                        }
+                    } finally {
+                        neighbor.recycle()
+                    }
+                }
+            }
             val rep = bestFrameBitmap ?: throw IllegalStateException("无法解码动图帧")
             onStage("提取动图画质与特征…", 0.90f)
-            val c2Result = runC2TextDetector(rep)
+            val c2Result = if (options.repairSubjectsOnly) C2TextResult() else runC2TextDetector(rep)
             bestTextRatio = c2Result.textRatio
             bestFace = runC4AnimeFace(rep)
             if (bestAesthetic <= 0f) {
                 bestAesthetic = studentAestheticOf(rep)
             }
-            bestFrameBlockHash = AiFeatureCodec.computeBlockSignature(rep, c2Result.cellBoxes)
-            repJpeg = runCatching {
-                val thumb256 = Bitmap.createScaledBitmap(rep, 256, 256, true)
-                try {
-                    ByteArrayOutputStream().use { bos ->
-                        thumb256.compress(Bitmap.CompressFormat.JPEG, 85, bos)
-                        bos.toByteArray()
-                    }
-                } finally {
-                    if (thumb256 !== rep) thumb256.recycle()
-                }
-            }.getOrNull()
+            if (!options.repairSubjectsOnly) bestFrameBlockHash = AiFeatureCodec.computeBlockSignature(rep, c2Result.cellBoxes)
+            if (!options.repairSubjectsOnly && bestHeads?.semantic?.isNotEmpty() != true) repJpeg = encodeRepresentativeFrame(rep)
+            // Base frames that were never decoded (early break/fallback failure) are missing evidence.
+            baseMissing += (primaryCount - baseDecoded).coerceAtLeast(0)
+            coverage = FrameCoverage(
+                basePlanned = primaryCount,
+                baseDecoded = baseDecoded,
+                baseSkipped = baseSkipped,
+                baseScored = baseScored,
+                baseMissing = baseMissing,
+                extraPlanned = extraPlanned,
+                extraScored = extraScored,
+                extraMissing = extraMissing,
+            )
+            if (RatingTrace.enabled) RatingTrace.recordCoverage(traceId, coverage.toJson())
         } finally {
             bestFrameBitmap?.recycle()
         }
 
         onStage("汇总动图多帧标签…", 0.97f)
         val minHits = if (framesSeen >= 4) 2 else 1
-        val modelMatches = tagScores.entries
+        val dominant = FrameEvidence.dominantCount(countSamples, durationMs)
+        val supported = tagScores.entries
             .filter { (id, confidence) ->
-                (tagHits[id] ?: 0) >= minHits || confidence >= 0.65f
+                id == dominant || (tagHits[id] ?: 0) >= minHits || confidence >= 0.65f
             }
             .mapNotNull { (id, confidence) ->
                 catalog!!.byId[id]?.let { it to confidence }
             }
+        val modelMatches = FrameEvidence.resolve(supported, dominant)
         val gifSelfTag = listOfNotNull(catalog!!.byId["animated_gif"]?.let { it to 0.98f })
         val mergedPairs = mergeTagPairs(
-            matches = gifSelfTag + catalog!!.filenameTags(displayName) + modelMatches,
-            maxTags = options.clampedMaxTags,
+            matches = gifSelfTag + filenameHints(displayName) + modelMatches,
         )
         return TaggingResult(
             tags = mergedPairs.map { it.first },
-            isR18 = isR18,
+            isR18 = positiveCount >= 2 || gifPeak >= BinaryRating.STRONG,
             usedHighAccuracy = usedHigh,
             tagConfidences = mergedPairs.toMap(),
             memoryDowngraded = false,
-            wdRawProbs = bestFrameProbs,
+            wdRawProbs = bestHeads?.probs,
+            jtpRawProbs = bestHeads?.jtp?.takeIf { options.enableFurryJtp && it.isNotEmpty() },
+            semantic = bestHeads?.semantic?.takeIf { it.isNotEmpty() },
+            sceneVectors = scenes.encode(),
+            ratingReview = !ratingAvailable ||
+                coverage.needsReview(positiveUnconfirmed = positiveCount == 1 && gifPeak < BinaryRating.STRONG) ||
+                (positiveCount == 1 && gifPeak < BinaryRating.STRONG) ||
+                fallbackDecoded,
+            concepts = modelMatches.associate { it.first.id to it.second },
+            sampledMs = sampledMs.sorted(),
+            timedTags = modelMatches.mapNotNull { evidence[it.first.id] }
+                .filterNot { it.id in FrameEvidence.totalIds } + countSamples,
+            visual = bestHeads?.visual?.takeIf { it.isNotEmpty() },
             wdCategories = wdTagCategories,
             blockHash = bestFrameBlockHash,
             faceCenterX = bestFace.centerX,
@@ -1284,6 +1455,7 @@ open class AutoTagger(private val context: Context) {
             aestheticScore = bestAesthetic,
             textRatio = bestTextRatio,
             videoRepJpeg = repJpeg,
+            coverage = coverage,
         )
     }
 
@@ -1291,6 +1463,7 @@ open class AutoTagger(private val context: Context) {
         file: File,
         displayName: String,
         fallbackDurationMs: Long?,
+        checkpoint: ByteArray? = null,
         onStage: (String, Float) -> Unit = { _, _ -> },
     ): TaggingResult {
         ensureLoaded {}
@@ -1298,7 +1471,7 @@ open class AutoTagger(private val context: Context) {
         return try {
             onStage("正在读取视频信息…", 0.02f)
             retriever.setDataSource(file.absolutePath)
-            tagVideoFromRetriever(retriever, displayName, fallbackDurationMs, onStage)
+            tagVideoFromRetriever(retriever, displayName, fallbackDurationMs, checkpoint, onStage)
         } finally {
             retriever.release()
         }
@@ -1308,6 +1481,7 @@ open class AutoTagger(private val context: Context) {
         uri: Uri,
         displayName: String,
         fallbackDurationMs: Long?,
+        checkpoint: ByteArray? = null,
         onStage: (String, Float) -> Unit = { _, _ -> },
     ): TaggingResult {
         ensureLoaded {}
@@ -1315,7 +1489,7 @@ open class AutoTagger(private val context: Context) {
         return try {
             onStage("正在读取视频信息…", 0.02f)
             retriever.setDataSource(context, uri)
-            tagVideoFromRetriever(retriever, displayName, fallbackDurationMs, onStage)
+            tagVideoFromRetriever(retriever, displayName, fallbackDurationMs, checkpoint, onStage)
         } finally {
             retriever.release()
         }
@@ -1325,6 +1499,7 @@ open class AutoTagger(private val context: Context) {
         dataSource: MediaDataSource,
         displayName: String,
         fallbackDurationMs: Long?,
+        checkpoint: ByteArray? = null,
         onStage: (String, Float) -> Unit = { _, _ -> },
     ): TaggingResult {
         ensureLoaded {}
@@ -1332,7 +1507,7 @@ open class AutoTagger(private val context: Context) {
         return try {
             onStage("正在流式解析视频帧…", 0.02f)
             retriever.setDataSource(dataSource)
-            tagVideoFromRetriever(retriever, displayName, fallbackDurationMs, onStage)
+            tagVideoFromRetriever(retriever, displayName, fallbackDurationMs, checkpoint, onStage)
         } finally {
             retriever.release()
         }
@@ -1380,6 +1555,20 @@ open class AutoTagger(private val context: Context) {
             runDinoVision(decoded)?.let { AiFeatureCodec.encodeFloat16Vector(it, normalizeFirst = true) }
         } finally {
             decoded.recycle()
+        }
+    }
+
+    internal fun extractPrimaryVectorsForImage(file: File): Pair<ByteArray?, ByteArray?>? {
+        if (wdSlot?.isActive != true) return null
+        val bitmap = decodeBitmap(file, maxSize = 2048) ?: return null
+        try {
+            val (semantic, visual) = runMainEmbedding(bitmap) ?: return null
+            return Pair(
+                semantic.takeIf { it.size == 768 }?.let { AiFeatureCodec.encodeFloat16Vector(it, normalizeFirst = true) },
+                visual.takeIf { it.size == 1024 }?.let { AiFeatureCodec.encodeFloat16Vector(it, normalizeFirst = true) },
+            )
+        } finally {
+            bitmap.recycle()
         }
     }
 
@@ -1458,114 +1647,43 @@ open class AutoTagger(private val context: Context) {
      * Stage 3: Run B3 JTP-3 Hydra on an image, fuse with reconstructed WD sparse scores,
      * and return updated tags + merged WD/JTP sparse vector.
      */
-    open fun runJtp3ForImage(
-        file: File,
-        displayName: String,
-        existingFeature: MediaAiFeatureEntity?,
-        existingIsR18: Boolean,
-    ): JtpStageOutput? {
-        if (wdSlot?.isActive != true) ensureLoaded {}
-        val gifInfo = GifHeaderParser.inspect(file)
-        val decoded = if (gifInfo.isGif) {
-            decodeGifFrameAt(file, (gifInfo.totalDurationMs * 0.45f).toInt(), 1536)
-        } else {
-            decodeBitmap(file, maxSize = 1536)
-        } ?: return null
-        val jtpProbs = try {
-            // v2：直接复用 student_pro_q8 的 jtp_probs（同一张 448 白底图），不再单跑 JTP-3
-            runCatching {
-                runWdConvNext(decoded).jtp
-            }.getOrNull()?.takeIf { it.size == jtpEntries.size }
+    /** Never infer tags or ratings from normalized retrieval weights. */
+    internal open fun extractSparseIndex(file: File): ByteArray? {
+        val info = GifHeaderParser.inspect(file)
+        val bitmap = if (info.isGif) {
+            decodeGifFrameAt(file, (info.totalDurationMs * 0.45f).toInt(), 1536)
+        } else decodeBitmap(file, maxSize = 1536)
+        bitmap ?: return null
+        return try {
+            val output = runWdConvNext(bitmap)
+            if (output.jtp.size != JTP_TAG_COUNT) return null
+            AiFeatureCodec.encodeSparseTags(output.probs, output.jtp, wdTagCategories)
         } finally {
-            decoded.recycle()
-        } ?: return null
-
-        val jtpScores = buildJtpScoreMap(jtpProbs)
-        val wdSparseScores = decodeWdScoreMapFromSparse(existingFeature?.wdJtpSparse)
-
-        val mapped = catalog!!.mapScoresDetailed(
-            scores = wdSparseScores,
-            thresholdOverrides = options.thresholdOverrides,
-            profile = options.profile,
-            sensitivity = options.sensitivity,
-            includeCharacterTags = options.includeCharacterTags,
-            jtpScores = jtpScores,
-            maxTags = options.clampedMaxTags,
-        )
-        val gifMatches = if (gifInfo.isGif) {
-            listOfNotNull(catalog!!.byId["animated_gif"]?.let { it to 0.98f })
-        } else {
-            emptyList()
+            bitmap.recycle()
         }
-        val filenameMatches = catalog!!.filenameTags(displayName)
-        val mergedPairs = mergeTagPairs(
-            matches = gifMatches + filenameMatches + mapped.matched,
-            maxTags = options.clampedMaxTags,
-        )
-        val mergedWdAndJtpSparse = mergeSparseWithJtp(existingFeature?.wdJtpSparse, jtpProbs)
-        val jtpExplicit = maxOf(jtpScores["explicit"] ?: 0f, jtpScores["genitals"] ?: 0f)
-        val isR18 = existingIsR18 || jtpExplicit >= 0.78f
-        return JtpStageOutput(
-            fusedTags = mergedPairs.map { it.first },
-            fusedConfidences = mergedPairs.toMap(),
-            isR18 = isR18,
-            jtpRawProbs = jtpProbs,
-            wdJtpSparse = mergedWdAndJtpSparse,
-        )
-    }
-
-    private fun decodeWdScoreMapFromSparse(wdJtpSparse: ByteArray?): Map<String, Float> {
-        if (wdJtpSparse == null || wdJtpSparse.size < 6 || wdTagNames.isEmpty()) return emptyMap()
-        val out = HashMap<String, Float>()
-        val count = wdJtpSparse.size / 6
-        val bb = ByteBuffer.wrap(wdJtpSparse).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-        for (i in 0 until count) {
-            val key = bb.int
-            val w = AiFeatureCodec.halfToFloat(bb.short)
-            if (key in 0 until wdTagNames.size) {
-                out[wdTagNames[key]] = w.coerceIn(0f, 1f)
-            }
-        }
-        return out
-    }
-
-    private fun mergeSparseWithJtp(existingSparse: ByteArray?, jtpProbs: FloatArray): ByteArray {
-        val wdReconstructed = if (wdTagNames.isNotEmpty() && existingSparse != null && existingSparse.size >= 6) {
-            FloatArray(wdTagNames.size).also { arr ->
-                val bb = ByteBuffer.wrap(existingSparse).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-                for (i in 0 until existingSparse.size / 6) {
-                    val key = bb.int
-                    val w = AiFeatureCodec.halfToFloat(bb.short)
-                    if (key in arr.indices) arr[key] = w
-                }
-            }
-        } else {
-            null
-        }
-        return AiFeatureCodec.encodeSparseTags(
-            wdProbs = wdReconstructed,
-            jtpProbs = jtpProbs,
-            wdCategories = wdTagCategories,
-            jtpCategories = { idx -> jtpEntries.getOrNull(idx)?.category },
-        )
     }
 
     private fun tagVideoFromRetriever(
         retriever: MediaMetadataRetriever,
         displayName: String,
         fallbackDurationMs: Long?,
+        checkpoint: ByteArray?,
         onStage: (String, Float) -> Unit,
     ): TaggingResult {
+        val traceId = if (RatingTrace.enabled) java.util.UUID.randomUUID().toString() else null
         val tagScores = HashMap<String, Float>()
         val tagHits = HashMap<String, Int>()
+        val countSamples = ArrayList<TimedConcept>()
         var framesSeen = 0
-        var isR18 = false
+        val positiveTimesUs = ArrayList<Long>()
+        val seenSignatures = ArrayList<IntArray>()
         var usedHigh = false
         var lastSignature: IntArray? = null
-        var prevTopIds: Set<String>? = null
-        var stableHitStreak = 0
 
-        var bestFrameProbs: FloatArray? = null
+        val sampledMs = ArrayList<Long>()
+        val evidence = LinkedHashMap<String, TimedConcept>()
+        var ratingAvailable = false
+        var bestHeads: StudentHeads? = null
         var bestFrameBitmap: Bitmap? = null
         var bestFrameEnergy = -1f
         var bestFrameBlockHash: ByteArray? = null
@@ -1589,53 +1707,188 @@ open class AutoTagger(private val context: Context) {
             frameWidth = 0
             frameHeight = 0
         }
-        val targetFrameCount = if (options.videoKeyframes) {
-            when {
-                durationMs in 1..14_999 -> 3
-                durationMs in 15_000..89_999 -> 4
-                else -> 5
-            }
-        } else {
-            8
+        val uniform = VideoSampling.frameTimesUs(durationMs)
+        val reducedFastPlan = uniform.size <= 6
+        recordVisualModelConfig()
+        if (reducedFastPlan) TaggingDiagnostics.workerEvent("video_plan", "fast_short_" + uniform.size)
+        val segmented = checkpoint != null && durationMs >= VideoCheckpoint.LONG_VIDEO_MS
+        val planId = "$visualEngineId:routed-14:${options.repairSubjectsOnly}:$ratingThreshold:${options.enableFurryJtp}:${options.sensitivity}:${options.profile}:${options.mode}:${options.includeCharacterTags}:${options.thresholdOverrides.hashCode()}"
+        val saved = VideoCheckpoint.decode(checkpoint, planId, durationMs, uniform.size)
+        val scenes = SceneVectors.decode(saved?.sceneVectors, durationMs) ?: SceneVectors()
+        val frameTimes = (saved?.frameTimes?.takeIf { it.isNotEmpty() }
+            ?: videoSamplePlan(retriever, durationMs, uniform, frameWidth, frameHeight)).toMutableList()
+        val baseCount = frameTimes.size
+        var ratingPeak = saved?.ratingPeak ?: 0f
+        val start = saved?.nextFrame ?: 0
+        var bestFrameUs = -1L
+        if (saved != null) {
+            sampledMs.addAll(saved.sampledMs)
+            framesSeen = saved.framesSeen
+            positiveTimesUs.addAll(saved.positiveTimesUs)
+            ratingAvailable = saved.ratingAvailable
+            usedHigh = saved.usedHigh
+            lastSignature = saved.signature
+            seenSignatures.addAll(saved.previousSignatures)
+            saved.signature?.let { seenSignatures.add(it) }
+            tagHits.putAll(saved.hits)
+            countSamples.addAll(saved.countSamples)
+            evidence.putAll(saved.evidence)
+            saved.evidence.forEach { (id, hit) -> tagScores[id] = hit.score }
+            bestFrameUs = saved.bestFrameUs
+            bestFrameEnergy = saved.bestEnergy
+            bestHeads = saved.bestHeads
+            bestAesthetic = bestHeads?.aesthetic ?: 0f
         }
-        val frameTimes = sampleTimesUs(durationMs, targetFrameCount)
 
         var repJpeg: ByteArray? = null
+        var primaryDecodedCount = 0
+        var fastRatingUncertain = false
+        var baseDecoded = 0
+        var baseSkipped = 0
+        var baseScored = 0
+        var baseMissing = 0
+        var scenePlanned = 0
+        var sceneCovered = 0
+        var extraScored = 0
+        var extraMissing = 0
+        val uniformSet = uniform.toHashSet()
+        val ratingOnlyTimes = HashSet<Long>()
+        val ratingHintKeys = setOf(
+            "furry", "furry_male", "furry_female", "comic", "realistic",
+            "photorealistic", "3d", "cosplay", "no_humans",
+        )
+        var ratingHints: Map<String, Float> = emptyMap()
+        var coverage = FrameCoverage(basePlanned = baseCount)
         try {
-            for (index in frameTimes.indices) {
+            var position = start
+            while (position < frameTimes.size || position == baseCount) {
+                if (position == baseCount) {
+                    if (positiveTimesUs.isNotEmpty() && durationMs > 0 &&
+                        !BinaryRating.confirmed(ratingPeak, positiveTimesUs)
+                    ) {
+                        val stepUs = (durationMs * 1000 / 10).coerceIn(40_000L, 250_000L)
+                        val neighbors = positiveTimesUs.take(3).flatMap { listOf(it - stepUs, it + stepUs) }
+                        val added = neighbors.distinct().filter {
+                            it in 0 until durationMs * 1000L && it !in frameTimes
+                        }
+                        frameTimes.addAll(added)
+                        // Neighbour confirmation only needs the rating chain, not tags/vectors.
+                        ratingOnlyTimes.addAll(added)
+                    } else if (reducedFastPlan && (
+                        fastRatingUncertain || framesSeen < 2 || primaryDecodedCount < baseCount
+                    )) {
+                        val added = fastVideoSupplementalTimesUs(uniform).filter { it !in frameTimes }
+                        frameTimes.addAll(added)
+                        ratingOnlyTimes.addAll(added)
+                    }
+                    val checkedMs = frameTimes.mapTo(HashSet()) { it / 1000L }
+                    frameTimes.addAll(FrameEvidence.detailProbesMs(
+                        tagHits, evidence, detailIds, checkedMs, durationMs, 0.68f,
+                    ).map { it * 1000L })
+                    if (position == frameTimes.size) break
+                }
+                if (segmented && position < baseCount && position - start >= VideoCheckpoint.SEGMENT_FRAMES) {
+                    val segment = VideoCheckpoint(
+                        position, sampledMs, framesSeen, positiveTimesUs, ratingAvailable, usedHigh,
+                        lastSignature, tagHits, evidence, bestFrameUs, bestFrameEnergy, bestHeads,
+                        countSamples, frameTimes, scenes.encode(), ratingPeak,
+                        previousSignatures = seenSignatures.dropLast(1),
+                    )
+                    throw VideoSegmentReady(segment.encode(planId, durationMs, uniform.size))
+                }
+                val index = position++
                 if (Thread.currentThread().isInterrupted) throw InterruptedException("打标已取消")
                 val timeUs = frameTimes[index]
-                val base = 0.05f + 0.80f * index / frameTimes.size
+                val isBase = index < baseCount
+                val isScene = isBase && timeUs !in uniformSet
+                val base = 0.05f + 0.80f * index / maxOf(baseCount + 2, frameTimes.size)
                 onStage("读取视频关键帧 ${index + 1}/${frameTimes.size}…", base)
-                val frame = extractVideoFrame(retriever, timeUs, frameWidth, frameHeight)
-                    ?: continue
+                val frame = extractVideoFrame(
+                    retriever, timeUs, frameWidth, frameHeight,
+                    exactTime = options.mode != TaggingMode.FAST || (reducedFastPlan && index == 0) ||
+                        index >= baseCount - 1 || timeUs !in uniform,
+                )
+                if (frame == null) {
+                    if (isBase) baseMissing++ else extraMissing++
+                    continue
+                }
+                if (isBase) {
+                    primaryDecodedCount++
+                    baseDecoded++
+                    if (isScene) scenePlanned++
+                }
                 val limited = limitBitmap(frame, 512)
                 try {
+                    val timeMs = timeUs / 1000
+                    sampledMs += timeMs
                     val sig = computeFrameSignature(limited)
                     val skip = shouldSkipVideoFrame(
                         isFlat = isFlatFrame(sig),
                         isNearDuplicate = framesSeen > 0 && isNearDuplicateFrame(sig, lastSignature),
                         framesAnalysed = framesSeen,
-                        isLastSample = index == frameTimes.lastIndex,
+                        isLastSample = index == baseCount - 1,
                     )
-                    if (skip) continue
+                    if (skip && (isBase || isFlatFrame(sig))) {
+                        if (isBase) {
+                            baseSkipped++
+                            if (isScene) sceneCovered++
+                        }
+                        continue
+                    }
+                    // Keyframe fallback may return a previously analysed frame at a new timestamp.
+                    if (seenSignatures.any { it.contentEquals(sig) }) {
+                        if (isBase) {
+                            baseSkipped++
+                            if (isScene) sceneCovered++
+                        }
+                        continue
+                    }
+                    seenSignatures.add(sig)
                     lastSignature = sig
+
+                    // Rating-only supplemental/neighbour frames skip the main model and vectors.
+                    // Specialists need the main-model embeddings, so they keep the full path.
+                    if (timeUs in ratingOnlyTimes && specialists == null) {
+                        val assessment = readRatingScore(
+                            limited, HashMap(ratingHints), traceId = traceId, frameMs = timeMs,
+                            cropId = "rating_only",
+                        )
+                        val score = assessment.value
+                        if (score != null) {
+                            extraScored++
+                            ratingAvailable = true
+                        } else {
+                            extraMissing++
+                        }
+                        if (reducedFastPlan && (score == null || abs(score - ratingThreshold) <= 0.10f)) {
+                            fastRatingUncertain = true
+                        }
+                        if (score != null && score >= ratingThreshold) {
+                            ratingPeak = maxOf(ratingPeak, score)
+                            positiveTimesUs += timeUs
+                        }
+                        continue
+                    }
                     framesSeen++
 
                     onStage("识别视频关键帧 ${index + 1}/${frameTimes.size}…", base + 0.04f)
-                    val frameWd = runWdConvNext(limited)
-                    val wdProbs = frameWd.probs
-                    val fullScores = frameWd.scores
-                    val fusedScores: MutableMap<String, Float> = if (options.mode == TaggingMode.HIGH && framesSeen <= 2) {
-                        val crops = extractDetailCrops(limited).take(1)
+                    val frameWd = runWdConvNext(limited, includeFeatures = !options.repairSubjectsOnly)
+                    scenes.add(timeMs, frameWd.semantic)
+                    val fullScores = HashMap(frameWd.scores)
+                    val assessment = readRatingScore(limited, fullScores, traceId = traceId, frameMs = timeMs, cropId = "frame")
+                    ratingHints = HashMap<String, Float>().also { hints ->
+                        for (key in ratingHintKeys) fullScores[key]?.let { hints[key] = it }
+                    }
+                    val fusedScores: MutableMap<String, Float> = if (!options.repairSubjectsOnly && options.mode == TaggingMode.HIGH && framesSeen <= 2) {
+                        val crops = extractDetailCrops(limited, firstOnly = true)
                         if (crops.isNotEmpty()) {
                             usedHigh = true
                             val cropScores = try {
-                                crops.map { runWdConvNext(it).scores }
+                                crops.map(::detailScores)
                             } finally {
                                 crops.forEach { it.recycle() }
                             }
-                            mergeMultiCropScores(fullScores, cropScores)
+                            mergeMultiCropScores(fullScores, cropScores, subjectColumns)
                         } else {
                             HashMap(fullScores)
                         }
@@ -1643,79 +1896,95 @@ open class AutoTagger(private val context: Context) {
                         HashMap(fullScores)
                     }
 
-                    // A6 fast gate (224px, ~8ms) decides whether 640px NudeNet YOLO needs to run on this frame.
-                    // 视频抽帧同样跑一次 Marqo（p(NSFW)，index 0）；不再依赖已失效的 A6 门控。
-                    val marqoNsfw = runMarqoNsfw(limited)
-                    val nudeDetections = if (marqoNsfw > 0f) {
-                        NudeDetections(explicitMax = marqoNsfw)
+                    val rawRating = assessment.value
+                    val extra = predictSpecialists(frameWd, rawRating)
+                    val score = extra.rating ?: rawRating
+                    val safetyNsfw = score ?: 0f
+                    if (score != null) {
+                        ratingAvailable = true
+                        if (isBase) baseScored++ else extraScored++
+                        if (isScene) sceneCovered++
+                    } else {
+                        if (isBase) baseMissing++ else extraMissing++
+                    }
+                    val nudeDetections = if (safetyNsfw > 0f) {
+                        NudeDetections(explicitMax = safetyNsfw)
                     } else {
                         NudeDetections()
                     }
                     applyNudeDetections(fusedScores, nudeDetections)
 
-                    if (computeFusedR18(fusedScores["explicit"] ?: 0f, nudeDetections.explicitMax, 0f)) {
-                        isR18 = true
+                    if (reducedFastPlan && (
+                        score == null || abs(score - ratingThreshold) <= 0.10f
+                    )) fastRatingUncertain = true
+                    if (safetyNsfw >= ratingThreshold) {
+                        ratingPeak = maxOf(ratingPeak, safetyNsfw)
+                        positiveTimesUs += timeUs
                     }
 
                     val mapped = catalog!!.mapScoresDetailed(
+                        domain = assessment.subjectDomain,
+                        actions = extra.actions,
                         scores = fusedScores,
                         thresholdOverrides = options.thresholdOverrides,
                         profile = options.profile,
                         sensitivity = options.sensitivity,
                         includeCharacterTags = options.includeCharacterTags,
+                        jtpScores = if (options.enableFurryJtp) buildJtpScoreMap(frameWd.jtp) else emptyMap(),
                     )
                     for ((definition, confidence) in mapped.matched) {
+                        if (definition.id in FrameEvidence.totalIds) {
+                            countSamples += TimedConcept(definition.id, timeMs, confidence)
+                        }
                         tagScores[definition.id] = maxOf(tagScores[definition.id] ?: 0f, confidence)
                         tagHits[definition.id] = (tagHits[definition.id] ?: 0) + 1
+                        if (confidence > (evidence[definition.id]?.score ?: 0f)) {
+                            evidence[definition.id] = TimedConcept(definition.id, timeMs, confidence)
+                        }
                     }
 
                     val energy = mapped.matched.sumOf { it.second.toDouble() }.toFloat() +
                         mapped.matched.size * 0.04f
-                    if (bestFrameBitmap == null || energy > bestFrameEnergy) {
+                    if (bestHeads == null || energy > bestFrameEnergy) {
+                        bestFrameUs = timeUs
                         bestFrameEnergy = energy
-                        bestFrameProbs = wdProbs
+                        bestHeads = frameWd
                         bestAesthetic = frameWd.aesthetic
                         bestFrameBitmap?.recycle()
                         bestFrameBitmap = limited.copy(Bitmap.Config.ARGB_8888, false)
                     }
 
-                    // Early exit when video frames stabilize (loops/static camera/Live2D) after >= 2 distinct frames.
-                    val curTopIds = mapped.matched.take(8).mapTo(HashSet()) { it.first.id }
-                    val prevIds = prevTopIds
-                    if (framesSeen >= 2 && prevIds != null && prevIds.isNotEmpty() && curTopIds.isNotEmpty()) {
-                        val overlap = curTopIds.count { it in prevIds }.toFloat() / curTopIds.size
-                        if (overlap >= 0.80f) {
-                            stableHitStreak++
-                            if (stableHitStreak >= 1 && framesSeen >= 2 && targetFrameCount >= 4) {
-                                break
-                            }
-                        }
-                    }
-                    prevTopIds = curTopIds
                 } finally {
                     if (limited !== frame) frame.recycle()
                     limited.recycle()
                 }
             }
 
-            bestFrameBitmap?.let { rep ->
+            coverage = FrameCoverage(
+                basePlanned = baseCount,
+                baseDecoded = baseDecoded,
+                baseSkipped = baseSkipped,
+                baseScored = baseScored,
+                baseMissing = baseMissing,
+                scenePlanned = scenePlanned,
+                sceneCovered = sceneCovered,
+                extraPlanned = (frameTimes.size - baseCount).coerceAtLeast(0),
+                extraScored = extraScored,
+                extraMissing = extraMissing,
+            )
+            if (RatingTrace.enabled) RatingTrace.recordCoverage(traceId, coverage.toJson())
+            if (framesSeen == 0) throw IllegalArgumentException("视频没有可解码的帧")
+            if (!options.repairSubjectsOnly && bestFrameBitmap == null && bestFrameUs >= 0L) {
+                bestFrameBitmap = extractVideoFrame(retriever, bestFrameUs, frameWidth, frameHeight, exactTime = true)
+            }
+            if (!options.repairSubjectsOnly) bestFrameBitmap?.let { rep ->
                 onStage("提取视频封面特征与画质评分…", 0.90f)
                 if (bestAesthetic <= 0f) {
                     bestAesthetic = studentAestheticOf(rep)
                 }
                 bestFace = runC4AnimeFace(rep)
                 bestFrameBlockHash = AiFeatureCodec.computeBlockSignature(rep, emptyList())
-                repJpeg = runCatching {
-                    val thumb256 = Bitmap.createScaledBitmap(rep, 256, 256, true)
-                    try {
-                        ByteArrayOutputStream().use { bos ->
-                            thumb256.compress(Bitmap.CompressFormat.JPEG, 85, bos)
-                            bos.toByteArray()
-                        }
-                    } finally {
-                        if (thumb256 !== rep) thumb256.recycle()
-                    }
-                }.getOrNull()
+                if (!options.repairSubjectsOnly && bestHeads?.semantic?.isNotEmpty() != true) repJpeg = encodeRepresentativeFrame(rep)
             }
         } finally {
             bestFrameBitmap?.recycle()
@@ -1723,24 +1992,42 @@ open class AutoTagger(private val context: Context) {
 
         onStage("正在汇总视频标签…", 0.97f)
         val minHits = if (framesSeen >= 4) 2 else 1
-        val modelMatches = tagScores.entries
+        val dominant = FrameEvidence.dominantCount(countSamples, durationMs)
+        val supported = tagScores.entries
             .filter { (id, confidence) ->
-                (tagHits[id] ?: 0) >= minHits || confidence >= 0.68f
+                id == dominant || (tagHits[id] ?: 0) >= minHits || confidence >= 0.68f
             }
             .mapNotNull { (id, confidence) ->
                 catalog!!.byId[id]?.let { it to confidence }
             }
+        val modelMatches = FrameEvidence.resolve(supported, dominant)
         val mergedPairs = mergeTagPairs(
-            matches = catalog!!.filenameTags(displayName) + modelMatches,
-            maxTags = options.clampedMaxTags,
+            matches = filenameHints(displayName) + modelMatches,
         )
         return TaggingResult(
             tags = mergedPairs.map { it.first },
-            isR18 = isR18,
+            isR18 = BinaryRating.confirmed(ratingPeak, positiveTimesUs),
             usedHighAccuracy = usedHigh,
             tagConfidences = mergedPairs.toMap(),
             memoryDowngraded = false,
-            wdRawProbs = bestFrameProbs,
+            wdRawProbs = bestHeads?.probs,
+            jtpRawProbs = bestHeads?.jtp?.takeIf { options.enableFurryJtp && it.isNotEmpty() },
+            semantic = bestHeads?.semantic?.takeIf { it.isNotEmpty() },
+            sceneVectors = scenes.encode(),
+            ratingReview = coverage.needsReview(
+                positiveUnconfirmed = positiveTimesUs.isNotEmpty() &&
+                    !BinaryRating.confirmed(ratingPeak, positiveTimesUs),
+            ) || !ratingAvailable ||
+                (positiveTimesUs.isEmpty() && if (reducedFastPlan) {
+                    primaryDecodedCount < baseCount || fastRatingUncertain
+                } else {
+                    durationMs <= 0L || sampledMs.size < baseCount
+                }),
+            concepts = modelMatches.associate { it.first.id to it.second },
+            sampledMs = sampledMs.distinct().sorted(),
+            timedTags = modelMatches.mapNotNull { evidence[it.first.id] }
+                .filterNot { it.id in FrameEvidence.totalIds } + countSamples,
+            visual = bestHeads?.visual?.takeIf { it.isNotEmpty() },
             wdCategories = wdTagCategories,
             blockHash = bestFrameBlockHash,
             faceCenterX = bestFace.centerX,
@@ -1750,24 +2037,21 @@ open class AutoTagger(private val context: Context) {
             aestheticScore = bestAesthetic,
             textRatio = 0f,
             videoRepJpeg = repJpeg,
+            coverage = coverage,
         )
     }
 
     /**
-     * R18 融合：**双路 OR，任一触发即判 R18**，绝不要求两路同时满足。
-     *
-     * - 路径 A（二次元 / 兽人主力）：Arcana-Matto 的 `rating:explicit` 或核心显性 R18 标签
-     *   融合分 ≥ [TagCatalog.R18_THRESHOLD]；
-     * - 路径 B（通用视觉辅助）：Marqo NSFW 的 **p(NSFW) = logits[0]** ≥ [MARQO_NSFW_THRESHOLD]；
-     * - [legacyA6] 仅保留旧签名兼容：A6 MobileNet 已随资产替换下线，调用方恒传 0。
+     * LEGACY: no production caller since the routed rating pipeline (RatingPipeline/BinaryRating).
+     * Kept only for old fixture tests; do not use for new rating logic.
      */
+    @Deprecated("Legacy cached-score helper; production rating uses RatingPipeline/BinaryRating.")
     internal fun computeFusedR18(
         wdExplicit: Float,
         nudeExplicit: Float,
         legacyA6: Float = 0f,
     ): Boolean =
-        wdExplicit >= TagCatalog.R18_THRESHOLD ||
-            nudeExplicit >= MARQO_NSFW_THRESHOLD ||
+        BinaryRating.positive(wdExplicit, nudeExplicit) ||
             legacyA6 >= 0.72f ||
             (legacyA6 >= 0.48f && maxOf(wdExplicit, nudeExplicit) >= 0.30f)
 
@@ -1776,31 +2060,66 @@ open class AutoTagger(private val context: Context) {
         timeUs: Long,
         frameWidth: Int,
         frameHeight: Int,
+        exactTime: Boolean = false,
     ): Bitmap? {
+        val preferred = if (exactTime) MediaMetadataRetriever.OPTION_CLOSEST else MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+        val fallback = if (exactTime) MediaMetadataRetriever.OPTION_CLOSEST_SYNC else MediaMetadataRetriever.OPTION_CLOSEST
         if (frameWidth > 0 && frameHeight > 0) {
             retriever.getScaledFrameAtTime(
                 timeUs,
-                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                preferred,
                 frameWidth,
                 frameHeight,
             )?.let { return it }
             retriever.getScaledFrameAtTime(
                 timeUs,
-                MediaMetadataRetriever.OPTION_CLOSEST,
+                fallback,
                 frameWidth,
                 frameHeight,
             )?.let { return it }
         }
-        return retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-            ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+        return retriever.getFrameAtTime(timeUs, preferred)
+            ?: retriever.getFrameAtTime(timeUs, fallback)
+    }
+
+    private fun videoSamplePlan(
+        retriever: MediaMetadataRetriever,
+        durationMs: Long,
+        uniform: List<Long>,
+        width: Int,
+        height: Int,
+    ): List<Long> {
+        if (durationMs < VideoCheckpoint.LONG_VIDEO_MS || width <= 0 || height <= 0) return uniform
+        val probes = ArrayList<Pair<Long, IntArray>>()
+        val scale = 96f / maxOf(width, height)
+        // 1 fps sampling can produce up to 240 frames; keep the low-resolution scene probe
+        // budget bounded (<= 120) instead of growing with the frame count.
+        val probeCount = minOf(120, maxOf(8, uniform.size))
+        for (time in sampleTimesUs(durationMs, probeCount)) {
+            if (Thread.currentThread().isInterrupted) throw InterruptedException("打标已取消")
+            val frame = try {
+                retriever.getScaledFrameAtTime(
+                    time, MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    (scale * width).toInt().coerceAtLeast(1), (scale * height).toInt().coerceAtLeast(1),
+                )
+            } catch (_: IllegalArgumentException) {
+                null
+            } ?: continue
+            try {
+                probes += time to computeFrameSignature(frame)
+            } finally {
+                frame.recycle()
+            }
+        }
+        return FrameEvidence.scenePlan(uniform, probes)
     }
 
     private fun sampleTimesUs(durationMs: Long, frameCount: Int): List<Long> {
         if (durationMs <= 0) return listOf(0L)
-        val durationUs = durationMs * 1000
+        val lastUs = (durationMs.coerceAtMost(Long.MAX_VALUE / 1000) * 1000 - 1).coerceAtLeast(0)
         return (0 until frameCount).map { index ->
-            ((index + 0.5) * durationUs / frameCount).toLong()
-        }
+            (index.toDouble() / (frameCount - 1).coerceAtLeast(1) * lastUs).toLong()
+        }.distinct()
     }
 
     /**
@@ -1817,7 +2136,8 @@ open class AutoTagger(private val context: Context) {
         threads: Int,
         allowAccel: Boolean,
     ): OrtSession {
-        fun make(cpuOnly: Boolean): OrtSession {
+        fun make(cpuOnly: Boolean): Pair<OrtSession, TaggingAcceleration> {
+            var registered = TaggingAcceleration.CPU
             val sessionOptions = OrtSession.SessionOptions().apply {
                 setIntraOpNumThreads(threads)
                 setInterOpNumThreads(1)
@@ -1830,13 +2150,15 @@ open class AutoTagger(private val context: Context) {
                 if (!cpuOnly && allowAccel) {
                     when (options.acceleration) {
                         TaggingAcceleration.NNAPI -> runCatching { addNnapi() }
+                            .onSuccess { registered = TaggingAcceleration.NNAPI }
                         TaggingAcceleration.QNN -> runCatching { addQnn(mapOf("backend_type" to "htp")) }
+                            .onSuccess { registered = TaggingAcceleration.QNN }
                         TaggingAcceleration.CPU -> Unit
                     }
                 }
             }
             return try {
-                env.createSession(buffer.duplicate(), sessionOptions).also { sessionOptions.close() }
+                env.createSession(buffer.duplicate(), sessionOptions).also { sessionOptions.close() } to registered
             } catch (e: Throwable) {
                 sessionOptions.close()
                 throw e
@@ -1845,16 +2167,18 @@ open class AutoTagger(private val context: Context) {
         val label = "session(${buffer.remaining() / 1048576}MiB accel=${options.acceleration})"
         val started = SystemClock.elapsedRealtime()
         return try {
-            make(cpuOnly = false).also {
+            make(cpuOnly = false).also { (_, provider) ->
+                if (allowAccel) wdRegisteredProvider = provider
                 AppLogger.model("AutoTagger", label, "load", SystemClock.elapsedRealtime() - started)
-            }
+            }.first
         } catch (e: Throwable) {
             if (e is java.util.concurrent.CancellationException) throw e
             // 完整异常栈入日志：真机 NNAPI/QNN 回退与 ONNX 算子缺失都靠它定位。
             AppLogger.model("AutoTagger", label, "load_failed", SystemClock.elapsedRealtime() - started, e)
-            make(cpuOnly = true).also {
+            make(cpuOnly = true).also { (_, provider) ->
+                if (allowAccel) wdRegisteredProvider = provider
                 AppLogger.model("AutoTagger", label, "load_cpu_fallback", SystemClock.elapsedRealtime() - started)
-            }
+            }.first
         }
     }
 
@@ -1934,7 +2258,7 @@ open class AutoTagger(private val context: Context) {
     fun diagnoseImage(file: File, displayName: String): TagDiagnostics {
         ensureLoaded {}
         val decoded = decodeBitmap(file) ?: throw IllegalStateException("无法解码图片")
-        val bitmap = limitBitmap(decoded, 2048)
+        val bitmap = limitBitmap(compositeOnWhite(decoded), 2048)
         return try {
             diagnoseBitmap(bitmap, displayName)
         } finally {
@@ -1986,43 +2310,62 @@ open class AutoTagger(private val context: Context) {
     ): TagDiagnostics {
         val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
             ?.toLongOrNull() ?: fallbackDurationMs ?: 0L
-        val timeUs = if (durationMs > 0) durationMs * 1000 / 6 else 0L
+        val times = VideoSampling.frameTimesUs(durationMs)
+        val timeUs = times[times.size / 2]
         val frame = extractVideoFrame(retriever, timeUs, 0, 0)
             ?: throw IllegalStateException("无法读取视频帧")
         val limited = limitBitmap(frame, 1280)
         return try {
-            diagnoseBitmap(limited, displayName)
+            val result = diagnoseBitmap(limited, displayName)
+            result.copy(rawStats = "视频单帧预览 $timeUs μs · " + result.rawStats)
         } finally {
             if (limited !== frame) frame.recycle()
             limited.recycle()
         }
     }
 
+    private val specialists by lazy { SpecialistHeads.load(context) }
+    // An unverified filename cannot override a trained visual head.
+    private fun filenameHints(name: String): List<Pair<TagRule, Float>> {
+        if (options.repairSubjectsOnly) return emptyList()
+        val hints = catalog!!.filenameTags(name).filterNot {
+            it.first.id in detailIds || SubjectPolicy.targets(it.first) || !SubjectPolicy.allow(it.first, RoutedRating.Domain.PHOTO)
+        }
+        val heads = specialists ?: return hints
+        return hints.filterNot { heads.coversAction(wdAssetSha, it.first.id) }
+    }
+
+    private fun predictSpecialists(wd: StudentHeads, rating: Float?) =
+        specialists?.predict(wdAssetSha, wd.semantic, wd.visual, rating) ?: SpecialistResult()
+
     private fun diagnoseBitmap(bitmap: Bitmap, displayName: String): TagDiagnostics {
-        val wd = runWdConvNext(bitmap, includeAll = true)
+        val wd = runWdConvNext(bitmap, includeAll = true, includeFeatures = true)
         val rawScores = wd.scores
         val mutableScores = HashMap(rawScores)
-        val nudeDetections = runNudeDetections(bitmap)
+        val trace = StringBuilder()
+        val assessment = readRatingScore(bitmap, mutableScores, trace)
+        val rawRating = assessment.value
+        val extra = predictSpecialists(wd, rawRating)
+        val nudeDetections = NudeDetections(explicitMax = extra.rating ?: rawRating ?: 0f)
         applyNudeDetections(mutableScores, nudeDetections)
-        val marqoNsfw = nudeDetections.explicitMax
+        val safetyNsfw = nudeDetections.explicitMax
         val c2 = runC2TextDetector(bitmap)
         val c4 = runC4AnimeFace(bitmap)
         val aes = wd.aesthetic
 
-        val filenameMatches = catalog!!.filenameTags(displayName)
-        val matches = catalog!!.mapScores(
+        val filenameMatches = filenameHints(displayName)
+        val matches = catalog!!.mapScoresDetailed(
+            domain = assessment.subjectDomain,
+            actions = extra.actions,
             scores = mutableScores,
+            jtpScores = if (options.enableFurryJtp) buildJtpScoreMap(wd.jtp) else emptyMap(),
             thresholdOverrides = options.thresholdOverrides,
             profile = options.profile,
             sensitivity = options.sensitivity,
             includeCharacterTags = options.includeCharacterTags,
-        ) + filenameMatches
+        ).matched + filenameMatches
 
-        val isR18 = computeFusedR18(
-            mutableScores["explicit"] ?: 0f,
-            nudeDetections.explicitMax,
-            0f,
-        )
+        val isR18 = safetyNsfw >= ratingThreshold
 
         return TagDiagnostics(
             fileName = displayName,
@@ -2039,13 +2382,17 @@ open class AutoTagger(private val context: Context) {
             tagCount = wdTagNames.size,
             modelStatus = modelStatus,
             filenameTags = filenameMatches.map { it.first.zh },
-            rawStats = lastRawStats + " | " + fortunaSideStatus(),
+            rawStats = lastRawStats + " | " + (if (wd.fortuna != null) "Fortuna 已运行" else "Fortuna 未运行") +
+                " | 专项分类头=" + SpecialistHeads.statusLabel(context) +
+                " | 文字检测=" + if (ppOcrDetSlot?.isActive == true) "PP-OCRv4 已加载" else "PP-OCRv4 未加载/资源缺失" +
+                " | 评分模型降级=" + experts.unavailableNames().ifEmpty { listOf("无") }.joinToString(",") +
+                " | " + trace,
             thresholdSample = listOf("solo", "multiple", "gag", "white_pantyhose")
                 .mapNotNull { id ->
                     catalog?.byId?.get(id)?.let { "${it.id}=${it.threshold}/${it.excludeThreshold}" }
                 }
                 .joinToString(", "),
-            a6ExplicitScore = marqoNsfw,
+            a6ExplicitScore = safetyNsfw,
             aestheticScore = aes,
             faceCount = c4.faceCount,
             textRatio = c2.textRatio,
@@ -2080,32 +2427,62 @@ open class AutoTagger(private val context: Context) {
         )
     }
 
+    private fun recordVisualModelConfig() {
+        if (!TaggingDiagnostics.enabled) return
+        // ORT can still assign individual operations to CPU. This records registration, not placement.
+        TaggingDiagnostics.workerEvent(
+            "visual_config",
+            "engine=" + visualEngineId + ";side=" + visualInputSide + ";threads=" + lastThreads +
+                ";requested=" + options.acceleration + ";registered=" + wdRegisteredProvider,
+        )
+    }
+
     private fun runWdConvNext(
         bitmap: Bitmap,
         includeAll: Boolean = false,
+        includeFeatures: Boolean = false,
     ): StudentHeads {
         val slot = wdSlot ?: throw IllegalStateException("ConvNeXt v3 未加载")
-        val input = wdConvNextInput(bitmap)
+        val inputSide = visualInputSide
+        val input = wdConvNextInputBuffer(bitmap, inputSide)
         var jtpOut: FloatArray = FloatArray(0)
         var aestheticOut: Float = 0f
+        var semantic = FloatArray(0)
+        var visual = FloatArray(0)
         // 门控在推理前判定一次：门控不过就不读中间张量、不加载侧挂会话。
-        val fortunaWanted = shouldRunFortunaSide()
+        val fortunaWanted = (includeAll || includeFeatures) && shouldRunFortunaSide()
         var fortunaOut: FortunaSideOutputs? = null
+        val startTime = SystemClock.elapsedRealtime()
+        val view = if (includeFeatures) "full" else "detail"
+        TaggingDiagnostics.workerEvent("model_start", view)
         val flat = slot.useSession { session, inputName ->
             val tensor = OnnxTensor.createTensor(
                 env,
-                FloatBuffer.wrap(input),
-                longArrayOf(1, 3, visualInputSide.toLong(), visualInputSide.toLong()),
+                input,
+                longArrayOf(1, 3, inputSide.toLong(), inputSide.toLong()),
             )
             try {
-                session.run(mapOf(inputName to tensor)).use { result ->
+                val available = session.outputNames
+                val outputs = if (fortunaWanted) available else buildSet {
+                    add(if ("logits_d" in available) "logits_d" else available.first())
+                    if ((options.enableFurryJtp || includeAll) && "logits_j" in available) add("logits_j")
+                    if ("aes" in available) add("aes")
+                    if (includeFeatures) {
+                        for (head in listOf("emb_sem", "emb_vis")) if (head in available) add(head)
+                    }
+                }
+                session.run(mapOf(inputName to tensor), outputs).use { result ->
+                    if (includeFeatures) {
+                        semantic = readTensorFloats(result, "emb_sem")
+                        visual = readTensorFloats(result, "emb_vis")
+                    }
                     // v3.2.2 六输出：logits_d / logits_j / aes / emb_sem / emb_vis / sp_64
                     (result.get("logits_j").orElse(null) as? OnnxTensor)?.let { t ->
                         jtpOut = readProbabilityBuffer(t, null)
                     }
                     (result.get("aes").orElse(null) as? OnnxTensor)?.let { t ->
-                        t.floatBuffer.rewind()
-                        if (t.floatBuffer.remaining() > 0) aestheticOut = t.floatBuffer.get(0)
+                        val output = t.floatBuffer
+                        if (output.limit() > 0) aestheticOut = output.get(0)
                     }
                     // 命运之轮：同一份 Result 里顺带取 s2/s3/s4/pooled，喂给侧挂适配器。
                     if (fortunaWanted) fortunaOut = runFortunaSideFrom(result)
@@ -2117,6 +2494,7 @@ open class AutoTagger(private val context: Context) {
                 tensor.close()
             }
         } ?: throw InterruptedException("ConvNeXt v3 会话已关闭")
+        TaggingDiagnostics.workerEvent("model_end", view, SystemClock.elapsedRealtime() - startTime)
         if (flat.size != wdTagNames.size) {
             throw IllegalStateException("ConvNeXt v3 输出 ${flat.size} 与词表 ${wdTagNames.size} 不一致")
         }
@@ -2145,17 +2523,17 @@ open class AutoTagger(private val context: Context) {
                 )
             }
         }
-        val scores = HashMap<String, Float>()
+        val columnCount = if (includeAll) wdTagNames.size else 256
+        val scores = HashMap<String, Float>(columnCount * 4 / 3 + 1)
         if (includeAll) {
             for (index in wdTagNames.indices) {
                 if (wdSuppressed.getOrNull(index) == true) continue
                 scores[wdTagNames[index]] = flat[index]
             }
         } else {
-            for (name in catalog!!.scoreNames()) {
-                val index = wdTagIndex[name] ?: continue
-                if (wdSuppressed.getOrNull(index) == true) continue
-                scores[name] = flat[index]
+            for (index in wdScoreColumns) {
+                val value = flat[index]
+                if (value >= 0.10f) scores[wdTagNames[index]] = value
             }
         }
         return StudentHeads(
@@ -2164,6 +2542,8 @@ open class AutoTagger(private val context: Context) {
             jtp = jtpOut,
             gate = gate,
             aesthetic = aestheticOut,
+            semantic = semantic,
+            visual = visual,
             fortuna = fortunaOut,
         )
     }
@@ -2302,92 +2682,132 @@ open class AutoTagger(private val context: Context) {
         return out
     }
 
-    /**
-     * 内容安全：Marqo NSFW（Apache-2.0，384×384 二分类）。
-     *
-     * 官方 `config.json` 的 `label_names = ["NSFW", "SFW"]` —— **index 0 才是 NSFW**。
-     * 旧实现取 index 1 当 NSFW 概率，等于把「安全」当「露骨」，实机上表现为
-     * 「再明显的 R18 也判不出来」，是本轮漏判的头号根因。
-     *
-     * 旧 NudeNet 的 22 类细粒度（buttocks/feet/armpits）已无对应输出，
-     * 只保留 `explicitMax = p(NSFW)`，其余细类一律 0——宁可少打细分标签，也不伪造分数。
-     */
-    private fun runNudeDetections(bitmap: Bitmap): NudeDetections {
-        val p = runMarqoNsfw(bitmap)
-        return if (p <= 0f) NudeDetections() else NudeDetections(explicitMax = p)
+    private fun detailScores(bitmap: Bitmap): Map<String, Float> {
+        val scores = HashMap(runWdConvNext(bitmap).scores)
+        experts.wd(bitmap, scores, expertColumns, crossCheck)
+        return scores
     }
 
-    /**
-     * 跑一次 Marqo NSFW，返回 **p(NSFW) = softmax(logits)[0]**。
-     *
-     * 失败（模型缺失 / ORT 异常）返回 0：R18 判定的另一条路（Arcana-Matto 的 explicit 标签）
-     * 仍然独立生效，不会因为视觉辅助模型挂掉就把整批图判成安全。
-     */
-    internal fun runMarqoNsfw(bitmap: Bitmap): Float {
-        val slot = ensureNsfwLoaded() ?: return 0f
-        val input = nsfwInput(bitmap)
-        val flat = slot.useSession { session, inputName ->
-            val tensor = OnnxTensor.createTensor(
-                env,
-                FloatBuffer.wrap(input),
-                longArrayOf(1, 3, NUDE_SIZE.toLong(), NUDE_SIZE.toLong()),
-            )
+    private fun readRatingScore(
+        bitmap: Bitmap,
+        scores: MutableMap<String, Float>,
+        trace: StringBuilder? = null,
+        traceId: String? = null,
+        frameMs: Long? = null,
+        cropId: String? = null,
+    ): FrameRating {
+        val levels = experts.wd(bitmap, scores, expertColumns, crossCheck)
+        val full = ratingPipeline.evaluate(bitmap, levels, scores, trace, traceId, frameMs, cropId)
+        val long = maxOf(bitmap.width, bitmap.height)
+        val short = minOf(bitmap.width, bitmap.height)
+        val strip = long >= 2.2f * short
+        if (short < 64 || (!strip && !full.checkRegion)) return full
+        // A disputed regular image gets one centre probe. A strip uses independent panels.
+        val count = if (strip) kotlin.math.ceil(long.toDouble() / short).toInt().coerceIn(2, 5) else 1
+        val span = if (strip) maxOf(short, (long + count - 1) / count).coerceAtMost(long) else 0
+        val panels = ArrayList<Float>(count)
+        for (i in 0 until count) {
+            if (Thread.currentThread().isInterrupted) throw InterruptedException("打标已取消")
+            val panel = if (strip) {
+                val start = (long - span) * i / (count - 1)
+                if (bitmap.height > bitmap.width) Bitmap.createBitmap(bitmap, 0, start, short, span)
+                else Bitmap.createBitmap(bitmap, start, 0, span, short)
+            } else {
+                val edge = (short * 0.80f).toInt()
+                Bitmap.createBitmap(bitmap, (bitmap.width - edge) / 2, (bitmap.height - edge) / 2, edge, edge)
+            }
             try {
-                session.run(mapOf(inputName to tensor)).use { result ->
-                    val output = result.get(0) as OnnxTensor
-                    val buffer = output.floatBuffer
-                    buffer.rewind()
-                    FloatArray(buffer.remaining()).also { buffer.get(it) }
+                val local = HashMap<String, Float>()
+                val grades = experts.wd(panel, local, expertColumns)
+                // hotfix.14: a single panel must not overturn subject evidence (furry / gender /
+                // headcount / species) for the whole image. Only detail-style tags may merge.
+                if (strip && !options.repairSubjectsOnly) mergeCropInto(scores, local, subjectColumns)
+                if ((full.value ?: 0f) < BinaryRating.STRONG) {
+                    val vote = ratingPipeline.evaluate(
+                        panel, grades, local, null, traceId, frameMs,
+                        cropId = (cropId ?: "full") + ":panel_$i",
+                    ).value
+                    if (vote != null) panels.add(vote)
                 }
             } finally {
-                tensor.close()
+                if (panel !== bitmap) panel.recycle()
             }
-        } ?: return 0f
-        return nsfwProbability(flat)
-    }
-
-    /**
-     * Marqo NSFW 预处理：**直接等比拉伸到 384×384**（不中心裁切）→ RGB /255 →
-     * (x-0.5)/0.5 → NCHW。
-     *
-     * 为什么不再「短边缩 384 + 中心裁」：竖构图 / 长条漫会被裁掉上下 20%~60%，
-     * 主体（含关键部位）经常正好落在裁切线外，实测是漏判的第二根因。
-     * ViT-tiny 对轻度长宽比失真不敏感，保内容比保比例更重要。
-     */
-    private fun nsfwInput(bitmap: Bitmap): FloatArray {
-        bitmap.density = Bitmap.DENSITY_NONE
-        val side = NUDE_SIZE
-        val scaled = Bitmap.createScaledBitmap(bitmap, side, side, true)
-        val pixels = IntArray(side * side)
-        scaled.getPixels(pixels, 0, side, 0, 0, side, side)
-        if (scaled !== bitmap) scaled.recycle()
-        val plane = side * side
-        val out = FloatArray(3 * plane)
-        for (i in 0 until plane) {
-            val px = pixels[i]
-            out[i] = (((px ushr 16) and 0xFF) / 255f - 0.5f) / 0.5f
-            out[plane + i] = (((px ushr 8) and 0xFF) / 255f - 0.5f) / 0.5f
-            out[plane * 2 + i] = ((px and 0xFF) / 255f - 0.5f) / 0.5f
         }
-        return out
+        trace?.append(", 局部复核=")?.append(panels)
+        val finalValue = BinaryRating.withPanels(full.value, panels)
+        if (panels.isNotEmpty()) {
+            RatingTrace.recordPanelReview(traceId, frameMs, cropId, panels, finalValue, ratingThreshold)
+        }
+        return full.copy(
+            value = finalValue,
+            evidence = full.evidence?.copy(panels = panels),
+            decision = full.decision?.copy(
+                score = finalValue,
+                isR18 = finalValue != null && finalValue >= ratingThreshold,
+                review = finalValue == null,
+                reason = when {
+                    finalValue == null -> "missing_evidence"
+                    finalValue >= ratingThreshold -> "at_or_above_threshold"
+                    else -> "below_threshold"
+                },
+            ),
+        )
     }
 
-    /**
-     * Marqo 二分类 logits → p(NSFW)。
-     *
-     * `label_names = ["NSFW", "SFW"]`：**index 0 = NSFW**，必须取 [0]。
-     * 用 max 减法做数值稳定 softmax，单测直接钉住「logits=[3,0] → 0.95」这类样例。
-     */
-    internal fun nsfwProbability(flat: FloatArray): Float {
-        if (flat.size < 2) return 0f
-        val a = flat[0]
-        val b = flat[1]
-        if (!a.isFinite() || !b.isFinite()) return 0f
-        val maxV = maxOf(a, b)
-        val ea = kotlin.math.exp((a - maxV).toDouble())
-        val eb = kotlin.math.exp((b - maxV).toDouble())
-        return (ea / (ea + eb)).toFloat().coerceIn(0f, 1f)
+    private class RatingScratch(side: Int) {
+        val pixels = IntArray(side * side)
+        val input = FloatArray(3 * side * side)
     }
+    private val safetyScratch = ThreadLocal<RatingScratch>()
+    private val illustrationScratch = ThreadLocal<RatingScratch>()
+
+    private fun ratingPass(bitmap: Bitmap, anime: Boolean): FloatArray? {
+        try {
+            val slot = (if (anime) ensureAnimeRatingLoaded() else ensureNsfwLoaded()) ?: return null
+            val side = if (anime) 384 else NUDE_SIZE
+            val local = if (anime) illustrationScratch else safetyScratch
+            val scratch = local.get() ?: RatingScratch(side).also { local.set(it) }
+            val scaled = Bitmap.createScaledBitmap(bitmap, side, side, true)
+            try {
+                scaled.getPixels(scratch.pixels, 0, side, 0, 0, side, side)
+            } finally {
+                if (scaled !== bitmap) scaled.recycle()
+            }
+            val plane = side * side
+            val data = scratch.input
+            val multiplier = if (anime) 1f / 127.5f else 1f
+            val offset = if (anime) -1f else 0f
+            for (i in 0 until plane) {
+                val px = scratch.pixels[i]
+                data[i] = ((px ushr 16) and 255) * multiplier + offset
+                data[plane + i] = ((px ushr 8) and 255) * multiplier + offset
+                data[2 * plane + i] = (px and 255) * multiplier + offset
+            }
+            val flat = slot.useSession { session, inputName ->
+                val shape = longArrayOf(1L, 3L, side.toLong(), side.toLong())
+                OnnxTensor.createTensor(env, FloatBuffer.wrap(data), shape).use { tensor ->
+                    session.run(mapOf(inputName to tensor)).use { result ->
+                        val buffer = (result.get(0) as OnnxTensor).floatBuffer
+                        buffer.rewind()
+                        FloatArray(buffer.remaining()).also { buffer.get(it) }
+                    }
+                }
+            } ?: return null
+            // Raw 3-class output is returned so RatingPipeline can convert it and record it as evidence.
+            return flat
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (interrupted: InterruptedException) {
+            throw interrupted
+        } catch (failure: Exception) {
+            TaggingDiagnostics.record(if (anime) "anime_rating_failed" else "rating_failed",
+                TaggingSessionController.current(), failure.javaClass.simpleName)
+            return null
+        }
+    }
+
+    // Legacy two-logit fixtures only. Safety S never uses this decoder.
+    internal fun nsfwProbability(flat: FloatArray): Float = BinaryRating.legacyProbability(flat) ?: 0f
 
     /** 兼容旧签名：解析后包装成 [NudeDetections]。 */
     internal fun parseNsfwLogits(flat: FloatArray): NudeDetections =
@@ -2424,7 +2844,7 @@ open class AutoTagger(private val context: Context) {
         scores: MutableMap<String, Float>,
         detections: NudeDetections,
     ) {
-        if (detections.explicitMax >= TagCatalog.R18_THRESHOLD) {
+        if (detections.explicitMax >= ratingThreshold) {
             scores["explicit"] = maxOf(scores["explicit"] ?: 0f, minOf(0.95f, detections.explicitMax))
         }
         if (detections.feetExposedMax >= 0.48f) {
@@ -2449,7 +2869,7 @@ open class AutoTagger(private val context: Context) {
      * 与原 C2 的消费语义保持一致（漫画分镜与 blockSignature 不受影响）。
      * rec：对前若干框做 CTC 解码得到文本行，仅用于诊断与后续翻译链路。
      */
-    private fun runC2TextDetector(bitmap: Bitmap): C2TextResult {
+    private fun runC2TextDetector(bitmap: Bitmap, recognizeText: Boolean = false): C2TextResult {
         val det = ensurePpOcrDetLoaded() ?: return C2TextResult()
         return runCatching {
             val (rw, rh) = PpOcr.detInputSize(bitmap.width, bitmap.height)
@@ -2482,7 +2902,8 @@ open class AutoTagger(private val context: Context) {
             C2TextResult(
                 textRatio = PpOcr.coverage(boxes, bitmap.width, bitmap.height),
                 cellBoxes = cells,
-                lines = recognizeLines(bitmap, boxes),
+                // Tagging only consumes textRatio/cellBoxes; rec is opt-in for future translation/diagnostics.
+                lines = if (recognizeText) recognizeLines(bitmap, boxes) else emptyList(),
             )
         }.onFailure {
             AppLogger.w("AutoTagger", "PP-OCR 文字链路失败，按无文本处理: ${it.message}")
@@ -2535,7 +2956,6 @@ open class AutoTagger(private val context: Context) {
     private fun runC4AnimeFace(bitmap: Bitmap): C4FaceResult {
         // v1.2.9：c4_anime_face 已移除，anime_head_yv11s 的 YOLOv11 解码尚未接入，
         // 这里安全降级为空人脸结果（人脸焦点标签暂缺），保证不崩、不误判。
-        Log.w("AutoTagger", "人脸检测降级：YOLOv11 解码待补齐，返回空结果")
         return C4FaceResult()
     }
 
@@ -2568,7 +2988,7 @@ open class AutoTagger(private val context: Context) {
                     longArrayOf(1, 3, visualInputSide.toLong(), visualInputSide.toLong()),
                 )
                 try {
-                    session.run(mapOf(inputName to tensor)).use { res ->
+                    session.run(mapOf(inputName to tensor), setOf("emb_sem", "emb_vis")).use { res ->
                         val sem = readTensorFloats(res, "emb_sem")
                         val vis = readTensorFloats(res, "emb_vis")
                         if (sem.isEmpty() || vis.isEmpty()) null else sem to vis
@@ -2654,13 +3074,18 @@ open class AutoTagger(private val context: Context) {
         }
     }.getOrNull()
 
-    private fun buildJtpScoreMap(probs: FloatArray): Map<String, Float> {
+    internal fun buildJtpScoreMap(probs: FloatArray): Map<String, Float> {
+        if (probs.isEmpty()) return emptyMap()
+        // The integrated prediction head can run before a standalone backfill ever loads its vocabulary.
+        ensureJtpMetadataLoaded()
+        require(probs.size == jtpEntries.size) { "兽人细节输出与词表长度不一致" }
         val scores = HashMap<String, Float>()
-        val needed = catalog!!.jtpScoreNames()
-        for (name in needed) {
-            val idx = jtpIndex[name] ?: continue
+        val needed = (catalog ?: TagCatalog.load(context)).jtpScoreNames()
+        for (idx in probs.indices) {
             val p = probs[idx].coerceIn(0f, 1f)
-            if (p > 0.05f) scores[name] = p
+            if (p <= 0.05f) continue
+            val name = jtpEntries[idx].tag
+            if (name in needed) scores[name] = p
         }
         // Propagate parent implications (e.g. canine_penis -> animal_penis, wolf -> canid)
         for (i in probs.indices) {
@@ -2680,7 +3105,18 @@ open class AutoTagger(private val context: Context) {
         return scores
     }
 
-    private fun extractDetailCrops(bitmap: Bitmap): List<Bitmap> {
+    // Only the fallback feature pass consumes a compressed representative frame.
+    private fun encodeRepresentativeFrame(frame: Bitmap): ByteArray? = runCatching {
+        val thumb = Bitmap.createScaledBitmap(frame, 256, 256, true)
+        try {
+            val bytes = ByteArrayOutputStream()
+            if (thumb.compress(Bitmap.CompressFormat.JPEG, 85, bytes)) bytes.toByteArray() else null
+        } finally {
+            if (thumb !== frame) thumb.recycle()
+        }
+    }.getOrNull()
+
+    private fun extractDetailCrops(bitmap: Bitmap, firstOnly: Boolean = false): List<Bitmap> {
         val w = bitmap.width
         val h = bitmap.height
         val minSide = minOf(w, h)
@@ -2690,15 +3126,17 @@ open class AutoTagger(private val context: Context) {
             h > w * 1.28f -> {
                 val side = minOf(w, h)
                 crops += Bitmap.createBitmap(bitmap, 0, 0, side, side)
-                crops += Bitmap.createBitmap(bitmap, 0, (h - side).coerceAtLeast(0), side, side)
-                if (h > w * 1.9f) {
-                    crops += Bitmap.createBitmap(bitmap, 0, ((h - side) / 2).coerceAtLeast(0), side, side)
+                if (!firstOnly) {
+                    crops += Bitmap.createBitmap(bitmap, 0, h - side, side, side)
+                    if (h > w * 1.9f) {
+                        crops += Bitmap.createBitmap(bitmap, 0, (h - side) / 2, side, side)
+                    }
                 }
             }
             w > h * 1.28f -> {
                 val side = minOf(w, h)
                 crops += Bitmap.createBitmap(bitmap, 0, 0, side, side)
-                crops += Bitmap.createBitmap(bitmap, (w - side).coerceAtLeast(0), 0, side, side)
+                if (!firstOnly) crops += Bitmap.createBitmap(bitmap, w - side, 0, side, side)
             }
             else -> {
                 val side = (minSide * 0.72f).toInt().coerceAtLeast(160)
@@ -2750,12 +3188,39 @@ open class AutoTagger(private val context: Context) {
         return totalDiff.toFloat() / signature.size < 3.0f
     }
 
+    private class WdInputScratch(val side: Int) {
+        val pixels = IntArray(side * side)
+        val values = FloatArray(3 * side * side)
+        val tensor: FloatBuffer = ByteBuffer.allocateDirect(values.size * Float.SIZE_BYTES)
+            .order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer()
+    }
+
+    private val wdInputScratch = ThreadLocal<WdInputScratch>()
+
+    /** This thread-local buffer is consumed synchronously before the next call on this thread. */
+    internal fun wdConvNextInputBuffer(bitmap: Bitmap, side: Int = visualInputSide): FloatBuffer {
+        val scratch = wdInputScratch.get()?.takeIf { it.side == side } ?: WdInputScratch(side).also {
+            wdInputScratch.set(it)
+        }
+        fillWdConvNextInput(bitmap, side, scratch.pixels, scratch.values)
+        return scratch.tensor.apply {
+            clear()
+            put(scratch.values)
+            flip()
+        }
+    }
+
     internal fun wdConvNextInput(bitmap: Bitmap): FloatArray {
+        val side = visualInputSide
+        return FloatArray(3 * side * side).also { data ->
+            fillWdConvNextInput(bitmap, side, IntArray(side * side), data)
+        }
+    }
+
+    private fun fillWdConvNextInput(bitmap: Bitmap, side: Int, pixels: IntArray, data: FloatArray) {
         val width = bitmap.width
         val height = bitmap.height
         val sourceSide = maxOf(width, height).coerceAtLeast(1)
-        // 输入边长由视觉引擎决定：标准档 448，Wave2 极速档 384（不能写死）。
-        val side = visualInputSide
         bitmap.density = Bitmap.DENSITY_NONE
         val scaled = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
         scaled.density = Bitmap.DENSITY_NONE
@@ -2772,11 +3237,12 @@ open class AutoTagger(private val context: Context) {
             RectF(left, top, left + drawW, top + drawH),
             Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG),
         )
-        val pixels = IntArray(side * side)
-        scaled.getPixels(pixels, 0, side, 0, 0, side, side)
-        scaled.recycle()
+        try {
+            scaled.getPixels(pixels, 0, side, 0, 0, side, side)
+        } finally {
+            scaled.recycle()
+        }
 
-        val data = FloatArray(3 * side * side)
         // NCHW、BGR、[-1,1]，白底等比居中（v3.2.2 与 Wave2 v2.1 契约一致，仅边长不同）
         val plane = side * side
         var offset = 0
@@ -2786,7 +3252,6 @@ open class AutoTagger(private val context: Context) {
             data[plane * 2 + offset] = ((pixel ushr 16) and 0xFF) / 127.5f - 1f
             offset++
         }
-        return data
     }
 
     internal fun topLeftSquareInput(bitmap: Bitmap, size: Int, padColor: Int): FloatArray {
@@ -2825,17 +3290,14 @@ open class AutoTagger(private val context: Context) {
 
     internal fun mergeTagPairs(
         matches: List<Pair<TagRule, Float>>,
-        maxTags: Int = options.clampedMaxTags,
+        @Suppress("UNUSED_PARAMETER") maxTags: Int = 0,
     ): List<Pair<String, Float>> {
         val merged = LinkedHashMap<String, Float>()
-        for ((definition, confidence) in matches) {
-            merged[definition.zh] = maxOf(merged[definition.zh] ?: 0f, confidence)
-        }
-        if ("白丝" in merged && "高弹运动裤" in merged) {
-            merged.remove("白丝")
+        for ((definition, confidence) in FrameEvidence.resolve(matches)) {
+            val label = catalog?.labelFor(definition) ?: definition.zh
+            merged[label] = maxOf(merged[label] ?: 0f, confidence)
         }
         return merged.entries
-            .take(maxTags.coerceIn(1, 34))
             .map { it.key to it.value }
     }
 
@@ -2966,23 +3428,17 @@ open class AutoTagger(private val context: Context) {
     }
 
     companion object {
-        /**
-         * 路径 B 的默认阈值：Marqo NSFW 的 p(NSFW) 判定边界。
-         *
-         * 实跑核对（`marqo_nsfw_384_q8.onnx` + Python）：普通 SFW 图 p(NSFW) ≈ 0.09~0.13，
-         * 大块肤色合成图 ≈ 0.46~0.51，真实露骨图通常 > 0.9。0.5 是二分类的标准决策边界，
-         * 既不会把正常图误判，也不会像旧实现那样把「安全概率」当「露骨概率」用。
-         */
-        internal const val MARQO_NSFW_THRESHOLD = 0.5f
+        internal const val SAFETY_THRESHOLD = BinaryRating.THRESHOLD
 
         private const val NUDE_CLASSES = 22 // 旧 NudeNet 布局（保留解析兼容）
-        /** Marqo NSFW（Apache-2.0）：384×384 二分类，输出 [1,2] logits。 */
-        private const val NUDE_SIZE = 384
+        /** Safety S outputs three probabilities. */
+        private const val NUDE_SIZE = 224
         private const val WD_TAG_COUNT = 22000
         private const val JTP_TAG_COUNT = 8886
         private const val CASCADE_THRESHOLD = 0.62f
 
         // v3.2.2 蒸馏学生模型（Arcana-Matto v1）：6 输出头，448x448 BGR[-1,1] 白底居中
+        private val RATING_NAMES = setOf("general", "sensitive", "questionable", "explicit")
         private const val ASSET_WD = "models/Arcana-Matto-v1-448-Q8.onnx"
         private const val WD_SHA256 =
             "478a2c0d0c746bdce18a40c17795dff8d46acc54b1e37fad96c28170236289c8"
@@ -3006,9 +3462,9 @@ open class AutoTagger(private val context: Context) {
         private const val WD_CSV_SHA256 =
             "32c34ce5cf4629238f7783fbf903bbd4f7ca2ba3b492236ef0dd7f7d0bfba382"
 
-        private const val ASSET_A6 = "models/marqo_nsfw_384_q8.onnx"
+        private const val ASSET_A6 = "models/image-safety-classifier-s.onnx"
         private const val A6_SHA256 =
-            "916f610fd7f706f85669f020a2e2e2f22b1b14c86b23c544dadeb14be26ad850"
+            "fef443ed68ae25ed693b6fef9e456071692ed3963cff4168acb39c3de6f017e7"
 
         private const val ASSET_C2 = "models/c2_text_det_q8.onnx"
         private const val C2_SHA256 =
@@ -3113,18 +3569,23 @@ open class AutoTagger(private val context: Context) {
         internal fun mergeMultiCropScores(
             fullScores: Map<String, Float>,
             cropScoresList: List<Map<String, Float>>,
+            deny: Set<String> = emptySet(),
         ): MutableMap<String, Float> {
             val fused = HashMap<String, Float>(fullScores)
-            for (cropScores in cropScoresList) {
-                for ((tag, score) in cropScores) {
-                    if (isFullImageOnly(tag)) continue
-                    val attenuated = score * CROP_SCORE_ATTENUATION
-                    if (attenuated > (fused[tag] ?: 0f)) {
-                        fused[tag] = attenuated
-                    }
-                }
-            }
+            for (cropScores in cropScoresList) mergeCropInto(fused, cropScores, deny)
             return fused
+        }
+
+        private fun mergeCropInto(
+            fused: MutableMap<String, Float>,
+            crop: Map<String, Float>,
+            deny: Set<String> = emptySet(),
+        ) {
+            for ((tag, score) in crop) {
+                if (isFullImageOnly(tag) || tag in deny) continue
+                val attenuated = score * CROP_SCORE_ATTENUATION
+                if (attenuated > (fused[tag] ?: 0f)) fused[tag] = attenuated
+            }
         }
 
         internal fun shouldSkipVideoFrame(

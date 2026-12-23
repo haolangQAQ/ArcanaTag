@@ -2,6 +2,7 @@ package com.pictag.app.data
 
 import android.content.Context
 import androidx.compose.runtime.Immutable
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
@@ -52,7 +53,8 @@ data class AppSettings(
     val biometricUnlockEnabled: Boolean = false,
     val ignoredSeriesSignatures: Set<String> = emptySet(),
     val trashRetentionDays: Int = 30,
-    val enableFurryJtp: Boolean = true,
+    /** hotfix.14: opt-in; the bundled e621 head is unreliable on ordinary illustrations. */
+    val enableFurryJtp: Boolean = false,
     val onboardingCompleted: Boolean = false,
     val disclaimerAccepted: Boolean = false,
     val albumLayout: String = "grid",
@@ -132,12 +134,15 @@ class SettingsRepository(private val context: Context) {
         val TRANSLATE_API_SAVED_KEYS = stringPreferencesKey("translate_api_saved_keys_json")
         val TAGGING_SENSITIVITY = stringPreferencesKey("tagging_sensitivity")
         val TAGGING_MAX_TAGS = intPreferencesKey("tagging_max_tags")
+        val AUTOMATIC_TAG_LIMIT = intPreferencesKey("automatic_tag_limit")
         val TAGGING_INCLUDE_CHARACTERS = booleanPreferencesKey("tagging_include_characters")
         val TOUCH_PARTICLES_ENABLED = booleanPreferencesKey("touch_particles_enabled")
         val BIOMETRIC_UNLOCK_ENABLED = booleanPreferencesKey("biometric_unlock_enabled")
         val IGNORED_SERIES_SIGNATURES = stringPreferencesKey("ignored_series_signatures_json")
         val TRASH_RETENTION_DAYS = intPreferencesKey("trash_retention_days")
-        val ENABLE_FURRY_JTP = booleanPreferencesKey("enable_furry_jtp")
+        // hotfix.14: new key so an old persisted `true` (default before this release) falls
+        // back to the safe `false` instead of silently re-enabling the noisy e621 head.
+        val ENABLE_FURRY_JTP = booleanPreferencesKey("enable_furry_jtp_v2")
         val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
         val DISCLAIMER_ACCEPTED = booleanPreferencesKey("disclaimer_accepted")
         val ALBUM_LAYOUT = stringPreferencesKey("album_layout")
@@ -155,9 +160,7 @@ class SettingsRepository(private val context: Context) {
     }
 
     val settings: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
-        val resolvedSens = runCatching {
-            TaggingSensitivity.valueOf(prefs[Keys.TAGGING_SENSITIVITY] ?: TaggingSensitivity.BALANCED.name)
-        }.getOrDefault(TaggingSensitivity.BALANCED)
+        val resolvedSens = TaggingSensitivity.fromStored(prefs[Keys.TAGGING_SENSITIVITY])
         val rawAlbumLayout = prefs[Keys.ALBUM_LAYOUT] ?: "grid"
             val rawAlbumsMainLayout = prefs[Keys.ALBUMS_MAIN_LAYOUT] ?: "grid"
             AppSettings(
@@ -182,7 +185,7 @@ class SettingsRepository(private val context: Context) {
             taggingVideoKeyframes = prefs[Keys.TAGGING_VIDEO_KEYFRAMES] ?: true,
             taggingProfile = prefs[Keys.TAGGING_PROFILE] ?: TaggingProfile.AUTO.name,
             taggingSensitivity = resolvedSens.name,
-            taggingMaxTags = (prefs[Keys.TAGGING_MAX_TAGS] ?: resolvedSens.maxTags).coerceIn(1, 34),
+            taggingMaxTags = resolvedSens.resolveAutomaticLimit(prefs[Keys.AUTOMATIC_TAG_LIMIT], prefs[Keys.TAGGING_MAX_TAGS]),
             taggingIncludeCharacters = prefs[Keys.TAGGING_INCLUDE_CHARACTERS] ?: false,
             touchParticlesEnabled = prefs[Keys.TOUCH_PARTICLES_ENABLED] ?: true,
             biometricUnlockEnabled = prefs[Keys.BIOMETRIC_UNLOCK_ENABLED] ?: false,
@@ -190,7 +193,7 @@ class SettingsRepository(private val context: Context) {
                 prefs[Keys.IGNORED_SERIES_SIGNATURES],
             ),
             trashRetentionDays = (prefs[Keys.TRASH_RETENTION_DAYS] ?: 30).coerceIn(1, 365),
-            enableFurryJtp = prefs[Keys.ENABLE_FURRY_JTP] ?: true,
+            enableFurryJtp = prefs[Keys.ENABLE_FURRY_JTP] ?: false,
             onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
             disclaimerAccepted = prefs[Keys.DISCLAIMER_ACCEPTED] ?: false,
             albumLayout = if (rawAlbumLayout in setOf("grid", "staggered", "list")) rawAlbumLayout else "grid",
@@ -283,13 +286,15 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
-    suspend fun ignoreSeriesSignature(signature: String) {
-        if (signature.isBlank()) return
+    suspend fun ignoreSeriesSignature(signature: String) = ignoreSeriesSignatures(setOf(signature))
+
+    suspend fun ignoreSeriesSignatures(signatures: Set<String>) {
+        if (signatures.isEmpty()) return
         context.settingsDataStore.edit { prefs ->
             val current = SeriesClusterDetector.decodeIgnoredSignatures(
                 prefs[Keys.IGNORED_SERIES_SIGNATURES],
             ).toMutableSet()
-            if (current.add(signature)) {
+            if (current.addAll(signatures.filter(String::isNotBlank))) {
                 prefs[Keys.IGNORED_SERIES_SIGNATURES] =
                     SeriesClusterDetector.encodeIgnoredSignatures(current)
             }
@@ -414,17 +419,38 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun setTaggingDefaults(options: TaggingOptions) {
-        context.settingsDataStore.edit {
-            it[Keys.TAGGING_MODE] = options.mode.name
-            it[Keys.TAGGING_ACCELERATION] = options.acceleration.name
-            it[Keys.TAGGING_OPTIMIZE_GRAPH] = options.optimizeGraph
-            it[Keys.TAGGING_VIDEO_KEYFRAMES] = options.videoKeyframes
-            it[Keys.TAGGING_PROFILE] = options.profile.name
-            it[Keys.TAGGING_SENSITIVITY] = options.sensitivity.name
-            it[Keys.TAGGING_MAX_TAGS] = options.clampedMaxTags
-            it[Keys.TAGGING_INCLUDE_CHARACTERS] = options.includeCharacterTags
-            it[Keys.ENABLE_FURRY_JTP] = options.enableFurryJtp
+        context.settingsDataStore.edit { it.writeTaggingDefaults(options) }
+    }
+
+    /** Merge each UI change into the latest disk state, rather than replaying an older UI snapshot. */
+    suspend fun updateTaggingDefaults(transform: (TaggingOptions) -> TaggingOptions) {
+        context.settingsDataStore.edit { prefs ->
+            val density = TaggingSensitivity.fromStored(prefs[Keys.TAGGING_SENSITIVITY])
+            val current = AppSettings(
+                taggingMode = prefs[Keys.TAGGING_MODE] ?: TaggingMode.FAST.name,
+                taggingAcceleration = prefs[Keys.TAGGING_ACCELERATION] ?: TaggingAcceleration.CPU.name,
+                taggingOptimizeGraph = prefs[Keys.TAGGING_OPTIMIZE_GRAPH] ?: true,
+                taggingVideoKeyframes = prefs[Keys.TAGGING_VIDEO_KEYFRAMES] ?: true,
+                taggingProfile = prefs[Keys.TAGGING_PROFILE] ?: TaggingProfile.AUTO.name,
+                taggingSensitivity = density.name,
+                taggingMaxTags = density.resolveAutomaticLimit(prefs[Keys.AUTOMATIC_TAG_LIMIT], prefs[Keys.TAGGING_MAX_TAGS]),
+                taggingIncludeCharacters = prefs[Keys.TAGGING_INCLUDE_CHARACTERS] ?: false,
+                enableFurryJtp = prefs[Keys.ENABLE_FURRY_JTP] ?: false,
+            ).toTaggingOptions()
+            prefs.writeTaggingDefaults(transform(current))
         }
+    }
+
+    private fun MutablePreferences.writeTaggingDefaults(options: TaggingOptions) {
+        this[Keys.TAGGING_MODE] = options.mode.name
+        this[Keys.TAGGING_ACCELERATION] = options.acceleration.name
+        this[Keys.TAGGING_OPTIMIZE_GRAPH] = options.optimizeGraph
+        this[Keys.TAGGING_VIDEO_KEYFRAMES] = options.videoKeyframes
+        this[Keys.TAGGING_PROFILE] = options.profile.name
+        this[Keys.TAGGING_SENSITIVITY] = options.sensitivity.name
+        this[Keys.AUTOMATIC_TAG_LIMIT] = options.automaticTagLimit.asAutomaticTagLimit()
+        this[Keys.TAGGING_INCLUDE_CHARACTERS] = options.includeCharacterTags
+        this[Keys.ENABLE_FURRY_JTP] = options.enableFurryJtp
     }
 
     suspend fun setPin(pin: String) {

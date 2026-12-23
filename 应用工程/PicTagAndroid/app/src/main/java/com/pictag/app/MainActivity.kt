@@ -45,6 +45,7 @@ import com.pictag.app.data.AppSettings
 import com.pictag.app.data.DepthEstimator
 import com.pictag.app.data.PinVerifyResult
 import com.pictag.app.data.SettingsRepository
+import com.pictag.app.data.TaggingSessionController
 import com.pictag.app.ui.AntigravityTouchOrbitLayer
 import com.pictag.app.ui.BiometricHelper
 import com.pictag.app.ui.LockScreen
@@ -55,6 +56,21 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val pendingSharedUris = MutableStateFlow<List<Uri>>(emptyList())
+
+    override fun onStop() {
+        super.onStop()
+        com.pictag.app.data.TaggingDiagnostics.record("ui_hidden", TaggingSessionController.current())
+    }
+
+    override fun onResume() {
+        super.onResume()
+        TaggingSessionController.ensureForeground()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) TaggingSessionController.ensureForeground()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -247,8 +263,8 @@ class MainActivity : ComponentActivity() {
                                 onBiometricUnlockChange = {
                                     scope.launch { repo.setBiometricUnlockEnabled(it) }
                                 },
-                                onTaggingDefaultsChange = { options ->
-                                    scope.launch { repo.setTaggingDefaults(options) }
+                                onTaggingDefaultsChange = { transform ->
+                                    scope.launch { repo.updateTaggingDefaults(transform) }
                                 },
                                 onFlagSecureChange = { scope.launch { repo.setFlagSecure(it) } },
                                 onSetPin = { pin -> scope.launch { repo.setPin(pin) } },
@@ -270,12 +286,8 @@ class MainActivity : ComponentActivity() {
                                 onMergeTagThresholds = { incoming ->
                                     scope.launch { repo.mergeTagThresholds(incoming) }
                                 },
-                                onIgnoreSeriesSignature = { sig ->
-                                    scope.launch { repo.ignoreSeriesSignature(sig) }
-                                },
-                                onClearIgnoredSeriesSignatures = {
-                                    scope.launch { repo.clearIgnoredSeriesSignatures() }
-                                },
+                                onIgnoreSeriesSignatures = repo::ignoreSeriesSignatures,
+                                onClearIgnoredSeriesSignatures = repo::clearIgnoredSeriesSignatures,
                                 onTrashRetentionDaysChange = { days ->
                                     scope.launch { repo.setTrashRetentionDays(days) }
                                 },

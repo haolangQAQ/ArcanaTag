@@ -1,5 +1,86 @@
 package com.pictag.app.data
 
+import com.pictag.app.TransferUiState
+
+/* Do not use a full bar to imply that an active (or failed) job succeeded. */
+internal fun activeWorkFraction(value: Float): Float =
+    if (value.isFinite()) value.coerceIn(0f, 0.99f) else 0f
+
+internal val TransferUiState.displayFraction: Float?
+    get() = fraction.takeIf { progressKnown && it.isFinite() }?.let {
+        if (running) activeWorkFraction(it) else it.coerceIn(0f, 1f)
+    }
+
+/** Remaining queue snapshot, taken once per batch. Unknown/deferred work suppresses ETA. */
+internal data class TagRecognitionWork(
+    val images: Int,
+    val videos: Int,
+    val videoDurationMs: Long,
+    val videosWithDuration: Int,
+    val waiting: Int,
+) {
+    val total: Int get() = images + videos
+}
+
+/** One estimator per session: never substitute an image duration for a video duration. */
+internal class SessionRecognitionEta {
+    private var imageSampleMs = 0L
+    private var imageSamples = 0
+    private var videoSampleMs = 0L
+    private var videoSamples = 0
+    private var sampledDurationMs = 0L
+    private var durationSamples = 0
+    private var remaining: TagRecognitionWork? = null
+
+    fun setRemaining(work: TagRecognitionWork?) {
+        remaining = work
+    }
+
+    fun record(mediaType: String, durationMs: Long?, elapsedMs: Long) {
+        if (elapsedMs <= 0L) return
+        val duration = durationMs?.takeIf { it > 0L }
+        if (mediaType == "video") {
+            videoSampleMs += elapsedMs
+            videoSamples++
+            if (duration != null) {
+                sampledDurationMs += duration
+                durationSamples++
+            }
+            remaining = remaining?.let { work ->
+                if (work.videos <= 0) null else work.copy(
+                    videos = work.videos - 1,
+                    videoDurationMs = (work.videoDurationMs - (duration ?: 0L)).coerceAtLeast(0L),
+                    videosWithDuration = (work.videosWithDuration - (if (duration != null) 1 else 0)).coerceAtLeast(0),
+                )
+            }
+        } else {
+            imageSampleMs += elapsedMs
+            imageSamples++
+            remaining = remaining?.let { work ->
+                if (work.images <= 0) null else work.copy(images = work.images - 1)
+            }
+        }
+    }
+
+    fun estimate(remainingItems: Int): Long? {
+        val work = remaining ?: return null
+        if (remainingItems <= 0 || work.total != remainingItems || work.waiting > 0) return null
+        if (work.images > 0 && imageSamples < 2 || work.videos > 0 && videoSamples < 2) return null
+        var millis = 0.0
+        if (work.images > 0) millis += imageSampleMs.toDouble() / imageSamples * work.images
+        if (work.videos > 0) {
+            val scale = if (work.videosWithDuration == work.videos && durationSamples == videoSamples &&
+                sampledDurationMs > 0L
+            ) {
+                ((work.videoDurationMs.toDouble() / work.videos) / (sampledDurationMs.toDouble() / durationSamples))
+                    .coerceIn(0.5, 2.0)
+            } else 1.0
+            millis += videoSampleMs.toDouble() / videoSamples * work.videos * scale
+        }
+        return millis.toLong().coerceAtLeast(1L)
+    }
+}
+
 /**
  * #27 单张媒体内部的阶段权重表。
  *
@@ -121,11 +202,7 @@ class TaggingProgressTracker(totalItems: Int = 0) {
 
     /** 当前进度，恒落在 [0, 1]；未冻结时返回 0（调用方应改用"不确定进度"）。 */
     val fraction: Float
-        get() = if (total <= 0) {
-            0f
-        } else {
-            ((completed + currentItemFraction) / total).coerceIn(0f, 1f)
-        }
+        get() = if (frozen) highWater else 0f
 
     /** 发现阶段：生产者报告"目前已知多少项"，未冻结时分母同步增长。 */
     fun discover(known: Int) {
@@ -142,6 +219,7 @@ class TaggingProgressTracker(totalItems: Int = 0) {
         total = maxOf(atTotal, completed, totalKnown).coerceAtLeast(0)
         totalKnown = maxOf(totalKnown, total)
         frozen = true
+        advance()
     }
 
     /** 当前这一张走到单张内部权重 [itemFraction]（0..1）。返回单调化后的总进度。 */
@@ -175,7 +253,10 @@ class TaggingProgressTracker(totalItems: Int = 0) {
     }
 
     private fun advance(): Float {
-        highWater = maxOf(highWater, fraction)
-        return highWater
+        if (frozen && total > 0) {
+            val current = ((completed + currentItemFraction) / total).coerceIn(0f, 1f)
+            highWater = maxOf(highWater, current)
+        }
+        return fraction
     }
 }

@@ -50,11 +50,14 @@ import com.pictag.app.data.TaggingTimeoutException
 import com.pictag.app.data.VaultStats
 import com.pictag.app.data.ViewedMediaEntry
 import com.pictag.app.data.toUi
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.plus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -95,6 +98,9 @@ data class TransferUiState(
     val message: String? = null,
     val failures: List<TaggingFailureItem> = emptyList(),
     val failedCount: Int = 0,
+    val progressKnown: Boolean = total > 0 || fraction > 0f,
+    /** hotfix.15: current session is an explicit retag job (vault overview progress wording). */
+    val retagging: Boolean = false,
 )
 
 enum class TaggingAlertKind {
@@ -167,7 +173,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         .distinctUntilChanged()
         .flatMapLatest { (decoy, filter) ->
             if (decoy) flowOf(PagingData.empty())
-            else repository.pagedMedia(filter).map { paging -> paging.map { it.toUi() } }
+            else repository.pagedGrid(filter).map { paging -> paging.map { it.toUi() } }
         }
         .cachedIn(viewModelScope)
 
@@ -179,7 +185,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         .distinctUntilChanged()
         .flatMapLatest { (decoy, filter) ->
             if (decoy) flowOf(PagingData.empty())
-            else repository.pagedMedia(filter).map { paging -> paging.map { it.toUi() } }
+            else repository.pagedGrid(filter).map { paging -> paging.map { it.toUi() } }
         }
         .cachedIn(viewModelScope)
 
@@ -210,7 +216,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     val aiFeatureSummaries: StateFlow<Map<Long, AiFeatureSummary>> = _decoyMode
         .flatMapLatest { decoy -> if (decoy) flowOf(emptyMap()) else repository.aiFeatureSummaries }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
+        .stateIn(viewModelScope + Dispatchers.Default, SharingStarted.WhileSubscribed(5_000), emptyMap())
 
     val favoriteCount: StateFlow<Int> = _decoyMode
         .flatMapLatest { decoy -> if (decoy) flowOf(0) else repository.favoriteCount }
@@ -245,17 +251,19 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     private val _vaultArchiveState = MutableStateFlow(TransferUiState())
     val vaultArchiveState: StateFlow<TransferUiState> = _vaultArchiveState.asStateFlow()
 
-    private val _importState = MutableStateFlow(TransferUiState())
+    private companion object {
+        val _importState = MutableStateFlow(TransferUiState())
+        val importCoordinator = ImportCoordinator()
+        val importPaused = AtomicBoolean(false)
+        val _moveOriginalUris = MutableStateFlow<List<Uri>>(emptyList())
+        @Volatile var importJob: Job? = null
+    }
+
     val importState: StateFlow<TransferUiState> = _importState.asStateFlow()
 
     /** /#7：选图/文件夹扫描的即时反馈，点击后同一个调用栈内就会更新。 */
     private val _importScanState = MutableStateFlow(TransferUiState())
     val importScanState: StateFlow<TransferUiState> = _importScanState.asStateFlow()
-
-    /** 导入唯一互斥锁，防止连续点击启动第二条导入协程。 */
-    private val importCoordinator = ImportCoordinator()
-    private val importPaused = AtomicBoolean(false)
-    private var importJob: Job? = null
 
     private val _exportState = MutableStateFlow(TransferUiState())
     val exportState: StateFlow<TransferUiState> = _exportState.asStateFlow()
@@ -278,7 +286,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     private val _pendingImport = MutableStateFlow<PendingImport?>(null)
     val pendingImport: StateFlow<PendingImport?> = _pendingImport.asStateFlow()
 
-    private val _moveOriginalUris = MutableStateFlow<List<Uri>>(emptyList())
     val moveOriginalUris: StateFlow<List<Uri>> = _moveOriginalUris.asStateFlow()
 
     private var lastTaggingOptions = TaggingOptions()
@@ -353,7 +360,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             // old whole-file Keystore ciphertext into fast chunked media files.
             delay(1_200)
             if (!_decoyMode.value) {
-                ensureEncryptionOptimized()
+                if (!TaggingSessionController.hasActiveSession()) ensureEncryptionOptimized()
                 runCatching { repository.backfillPerceptualHashesIfNeeded() }
             }
         }
@@ -362,6 +369,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun setDecoyMode(enabled: Boolean) {
         if (_decoyMode.value == enabled) return
         _decoyMode.value = enabled
+    }
+
+    suspend fun restoreInterruptedTagging() {
+        if (_decoyMode.value) return
+        TaggingSessionController.restoreInterruptedImports()
+        viewModelScope.launch(Dispatchers.IO) { repository.backfillConcepts() }
     }
 
     fun updateGalleryFilter(filter: MediaFilterState) {
@@ -425,8 +438,15 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         if (decoy) 0 else count
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
 
-    suspend fun scanAllDuplicateGroups(): List<DuplicateScanGroup> =
-        if (_decoyMode.value) emptyList() else repository.scanAllDuplicateGroups()
+    suspend fun scanExactDuplicateGroups(): List<DuplicateScanGroup> =
+        if (_decoyMode.value) emptyList() else repository.scanExactDuplicateGroups()
+
+    suspend fun scanExactDuplicatesForReview(refreshSmallBacklog: Boolean): MediaRepository.ExactDuplicateReview =
+        if (_decoyMode.value) MediaRepository.ExactDuplicateReview(emptyList(), 0)
+        else repository.scanExactDuplicatesForReview(refreshSmallBacklog)
+
+    suspend fun scanVisualNearGroups(): List<DuplicateScanGroup> =
+        if (_decoyMode.value) emptyList() else repository.scanVisualNearGroups()
 
     /**
      * 相似页「合入 / 新建收藏夹」统一入口（WP3 6.4）。
@@ -436,19 +456,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
      * - 任务挂在 viewModelScope，关闭弹层不会取消；
      * - 成功后才由界面移除候选，失败保留候选并展示原因。
      */
-    /**
-     * 视觉引擎切换：作废旧引擎产出的向量，后续由回填链路按新引擎重算（Wave2）。
-     *
-     * 只作废不自动全量重算——大库重算属于用户可见的长任务，由用户主动触发回填。
-     */
+    private val _searchEngine = MutableStateFlow("")
+    val searchEngine = _searchEngine.asStateFlow()
+
     fun onVisualEngineChanged(engineId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val affected = runCatching { repository.invalidateVectorsForVisualEngine(engineId) }
-                .getOrDefault(0)
-            if (affected > 0) {
-                AppLogger.i("AiEngine", "视觉引擎切换，作废 $affected 项旧向量")
-            }
-        }
+        // Never erase valid index data while the user is browsing performance tiers.
+        _searchEngine.value = repository.selectSearchEngine(engineId)
     }
 
     fun mergeSimilarIntoAlbum(
@@ -494,27 +507,27 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
      *
      * 任务挂在 ViewModel 上，弹层关闭或旋转都不会中断（WP4 7.6）。
      */
+    fun setGalleryScrolling(scrolling: Boolean) {
+        repository.galleryScrolling = scrolling
+    }
+
     fun backfillPixelHashesForDuplicateScan() {
         if (_decoyMode.value) return
-        if (pixelHashJob?.isActive == true) return
-        _pixelHashState.value = PixelHashBackfillState(running = true, message = "正在补充精确像素证据…")
-        pixelHashJob = viewModelScope.launch(Dispatchers.IO) {
+        if (pixelHashJob != null) return
+        _pixelHashState.value = PixelHashBackfillState(running = true, message = "正在核对原图…")
+        pixelHashJob = viewModelScope.launch {
             try {
-                val written = repository.backfillAllPixelHashes { done, total ->
+                repository.backfillAllPixelHashes(onCounts = { counts ->
                     _pixelHashState.value = PixelHashBackfillState(
-                        running = true,
-                        done = done,
-                        total = total,
-                        written = done,
-                        message = "正在补充精确像素证据 $done/$total",
+                        running = true, done = counts.checked, total = counts.total, written = counts.success,
+                        message = "检查 ${counts.checked}/${counts.total} · 成功 ${counts.success} · 失败 ${counts.failed}" +
+                            " · 不支持 ${counts.unsupported} · 来源变化 ${counts.changed}",
                     )
-                }
-                _pixelHashState.value = PixelHashBackfillState(
+                })
+                val final = _pixelHashState.value
+                _pixelHashState.value = final.copy(
                     running = false,
-                    done = 0,
-                    total = 0,
-                    written = written,
-                    message = if (written > 0) "已补充 $written 项精确像素证据" else null,
+                    message = if (final.done == 0) "所有图片都已检查" else final.message,
                 )
             } catch (e: CancellationException) {
                 _pixelHashState.value = PixelHashBackfillState(
@@ -526,7 +539,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 if (!TaggingGates.shouldIsolateFailure(e)) throw e
                 _pixelHashState.value = PixelHashBackfillState(
                     running = false,
-                    message = "补充像素证据失败：${e.message ?: e.javaClass.simpleName}".take(200),
+                    message = "检查图片失败：${e.message ?: e.javaClass.simpleName}".take(200),
                 )
             } finally {
                 pixelHashJob = null
@@ -536,7 +549,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun cancelPixelHashBackfill() {
         pixelHashJob?.cancel()
-        pixelHashJob = null
     }
 
     /**
@@ -578,14 +590,33 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    // Permission queries involve binder calls and can take seconds with a large selection.
+    private var scanJob: Job? = null
+    fun checkImportAccess(uris: List<Uri>, append: Boolean, check: () -> Boolean) {
+        if (_decoyMode.value || uris.isEmpty()) { endFolderScan(); return }
+        scanJob?.cancel()
+        _importScanState.value = TransferUiState(
+            running = true, phase = "scan", stage = "正在检查文件访问权限…", progressKnown = false,
+        )
+        scanJob = viewModelScope.launch {
+            val allow = try {
+                kotlinx.coroutines.withContext(Dispatchers.IO) { check() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) { false }
+            prepareImport(uris, allow, append)
+        }
+    }
+
     fun prepareImport(
         uris: List<Uri>,
         allowExternalLink: Boolean = true,
         append: Boolean = false,
     ) {
-        if (_decoyMode.value || uris.isEmpty()) return
+        if (_decoyMode.value || uris.isEmpty()) { endFolderScan(); return }
         if (importCoordinator.isRunning()) {
-            _importState.value = TransferUiState(message = "已有导入任务进行中，请等待完成或取消")
+            endFolderScan()
+            _importState.value = _importState.value.copy(message = "已有导入任务进行中，请等待完成或取消")
             return
         }
         val existingPending = if (append) _pendingImport.value else null
@@ -603,116 +634,126 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             phase = "scan",
             total = mergedUris.size,
         )
-        viewModelScope.launch(Dispatchers.IO) {
-            var total = 0L
-            var unknown = false
-            var imageCount = 0
-            var gifCount = 0
-            var videoCount = 0
-            var otherCount = 0
-            var compressibleImageBytes = 0L
-            var gifBytes = 0L
-            var videoBytes = 0L
-            var otherBytes = 0L
-            val resolver = getApplication<Application>().contentResolver
-            val reportStep = ImportCoordinator.SCAN_REPORT_STEP
-            mergedUris.forEachIndexed { index, uri ->
-                if (index == 0 || index % reportStep == 0 || index == mergedUris.lastIndex) {
-                    _importScanState.value = TransferUiState(
-                        running = true,
-                        stage = "正在扫描文件 ($index)...",
-                        label = "正在扫描文件…",
-                        phase = "scan",
-                        processed = index,
-                        total = mergedUris.size,
-                    )
-                }
-                var size: Long? = null
-                var displayName: String? = null
-                runCatching {
-                    resolver.query(
-                        uri,
-                        arrayOf(OpenableColumns.SIZE, OpenableColumns.DISPLAY_NAME),
-                        null,
-                        null,
-                        null,
-                    )?.use { cursor ->
-                        if (cursor.moveToFirst()) {
-                            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                            if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
-                                size = cursor.getLong(sizeIdx).takeIf { it > 0 }
-                            }
-                            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                            if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
-                                displayName = cursor.getString(nameIdx)
+        scanJob?.cancel()
+        scanJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                var total = 0L
+                var unknown = false
+                var imageCount = 0
+                var gifCount = 0
+                var videoCount = 0
+                var otherCount = 0
+                var compressibleImageBytes = 0L
+                var gifBytes = 0L
+                var videoBytes = 0L
+                var otherBytes = 0L
+                val resolver = getApplication<Application>().contentResolver
+                val reportStep = minOf(ImportCoordinator.SCAN_REPORT_STEP, maxOf(1, mergedUris.size / 100))
+                mergedUris.forEachIndexed { index, uri ->
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    if (index == 0 || index % reportStep == 0 || index == mergedUris.lastIndex) {
+                        _importScanState.value = TransferUiState(
+                            running = true,
+                            stage = "正在扫描文件 ($index)...",
+                            label = "正在扫描文件…",
+                            phase = "scan",
+                            processed = index,
+                            total = mergedUris.size,
+                        )
+                    }
+                    var size: Long? = null
+                    var displayName: String? = null
+                    runCatching {
+                        resolver.query(
+                            uri,
+                            arrayOf(OpenableColumns.SIZE, OpenableColumns.DISPLAY_NAME),
+                            null,
+                            null,
+                            null,
+                        )?.use { cursor ->
+                            if (cursor.moveToFirst()) {
+                                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                                    size = cursor.getLong(sizeIdx).takeIf { it > 0 }
+                                }
+                                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                                if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                                    displayName = cursor.getString(nameIdx)
+                                }
                             }
                         }
                     }
+                    val resolvedName = displayName?.takeIf { it.isNotBlank() }
+                        ?: (if (uri.scheme == "file") uri.path?.let { File(it).name } else null)
+                            ?.takeIf { it.isNotBlank() }
+                        ?: uri.lastPathSegment
+                            ?.substringAfterLast('/')
+                            ?.substringAfterLast('\\')
+                            ?.takeIf { it.isNotBlank() }
+                    val resolvedSize = size
+                        ?: if (uri.scheme == "file") {
+                            uri.path?.let { File(it).takeIf(File::exists)?.length()?.takeIf { l -> l > 0L } }
+                        } else {
+                            null
+                        }
+                    val mime = runCatching { resolver.getType(uri) }.getOrNull()
+                    val category = MediaFormatClassifier.classify(mime, resolvedName)
+                    val bytes = resolvedSize ?: 0L
+                    if (resolvedSize != null) total += bytes else unknown = true
+                    when (category) {
+                        ImportMediaCategory.IMAGE_STATIC -> {
+                            imageCount++
+                            compressibleImageBytes += bytes
+                        }
+                        ImportMediaCategory.IMAGE_GIF -> {
+                            imageCount++
+                            gifCount++
+                            gifBytes += bytes
+                        }
+                        ImportMediaCategory.VIDEO -> {
+                            videoCount++
+                            videoBytes += bytes
+                        }
+                        ImportMediaCategory.OTHER -> {
+                            otherCount++
+                            otherBytes += bytes
+                        }
+                    }
                 }
-                val resolvedName = displayName?.takeIf { it.isNotBlank() }
-                    ?: (if (uri.scheme == "file") uri.path?.let { File(it).name } else null)
-                        ?.takeIf { it.isNotBlank() }
-                    ?: uri.lastPathSegment
-                        ?.substringAfterLast('/')
-                        ?.substringAfterLast('\\')
-                        ?.takeIf { it.isNotBlank() }
-                val resolvedSize = size
-                    ?: if (uri.scheme == "file") {
-                        uri.path?.let { File(it).takeIf(File::exists)?.length()?.takeIf { l -> l > 0L } }
-                    } else {
-                        null
-                    }
-                val mime = runCatching { resolver.getType(uri) }.getOrNull()
-                val category = MediaFormatClassifier.classify(mime, resolvedName)
-                val bytes = resolvedSize ?: 0L
-                if (resolvedSize != null) total += bytes else unknown = true
-                when (category) {
-                    ImportMediaCategory.IMAGE_STATIC -> {
-                        imageCount++
-                        compressibleImageBytes += bytes
-                    }
-                    ImportMediaCategory.IMAGE_GIF -> {
-                        imageCount++
-                        gifCount++
-                        gifBytes += bytes
-                    }
-                    ImportMediaCategory.VIDEO -> {
-                        videoCount++
-                        videoBytes += bytes
-                    }
-                    ImportMediaCategory.OTHER -> {
-                        otherCount++
-                        otherBytes += bytes
-                    }
+                val stat = StatFs(getApplication<Application>().filesDir.path)
+                val trashBytes = _trash.value.sumOf {
+                    if (it.encryptedName.isNotBlank()) it.sizeBytes else 0L
                 }
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                _pendingImport.value = PendingImport(
+                    uris = mergedUris,
+                    itemCount = mergedUris.size,
+                    estimatedBytes = total,
+                    freeBytes = stat.availableBytes,
+                    sizeUnknown = unknown,
+                    allowExternalLink = combinedAllowLink,
+                    trashBytes = trashBytes,
+                    imageCount = imageCount,
+                    gifCount = gifCount,
+                    videoCount = videoCount,
+                    otherCount = otherCount,
+                    compressibleImageBytes = compressibleImageBytes,
+                    gifBytes = gifBytes,
+                    videoBytes = videoBytes,
+                    otherBytes = otherBytes,
+                )
+                _importScanState.value = TransferUiState(
+                    running = false,
+                    stage = "已扫描 ${mergedUris.size} 个文件",
+                    processed = mergedUris.size,
+                    total = mergedUris.size,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                _importState.value = _importState.value.copy(message = "无法读取所选文件，请重试")
+                endFolderScan()
             }
-            val stat = StatFs(getApplication<Application>().filesDir.path)
-            val trashBytes = _trash.value.sumOf {
-                if (it.encryptedName.isNotBlank()) it.sizeBytes else 0L
-            }
-            _pendingImport.value = PendingImport(
-                uris = mergedUris,
-                itemCount = mergedUris.size,
-                estimatedBytes = total,
-                freeBytes = stat.availableBytes,
-                sizeUnknown = unknown,
-                allowExternalLink = combinedAllowLink,
-                trashBytes = trashBytes,
-                imageCount = imageCount,
-                gifCount = gifCount,
-                videoCount = videoCount,
-                otherCount = otherCount,
-                compressibleImageBytes = compressibleImageBytes,
-                gifBytes = gifBytes,
-                videoBytes = videoBytes,
-                otherBytes = otherBytes,
-            )
-            _importScanState.value = TransferUiState(
-                running = false,
-                stage = "已扫描 ${mergedUris.size} 个文件",
-                processed = mergedUris.size,
-                total = mergedUris.size,
-            )
         }
     }
 
@@ -734,7 +775,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             label = "正在读取文件夹…",
             phase = "scan",
             processed = count,
-            total = count,
+            progressKnown = false,
         )
     }
 
@@ -767,6 +808,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
      * silently ignore thresholds the user just adjusted.
      */
     fun updateTaggingDefaults(options: TaggingOptions) {
+        onVisualEngineChanged(options.visualEngineId)
         lastTaggingOptions = options
     }
 
@@ -789,29 +831,28 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun importUris(uris: List<Uri>, options: TaggingOptions = lastTaggingOptions) {
         if (_decoyMode.value || uris.isEmpty()) return
         if (!importCoordinator.tryAcquire()) {
-            _importState.value = TransferUiState(message = "已有导入任务进行中，请等待完成或取消")
+            _importState.value = _importState.value.copy(message = "已有导入任务进行中，请等待完成或取消")
             return
         }
-        lastTaggingOptions = options
         importPaused.set(false)
         // WP1 4.2：整个导入只创建一个打标会话；8 张一批只用于落库/背压，不再创建新会话。
-        TaggingSessionController.startImport(
+        val taggingQueue = TaggingSessionController.startImport(
             options = options,
-            onPrepare = { ensureEncryptionOptimized(notify = true) },
             onSummary = { summary -> onTaggingSummary(summary) },
         )
 
-        importJob = viewModelScope.launch {
+        _importState.value = TransferUiState(
+            running = true,
+            label = "准备导入…",
+            stage = "初始化导入队列",
+            phase = "import",
+            total = uris.size,
+        )
+        var completed = false
+        val job = TaggingRuntime.scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             var lastUiAt = 0L
-            var completed = false
             try {
-                _importState.value = TransferUiState(
-                    running = true,
-                    label = "准备导入…",
-                    stage = "初始化导入队列",
-                    phase = "import",
-                    total = uris.size,
-                )
+                val durableJob = taggingQueue?.creation?.await()
                 // #6：导入前用 sourceUri / 文件名+大小 做轻量预筛，不读文件内容。
                 val existingKeys = withContext(Dispatchers.IO) { repository.existingImportKeys() }
                 val shouldImport: suspend (Uri, String) -> Boolean = { uri, name ->
@@ -820,6 +861,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 }
                 val result = repository.importUris(
                     uris = uris,
+                    taggingJob = durableJob,
                     options = options,
                     onProgress = { progress ->
                         val now = SystemClock.elapsedRealtime()
@@ -845,7 +887,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                         }
                     },
                     isPaused = { importPaused.get() },
-                    onBatchImported = { ids -> TaggingSessionController.enqueueImport(ids) },
+                    onBatchImported = { ids ->
+                        taggingQueue?.let { TaggingSessionController.enqueueImport(it, ids) }
+                    },
                     shouldImport = shouldImport,
                 )
                 val modeSummary = when (options.storageMode) {
@@ -897,15 +941,21 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                     running = false,
                     message = "导入失败：${e.message ?: e.javaClass.simpleName}".take(300),
                 )
-            } finally {
-                // 生产者结束：关闭入队通道并冻结分母，让会话切到确定进度后收尾。
-                TaggingSessionController.endImportProducer()
-                importPaused.set(false)
-                importJob = null
-                importCoordinator.release()
-                AppLogger.import("finished", "completed=$completed")
             }
         }
+        importJob = job
+        job.invokeOnCompletion { cause ->
+            // Even cancellation before the producer is dispatched must close the tagging input.
+            if (cause is CancellationException && _importState.value.running) {
+                _importState.value = TransferUiState(message = "导入已取消，已导入的图片已保留在图库")
+            }
+            taggingQueue?.let { TaggingSessionController.endImportProducer(it) }
+            importPaused.set(false)
+            importJob = null
+            importCoordinator.release()
+            AppLogger.import("finished", "completed=$completed")
+        }
+        job.start()
     }
 
     /** 暂停只在两张之间生效，当前这张写完才挂起；已导入的立即在图库可见。 */
@@ -936,31 +986,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         _moveOriginalUris.value = emptyList()
     }
 
-    @Volatile
-    private var backfillJob: Job? = null
+    fun togglePauseTagging() = TaggingRuntime.togglePause()
 
-    fun togglePauseTagging() {
-        if (backfillJob?.isActive == true) {
-            val nextPaused = !repository.taggingPaused
-            repository.taggingPaused = nextPaused
-            _taggingState.value = _taggingState.value.copy(paused = nextPaused)
-            return
-        }
-        TaggingRuntime.togglePause()
-    }
-
-    fun stopTaggingNow() {
-        TaggingRuntime.stopNow()
-        if (backfillJob?.isActive == true) {
-            repository.taggingPaused = false
-            repository.taggingCancelled = true
-            _taggingState.value = _taggingState.value.copy(
-                paused = false,
-                stage = "正在停止补全搜图索引…",
-            )
-            backfillJob?.cancel()
-        }
-    }
+    fun stopTaggingNow() = TaggingRuntime.stopNow()
 
     /**
      * 手动打标入口（补标 / 重试失败 / 全库重打）。
@@ -974,25 +1002,33 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         includeBackfill: Boolean = false,
         retryFailed: Boolean = false,
         @Suppress("UNUSED_PARAMETER") fromImport: Boolean = false,
+        retag: Boolean = false,
     ): Job? {
         if (_decoyMode.value) return null
-        lastTaggingOptions = options
         if (TaggingSessionController.hasActiveSession()) {
             _taggingState.value = _taggingState.value.copy(
                 message = "已有打标任务进行中，请等待完成或先停止",
             )
             return null
         }
-        val prepare: suspend () -> Unit = { ensureEncryptionOptimized(notify = true) }
-        val onSummary: (TaggingSummary) -> Unit = { summary -> onTaggingSummary(summary) }
-        return TaggingSessionController.startManual(
+        val onSummary: (TaggingSummary) -> Unit = { summary ->
+            onTaggingSummary(summary, repairSubjectsOnly = options.repairSubjectsOnly)
+        }
+        val job = TaggingSessionController.startManual(
             options = options,
             targetIds = targetIds,
             includeBackfill = includeBackfill,
             retryFailed = retryFailed,
-            onPrepare = prepare,
+            retag = retag,
             onSummary = onSummary,
         )
+        if (job == null) {
+            // hotfix.15: never fail silently when the session cannot start (e.g. resources blocked).
+            _taggingState.value = _taggingState.value.copy(
+                message = "无法启动打标任务：打标资源尚未释放，请稍后重试或重启应用",
+            )
+        }
+        return job
     }
 
     /**
@@ -1001,7 +1037,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
      * 状态机、计数与资源终态由 [TaggingSessionController] 负责；
      * 这里只把"用户需要知道的结果"翻译成一次性提示。
      */
-    private fun onTaggingSummary(summary: TaggingSummary) {
+    private fun onTaggingSummary(summary: TaggingSummary, repairSubjectsOnly: Boolean = false) {
         val downgradeNote = if (summary.memoryDowngraded) "（内存紧张，已自动切换快速模型）" else ""
         if (summary.resourceStuck) {
             publishTaggingAlert(
@@ -1016,6 +1052,23 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         when {
+            repairSubjectsOnly && !summary.resourceStuck && !summary.cancelled && summary.failed > 0 -> {
+                // Repair failures are local to this job. The normal retry button targets unrelated library errors.
+                val message = "已修复 ${summary.tagged} 项，失败 ${summary.failed} 项。失败作品的分级、标签和索引均已保留。"
+                publishTaggingAlert(
+                    TaggingAlertState(
+                        kind = if (summary.abortedByConsecutiveFailures) TaggingAlertKind.CONSECUTIVE_FAILURE_ABORT
+                            else TaggingAlertKind.COMPLETED_WITH_FAILURES,
+                        title = if (summary.abortedByConsecutiveFailures) "修复已暂停" else "部分作品未能修复",
+                        message = message,
+                        failedCount = summary.failed,
+                        taggedCount = summary.tagged,
+                        failures = summary.failures,
+                        canRetryFailed = false,
+                    ),
+                )
+                publishTaggingState(TransferUiState(running = false, message = message, failedCount = summary.failed))
+            }
             summary.abortedByConsecutiveFailures -> {
                 publishTaggingAlert(buildConsecutiveFailureAlert(summary))
                 publishTaggingState(
@@ -1077,10 +1130,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         TaggingRuntime.publishAlert(alert)
     }
 
-    private suspend fun ensureEncryptionOptimized(notify: Boolean = false) {
+    private suspend fun ensureEncryptionOptimized() {
         if (encryptionOptimized) return
         // Do NOT flash a bottom banner unless legacy PTG1 files actually exist.
-        var lastMigrateNotifyAt = 0L
         runCatching {
             val result = repository.optimizeEncryptionIfNeeded { done, total, itemFraction ->
                 if (total > 0) {
@@ -1091,15 +1143,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                         label = "正在优化加密格式 ${done + 1}/$total · " +
                             "${(itemFraction * 100).toInt()}% · 完成后视频打开会更快",
                     )
-                    if (notify) {
-                        val now = SystemClock.elapsedRealtime()
-                        if (lastMigrateNotifyAt == 0L || now - lastMigrateNotifyAt >= 1_500L) {
-                            lastMigrateNotifyAt = now
-                            ensureTaggingNotification(
-                                "正在优化加密格式 ${(fraction * 100).toInt()}%",
-                            )
-                        }
-                    }
                 }
             }
             encryptionOptimized = true
@@ -1131,19 +1174,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun ensureTaggingNotification(stage: String) {
-        TaggingService.updateProgress(
-            context = getApplication(),
-            processed = 0,
-            total = 0,
-            fileName = "",
-            fraction = 0f,
-            etaText = null,
-            preparing = true,
-            stage = stage,
-        )
-    }
-
     fun clearTaggingMessage() {
         if (!_taggingState.value.running) {
             _taggingState.value = TransferUiState()
@@ -1159,51 +1189,25 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         publishTaggingAlert(null)
     }
 
-    fun retagAll(options: TaggingOptions = lastTaggingOptions) = enqueueRetag(null, options)
-
-    /**
-     * 「重新自动打标全部」：**先清空所有图片的现有标签，再全部重新入队**。
-     *
-     * 为什么必须先清空：旧模型的脏标签会通过 `applyAutomaticTags` 的「manual 合并」
-     * 逻辑保留下来，于是换模型重打之后仍能看到一批过时标签。
-     *
-     * 清空范围严格限定在**标签语义**内（`tagsJson` / `media_tag` / 打标状态 / R18 判定），
-     * 图片本体、收藏、相册分组、加密库结构、AI 特征向量一律不动。
-     */
-    fun resetAndRetagAll(options: TaggingOptions = lastTaggingOptions) {
-        if (_decoyMode.value) return
-        if (TaggingSessionController.hasActiveSession()) {
-            _taggingState.value = _taggingState.value.copy(
-                message = "已有打标任务进行中，请等待完成或先停止",
-            )
-            return
-        }
-        viewModelScope.launch {
-            try {
-                // 1) 事务内清空（单条 SQL + 关联表删除，失败整体回滚）
-                repository.resetTagging()
-                // 2) 全部重新入队（清空后所有行都是 pending，这里保证状态机口径一致）
-                repository.queueRetagging(null)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                AppLogger.e("Tagging", "清空标签后重新打标失败", e)
-                publishTaggingAlert(
-                    TaggingAlertState(
-                        kind = TaggingAlertKind.FATAL_ERROR,
-                        title = "无法重新打标",
-                        message = "清空标签时出错：${e.message ?: e.javaClass.simpleName}",
-                        canRetryFailed = false,
-                        errorReportLogged = true,
-                    ),
-                )
-                return@launch
-            }
-            tagPending(options)
-        }
+    fun retagAll(
+        options: TaggingOptions = lastTaggingOptions,
+        clearBeforeRetag: Boolean = false,
+        clearManualTags: Boolean = false,
+    ) {
+        tagPending(
+            options.copy(
+                clearBeforeRetag = clearBeforeRetag,
+                clearManualTags = clearBeforeRetag && clearManualTags,
+            ),
+            retag = true,
+        )
     }
 
-    fun diagnoseLatest() {
+    fun repairSubjects(options: TaggingOptions) {
+        tagPending(options.copy(repairSubjectsOnly = true))
+    }
+
+    fun diagnoseLatest(options: TaggingOptions = lastTaggingOptions) {
         if (_decoyMode.value) return
         // WP2 5.1：诊断与打标必须互斥，不能交叉写共享推理状态。
         if (TaggingSessionController.hasActiveSession()) {
@@ -1218,7 +1222,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 return@launch
             }
             _diagnostics.value = try {
-                val result = repository.diagnose(latestId)
+                val result = repository.diagnose(latestId, options)
                 result?.let { formatDiagnostics(it) } ?: "诊断失败：找不到媒体"
             } catch (e: Exception) {
                 "诊断失败：${e.message ?: e.javaClass.simpleName}"
@@ -1240,10 +1244,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             append("阈值样例：").append(result.thresholdSample).append('\n')
             append("模型输出：").append(result.rawStats).append('\n')
             append("R18：").append(if (result.isR18) "是" else "否")
-                .append("（NudeNet ")
+                .append("（分级得分 ")
                 .append(String.format(java.util.Locale.US, "%.4f", result.nudeScore))
-                .append(" · A6 ")
-                .append(String.format(java.util.Locale.US, "%.4f", result.a6ExplicitScore))
                 .append("）\n")
             if (result.aestheticScore > 0f || result.faceCount > 0 || result.textRatio > 0f) {
                 append("美学评分：")
@@ -1257,7 +1259,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             append('\n')
             append("最终标签：")
             append(if (result.tags.isEmpty()) "无" else result.tags.joinToString("、"))
-            append("\n\nConvNeXt v3 原始 Top 15：\n")
+            append("\n\n融合后得分最高的 15 个标签：\n")
             result.topScores.forEach { (name, score) ->
                 append(name)
                 append("  ")
@@ -1279,6 +1281,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 _exportState.value = TransferUiState(
                     running = true,
                     fraction = fraction.coerceIn(0f, 1f),
+                    progressKnown = true,
                     label = "正在解密导出…",
                 )
             }
@@ -1318,6 +1321,17 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
         }
+    }
+
+    fun resetRating(mediaId: Long) {
+        if (_decoyMode.value) return
+        viewModelScope.launch(Dispatchers.IO) { repository.resetRating(mediaId) }
+    }
+
+    /** Clear only automatic R18 results; manual rating and tags stay untouched. */
+    fun resetAutoRating() {
+        if (_decoyMode.value) return
+        viewModelScope.launch(Dispatchers.IO) { repository.resetAutoRating() }
     }
 
     fun toggleR18(mediaId: Long) {
@@ -1495,6 +1509,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     suspend fun semanticSearchOutcome(
         query: String,
         filter: MediaFilterState,
+        after: com.pictag.app.data.SearchCursor? = null,
     ): com.pictag.app.data.SemanticSearchOutcome =
         if (_decoyMode.value) {
             com.pictag.app.data.SemanticSearchOutcome(
@@ -1502,7 +1517,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 com.pictag.app.data.SemanticSearchMode.LEXICAL_ONLY_NO_QUERY,
             )
         } else {
-            repository.semanticSearch(query, filter)
+            repository.semanticSearch(query, filter, includeExact = false, after = after)
         }
 
     fun saveCapturedVideoFrame(
@@ -1580,65 +1595,28 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private val attemptedEngines = mutableSetOf<String>()
+    private val _missingSearchCount = MutableStateFlow<Int?>(null)
+    val missingSearchCount = _missingSearchCount.asStateFlow()
+
+    suspend fun checkSearchIndex(options: TaggingOptions) {
+        val engine = options.visualEngineId
+        if (_decoyMode.value || TaggingSessionController.hasActiveSession()) return
+        val missing = repository.missingSearchIds(engine)
+        if (_decoyMode.value || lastTaggingOptions.visualEngineId != engine) return
+        _missingSearchCount.value = missing.size
+        if (missing.isEmpty() || engine in attemptedEngines || TaggingSessionController.hasActiveSession() ||
+            _importState.value.running || _importScanState.value.running || _pendingImport.value != null) return
+        // Use the normal cancellable foreground queue. A user stop is respected for this session.
+        val queued = TaggingSessionController.startManual(
+            options = options.copy(enableFurryJtp = false), targetIds = missing,
+            includeBackfill = true, retryFailed = false, onSummary = { onTaggingSummary(it) },
+        )
+        if (queued != null) attemptedEngines += engine
+    }
+
     fun backfillMissingAiFeatures(options: TaggingOptions = lastTaggingOptions) {
-        // 与主打标共用进程级互斥锁，避免"补特征"和"打标"同时抢模型把内存打爆。
-        if (_decoyMode.value || TaggingSessionController.hasActiveSession() || !TaggingRuntime.mutex.tryLock()) return
-        backfillJob = viewModelScope.launch {
-            try {
-                _taggingState.value = TransferUiState(
-                    running = true,
-                    stage = "正在补全搜图索引…",
-                    phase = "stage2",
-                    label = "正在补全搜图索引…",
-                )
-                val summary = repository.backfillAiFeaturesIfNeeded(options) { progress ->
-                    _taggingState.value = TransferUiState(
-                        running = true,
-                        paused = repository.taggingPaused,
-                        fraction = progress.fraction,
-                        stage = progress.stage.ifBlank { "构建特征索引" },
-                        phase = progress.phase,
-                        currentFileName = progress.fileName,
-                        processed = progress.processed,
-                        total = progress.total,
-                        label = progress.stage.ifBlank { progress.fileName },
-                    )
-                }
-                _taggingState.value = when {
-                    summary.cancelled -> TransferUiState(
-                        running = false,
-                        paused = false,
-                        message = "已停止补全搜图索引",
-                    )
-                    summary.total == 0 -> TransferUiState(
-                        running = false,
-                        fraction = 1f,
-                        message = "搜图索引已全部就绪，无需补全",
-                    )
-                    else -> TransferUiState(
-                        running = false,
-                        fraction = 1f,
-                        message = "搜图索引已补全（${summary.processed}/${summary.total}）",
-                    )
-                }
-            } catch (_: CancellationException) {
-                _taggingState.value = TransferUiState(
-                    running = false,
-                    paused = false,
-                    message = "已停止补全搜图索引",
-                )
-            } catch (e: Exception) {
-                _taggingState.value = TransferUiState(
-                    running = false,
-                    message = "特征更新失败：${e.message ?: e.javaClass.simpleName}",
-                )
-            } finally {
-                backfillJob = null
-                repository.taggingPaused = false
-                repository.taggingCancelled = false
-                TaggingRuntime.mutex.unlock()
-            }
-        }
+        tagPending(options = options, includeBackfill = true)
     }
 
     fun createAlbumWithItems(
@@ -1666,13 +1644,19 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    suspend fun removeIgnoredGroups(signatures: Set<String>) {
+        if (!_decoyMode.value) repository.removeIgnoredGroups(signatures)
+    }
+
     suspend fun createAlbumsBatch(
         requests: List<BatchAlbumCreateRequest>,
+        ignoredSeriesSignatures: Set<String>,
+        onProgress: (Int) -> Unit = {},
     ): BatchAlbumCreateResult {
         if (_decoyMode.value || requests.isEmpty()) {
             return BatchAlbumCreateResult(emptySet(), emptyList())
         }
-        return repository.createAlbumsBatch(requests)
+        return repository.createAlbumsBatch(requests, ignoredSeriesSignatures, onProgress)
     }
 
     fun setAlbumLayoutMode(albumId: Long, mode: String) {
@@ -1770,12 +1754,18 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    suspend fun scanSeriesClusters(
-        ignoredSignatures: Set<String> = emptySet(),
-        forceRefresh: Boolean = false,
-        onProgress: (MediaRepository.SeriesScanProgress) -> Unit = {},
+    suspend fun editSeriesSplit(candidate: com.pictag.app.data.SeriesClusterCandidate, selected: Set<Long>?) {
+        if (!_decoyMode.value) repository.editSeriesSplit(candidate, selected)
+    }
+
+    suspend fun openSeriesOrganizer(
+        ignoredSignatures: Set<String>,
+        forceRefresh: Boolean,
+        onRestored: (List<com.pictag.app.data.SeriesClusterCandidate>) -> Unit,
+        onProgress: (MediaRepository.SeriesScanProgress) -> Unit,
     ): List<com.pictag.app.data.SeriesClusterCandidate> =
-        if (_decoyMode.value) emptyList() else repository.scanSeriesClusters(ignoredSignatures, forceRefresh, onProgress)
+        if (_decoyMode.value) emptyList()
+        else repository.openSeriesOrganizer(ignoredSignatures, forceRefresh, onRestored, onProgress)
 
     suspend fun findSeriesClusterForMedia(
         mediaId: Long,
@@ -1797,32 +1787,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun retagSelected(ids: List<Long>) {
         if (_decoyMode.value || ids.isEmpty()) return
-        enqueueRetag(ids, lastTaggingOptions)
-    }
-
-    private fun enqueueRetag(ids: List<Long>?, options: TaggingOptions) {
-        if (_decoyMode.value) return
-        viewModelScope.launch {
-            try {
-                repository.queueRetagging(ids)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                if (e is CancellationException) throw e
-                AppLogger.e("Tagging", "加入重打标队列失败", e)
-                publishTaggingAlert(
-                    TaggingAlertState(
-                        kind = TaggingAlertKind.FATAL_ERROR,
-                        title = "无法加入重打标队列",
-                        message = "无法加入重打标队列：${e.message ?: e.javaClass.simpleName}",
-                        canRetryFailed = false,
-                        errorReportLogged = true,
-                    ),
-                )
-                return@launch
-            }
-            tagPending(options, targetIds = ids?.toSet())
-        }
+        tagPending(lastTaggingOptions, targetIds = ids.toSet(), retag = true)
     }
 
     fun exportSelected(ids: List<Long>, treeUri: Uri) {
@@ -1832,7 +1797,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             val result = repository.exportToTree(ids, treeUri) { index, total, name, fraction ->
                 _exportState.value = TransferUiState(
                     running = true,
-                    fraction = ((index + fraction) / total).coerceIn(0f, 1f),
+                    fraction = ((index + fraction) / total.coerceAtLeast(1)).coerceIn(0f, 1f),
+                    progressKnown = total > 0,
                     label = "导出 ${index + 1}/$total：$name",
                 )
             }
@@ -1964,10 +1930,19 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     suspend fun loadAnimatedGifBytes(entity: MediaEntity): ByteArray? =
         repository.loadAnimatedGifBytes(entity)
 
+
     suspend fun prepareVideoSource(
         entity: MediaEntity,
         onProgress: (Float) -> Unit = {},
     ): PlaybackVideoSource? = repository.prepareVideoSource(entity, onProgress)
+
+    suspend fun openVideoDescriptor(
+        entity: MediaEntity,
+        onProgress: (Float) -> Unit,
+    ): PlaybackVideoSource? = repository.openVideoDescriptor(entity, onProgress)
+
+    suspend fun remuxSilentShortVideoForPlayback(entity: MediaEntity): PlaybackVideoSource.TempFile? =
+        repository.remuxSilentShortVideoForPlayback(entity)
 
     suspend fun prepareVideo(
         entity: MediaEntity,

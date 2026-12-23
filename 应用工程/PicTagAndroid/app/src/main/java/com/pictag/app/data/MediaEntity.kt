@@ -56,6 +56,14 @@ data class MediaEntity(
     @ColumnInfo(defaultValue = "0") val collectionsUpdatedAt: Long = 0,
     @ColumnInfo(defaultValue = "[]") val suppressedTagsJson: String = "[]",
     val sourceUri: String? = null,
+    val manualR18: Boolean? = null,
+    val modelR18: Boolean? = null,
+    @ColumnInfo(defaultValue = "0") val ratingEditedAt: Long = 0,
+    @ColumnInfo(defaultValue = "0") val ratingReview: Boolean = false,
+    /** hotfix.15: current isR18 is carried over from a previous result, not a new conclusion. */
+    @ColumnInfo(defaultValue = "0") val ratingStale: Boolean = false,
+    @ColumnInfo(defaultValue = "'[]'") val sampledMsJson: String = "[]",
+    @ColumnInfo(defaultValue = "'[]'") val timedTagsJson: String = "[]",
     // ── v13 精确像素证据（与 perceptualHash 的「视觉近似」永久分离）──────────
     /** 全分辨率规范化解码像素哈希（十六进制）；null = 尚未计算或无法计算。 */
     val pixelHash: String? = null,
@@ -194,11 +202,13 @@ data class MediaAiFeatureEntity(
     @ColumnInfo(defaultValue = "") val visualEngineId: String = "",
     /** 产出本行 `siglipVec` 的文本引擎 id；`''` = 旧 512 维链路或未使用文本塔。 */
     @ColumnInfo(defaultValue = "") val textEngineId: String = "",
+    val sceneVectors: ByteArray? = null,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is MediaAiFeatureEntity) return false
         return mediaId == other.mediaId &&
+            sceneVectors.contentEquals(other.sceneVectors) &&
             siglipVec.contentEquals(other.siglipVec) &&
             dinov2Vec.contentEquals(other.dinov2Vec) &&
             wdJtpSparse.contentEquals(other.wdJtpSparse) &&
@@ -217,6 +227,7 @@ data class MediaAiFeatureEntity(
 
     override fun hashCode(): Int {
         var result = mediaId.hashCode()
+        result = 31 * result + (sceneVectors?.contentHashCode() ?: 0)
         result = 31 * result + (siglipVec?.contentHashCode() ?: 0)
         result = 31 * result + (dinov2Vec?.contentHashCode() ?: 0)
         result = 31 * result + (wdJtpSparse?.contentHashCode() ?: 0)
@@ -241,10 +252,6 @@ data class AiFeatureSummary(
     val faceCenterX: Float? = null,
     val faceCenterY: Float? = null,
     val faceBoxNorm: String? = null,
-    val faceCount: Int = 0,
-    val aestheticScore: Float = 0f,
-    val textRatio: Float = 0f,
-    val stageMask: Int = 0,
 )
 
 @Entity(tableName = "smart_albums")

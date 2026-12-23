@@ -69,6 +69,17 @@ class VaultItemRecord:
     text_ratio: float = 0.0
     ocr_text: str = ""
     manual_tags: list[str] | None = None
+    manual_r18: bool | None = None
+    rating_review: bool = False
+    sampled_ms: list[int] = field(default_factory=list)
+    timed_tags: list[dict] = field(default_factory=list)
+    concepts: list[dict] = field(default_factory=list)
+    model_r18: bool | None = None
+    rating_edited_at: int = 0
+    engine_id: str = ""
+    dinov2_vec: bytes = b""
+    tagged_at: int = 0
+    scene_vectors: bytes = b""
 
 
 def _derive_key(password: str, salt: bytes, iterations: int) -> bytes:
@@ -226,6 +237,20 @@ def pack_ptvault(
         }
         if it.duration_ms is not None:
             entry["durationMs"] = int(it.duration_ms)
+        entry["conceptVersion"] = 1
+        entry["concepts"] = it.concepts
+        entry["ratingEditedAt"] = it.rating_edited_at
+        entry["taggedAt"] = it.tagged_at
+        if it.model_r18 is not None:
+            entry["modelR18"] = it.model_r18
+        if it.timed_tags:
+            entry["timedTags"] = it.timed_tags
+        if it.manual_r18 is not None:
+            entry["manualR18"] = it.manual_r18
+        if it.rating_review:
+            entry["ratingReview"] = True
+        if it.sampled_ms:
+            entry["sampledMs"] = it.sampled_ms
         if it.manual_tags is not None:
             entry["manualTags"] = list(dict.fromkeys(it.manual_tags))
         if it.content_hash:
@@ -235,6 +260,12 @@ def pack_ptvault(
 
         # Optional PC AI sidecar metadata (safely ignored by existing v1.2.2 Android restoreArchive)
         ai_meta: dict[str, Any] = {}
+        if it.engine_id:
+            ai_meta["engineId"] = it.engine_id
+        if it.dinov2_vec:
+            ai_meta["dinov2VecB64"] = base64.b64encode(it.dinov2_vec).decode("ascii")
+        if it.scene_vectors:
+            ai_meta["sceneVectorsB64"] = base64.b64encode(it.scene_vectors).decode("ascii")
         if it.siglip_vec:
             ai_meta["siglipVecB64"] = base64.b64encode(it.siglip_vec).decode("ascii")
         if it.block_hash:
@@ -314,6 +345,21 @@ def unpack_ptvault(
                 manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
                 items_by_key = {it["entryKey"]: it for it in manifest.get("items", [])}
                 extracted_items: list[dict[str, Any]] = []
+
+                # Android streams feature records as separate ZIP entries to keep the manifest small.
+                for entry in zf.infolist():
+                    name = entry.filename
+                    if not name.startswith("features/") or not name.endswith(".json") or entry.file_size > 20 * 1024:
+                        continue
+                    meta = items_by_key.get(name[len("features/"):-len(".json")])
+                    if meta is None or "pcAiFeatures" in meta:
+                        continue
+                    try:
+                        features = json.loads(zf.read(entry).decode("utf-8"))
+                    except (ValueError, UnicodeError):
+                        continue
+                    if isinstance(features, dict):
+                        meta["pcAiFeatures"] = features
 
                 for index, entry in enumerate(zf.infolist()):
                     name = entry.filename

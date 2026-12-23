@@ -34,6 +34,7 @@ data class SeriesClusterCandidate(
     val memberSetHash: String = "",
     val detectorVersion: Int = SeriesClusterDetector.DETECTOR_VERSION,
     val incremental: Boolean = false,
+    val splitSource: String? = null,
 )
 
 @Immutable
@@ -54,7 +55,7 @@ data class SimilarRecommendation(
 object SeriesClusterDetector {
 
     /** 检测算法版本：阈值/信号变化必须递增，并让缓存与持久化结果失效。 */
-    const val DETECTOR_VERSION = 2
+    const val DETECTOR_VERSION = 5
 
     /**
      * /#16：视觉查重（完全重复）与差分查重（同构图局部变化）的硬规则。
@@ -197,10 +198,11 @@ object SeriesClusterDetector {
         albums: List<AlbumWithItems>,
         ignoredSignatures: Set<String> = emptySet(),
         aiFeatures: Map<Long, MediaAiFeatureEntity> = emptyMap(),
+        checkCancelled: () -> Unit = {},
+        onGraphProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
     ): List<SeriesClusterCandidate> {
         val images = allMedia.filter { it.trashedAt == 0L && it.mediaType == "image" }
-        // 单图硬规则要能命中，所以这里不能再用"不足 2 张直接返回"把单张长条漫挡在门外。
-        if (images.isEmpty()) return emptyList()
+        if (images.size < 2) return emptyList()
 
         val albumMembersByAlbum = albums.associate { row ->
             row.album to row.items.asSequence().filter { it.trashedAt == 0L }.map { it.id }.toSet()
@@ -232,37 +234,42 @@ object SeriesClusterDetector {
             val hashes = list.map {
                 PerceptualHash.parseHex(it.perceptualHash ?: return false) ?: return false
             }
-            for (i in list.indices) {
-                for (j in i + 1 until list.size) {
-                    if (!aspectCompatible(list[i], list[j], maxLogDiff = 0.045)) return false
+            val aspects = list.mapNotNull { media ->
+                if (media.width > 0 && media.height > 0) media.width.toDouble() / media.height else null
+            }
+            if (aspects.isNotEmpty() && ln(aspects.max() / aspects.min()) > 0.045) return false
+            val bitCounts = IntArray(Long.SIZE_BITS)
+            for (hash in hashes) {
+                checkCancelled()
+                var setBits = hash
+                while (setBits != 0L) {
+                    bitCounts[java.lang.Long.numberOfTrailingZeros(setBits)]++
+                    setBits = setBits and (setBits - 1)
                 }
             }
-            val vectors = list.map { aiFeatures[it.id]?.dinov2Vec }
-            var phashSum = 0
+            // A bit contributes once per pair whose images disagree at that bit.
+            val pairCount = hashes.size.toLong() * (hashes.size - 1) / 2
+            val phashSum = bitCounts.sumOf { ones -> ones.toLong() * (hashes.size - ones) }
+            val avgPhash = (phashSum / pairCount).toInt()
+            val engine = aiFeatures[list.first().id]?.visualEngineId
+            val vectors = list.map { media -> aiFeatures[media.id]?.takeIf {
+                engine != null && VisualSpace.compatible(it.visualEngineId, engine)
+            }?.dinov2Vec }
+            if (vectors.any { it == null }) return avgPhash <= 6
+            if (avgPhash > 14) return false
             var cosSum = 0f
-            var pairs = 0
-            val allHaveDino = vectors.all { it != null }
-            for (i in hashes.indices) {
-                for (j in i + 1 until hashes.size) {
-                    phashSum += java.lang.Long.bitCount(hashes[i] xor hashes[j])
-                    if (allHaveDino) {
-                        cosSum += AiFeatureCodec.cosineFloat16Pair(vectors[i]!!, vectors[j]!!).coerceIn(0f, 1f)
-                    }
-                    pairs++
+            for (i in vectors.indices) {
+                checkCancelled()
+                val left = requireNotNull(vectors[i])
+                for (j in i + 1 until vectors.size) {
+                    cosSum += AiFeatureCodec.cosineFloat16Pair(left, requireNotNull(vectors[j])).coerceIn(0f, 1f)
                 }
             }
-            if (pairs == 0) return false
-            val avgPhash = phashSum / pairs
-            return if (allHaveDino) {
-                P1Similarity.isHighOverlap(avgPhash, cosSum / pairs)
-            } else {
-                avgPhash <= 6
-            }
+            return P1Similarity.isHighOverlap(avgPhash, cosSum / pairCount)
         }
 
         val candidates = mutableListOf<SeriesClusterCandidate>()
-        val dim1PairKeys = HashSet<Long>()
-        val claimedIds = HashSet<Long>()
+        val filenameGroupById = HashMap<Long, Int>()
         val tagCache = images.associate { e ->
             e.id to e.tagList().filter { it !in NON_SUBJECT_TAGS }.toSet()
         }
@@ -346,13 +353,15 @@ object SeriesClusterDetector {
 
         val nameBuckets = LinkedHashMap<String, MutableList<Pair<MediaEntity, NameKey>>>()
         images.forEach { entity ->
+            checkCancelled()
             val key = extractNameKey(entity.displayName) ?: return@forEach
             nameBuckets.getOrPut(key.stem.lowercase()) { mutableListOf() }.add(entity to key)
         }
 
-        nameBuckets.values.forEach { entries ->
+        nameBuckets.values.forEachIndexed { groupIndex, entries ->
+            checkCancelled()
             val deduped = deduplicateByContentHash(entries.map { it.first })
-            if (deduped.size < 2) return@forEach
+            if (deduped.size < 2) return@forEachIndexed
             val strong = entries.any { it.second.isStrong }
             if (!strong) {
                 val nums = entries.mapNotNull { it.second.pageNum }.distinct()
@@ -361,10 +370,10 @@ object SeriesClusterDetector {
                     (nums.max() - nums.min()) <= 2 &&
                     isVerticalStripGroup(deduped, hasVerticalPartName = false)
                 if (!consecutiveVertical2) {
-                    if (deduped.size < 3) return@forEach
-                    if (nums.size < 3) return@forEach
+                    if (deduped.size < 3) return@forEachIndexed
+                    if (nums.size < 3) return@forEachIndexed
                     val span = (nums.max() - nums.min())
-                    if (span > deduped.size) return@forEach
+                    if (span > deduped.size) return@forEachIndexed
                 }
             }
             val ordered = if (entries.any { it.second.isVerticalPart }) {
@@ -383,18 +392,16 @@ object SeriesClusterDetector {
                 )
             }
             val ids = ordered.map { it.id }
-            for (i in ids.indices) {
-                for (j in i + 1 until ids.size) dim1PairKeys += pairKey(ids[i], ids[j])
-            }
-            claimedIds.addAll(ids)
+            ids.forEach { filenameGroupById[it] = groupIndex }
 
             val verticalNamed = entries.count { it.second.isVerticalPart } >= 2
-            val isVerticalStrip = !isHighOverlapGroup(ordered) &&
+            val highOverlap = isHighOverlapGroup(ordered)
+            val isVerticalStrip = !highOverlap &&
                 isVerticalStripGroup(ordered, hasVerticalPartName = verticalNamed)
             val hasDiffSuffix = entries.any { it.second.isDiffSuffix }
             val kind = when {
                 isVerticalStrip -> SeriesClusterKind.VERTICAL_MANGA
-                hasDiffSuffix || isHighOverlapGroup(ordered) -> SeriesClusterKind.VISUAL_ALT
+                hasDiffSuffix || highOverlap -> SeriesClusterKind.VISUAL_ALT
                 else -> SeriesClusterKind.FILENAME_SERIES
             }
             val sig = buildSignature(kind, ids)
@@ -422,8 +429,31 @@ object SeriesClusterDetector {
         val pool = deduplicateByContentHash(images)
         if (pool.size >= 2) {
             val n = pool.size
-            val phashMap = pool.associate { e -> e.id to PerceptualHash.parseHex(e.perceptualHash) }
-            val twitterPrefixMap = pool.associate { e -> e.id to extractTwitterPrefix5(e.displayName) }
+            data class VisualSignals(
+                val media: MediaEntity,
+                val features: MediaAiFeatureEntity?,
+                val phash: Long?,
+                val twitterPrefix: String?,
+                val tags: Set<String>,
+                val manga: Boolean,
+                val aspect: Double,
+                val heightRatio: Float,
+                val tallStrip: Boolean,
+                val unusualCanvas: Boolean,
+            )
+            val points = pool.map { media ->
+                val features = aiFeatures[media.id]
+                val tags = tagCache[media.id].orEmpty()
+                val aspect = if (media.width > 0 && media.height > 0) media.width.toDouble() / media.height else 0.0
+                val heightRatio = if (media.width > 0) media.height.toFloat() / media.width else 0f
+                VisualSignals(
+                    media, features, PerceptualHash.parseHex(media.perceptualHash),
+                    extractTwitterPrefix5(media.displayName), tags,
+                    MangaContinuityAnalyzer.mangaTagHits(tags) >= 1 || (features?.textRatio ?: 0f) >= 0.025f,
+                    aspect, heightRatio, heightRatio >= 1.85f && !isLikelyScreenshot(media),
+                    isUnusualCanvas(media.width, media.height),
+                )
+            }
 
             data class EdgeScore(
                 val weight: Float,
@@ -432,72 +462,109 @@ object SeriesClusterDetector {
                 val isStripEdge: Boolean = false,
             )
 
+            val hashIndex = VisualNearCandidateIndex(14, n)
+            val byStripWidth = java.util.TreeMap<Int, MutableList<Int>>()
+            val bySequenceTag = HashMap<String, MutableList<Int>>()
+            for ((index, point) in points.withIndex()) {
+                point.phash?.let { hashIndex.add(it, index) }
+                if (point.tallStrip) byStripWidth.getOrPut(point.media.width) { ArrayList() }.add(index)
+                if (point.features?.siglipVec != null) {
+                    for (tag in point.tags) bySequenceTag.getOrPut(tag) { ArrayList() }.add(index)
+                }
+            }
+
             val adj = Array(n) { ArrayList<Pair<Int, EdgeScore>>() }
             val weightMap = HashMap<Long, EdgeScore>()
 
             for (i in 0 until n) {
-                val a = pool[i]
-                val fa = aiFeatures[a.id]
-                val ha = phashMap[a.id]
-                val twA = twitterPrefixMap[a.id]
-                val tagsA = tagCache[a.id].orEmpty()
+                checkCancelled()
+                if (i % 16 == 0) onGraphProgress(i, n)
+                val left = points[i]
+                val a = left.media
+                val fa = left.features
+                val ha = left.phash
+                val tagsA = left.tags
 
-                for (j in i + 1 until n) {
-                    val b = pool[j]
-                    val fb = aiFeatures[b.id]
-                    val hb = phashMap[b.id]
-                    val twB = twitterPrefixMap[b.id]
-                    val tagsB = tagCache[b.id].orEmpty()
+                val candidates = HashSet<Int>()
+                if (ha != null) candidates.addAll(hashIndex.possibleAnchors(ha, i))
+                if (left.tallStrip) {
+                    val delta = maxOf(6, (a.width * 0.026).toInt() + 1)
+                    for (bucket in byStripWidth.subMap(a.width - delta, true, a.width + delta, true).values) {
+                        candidates.addAll(bucket)
+                    }
+                }
+                if (fa?.siglipVec != null && tagsA.size >= 3) {
+                    val tagHits = HashMap<Int, Int>()
+                    for (tag in tagsA) {
+                        for (j in bySequenceTag[tag].orEmpty()) {
+                            if (j <= i) continue
+                            val point = points[j]
+                            if (!(left.manga || point.manga || left.unusualCanvas)) continue
+                            val hits = (tagHits[j] ?: 0) + 1
+                            tagHits[j] = hits
+                            if (hits == 3) candidates += j
+                        }
+                    }
+                }
 
-                    val aspectOk = aspectCompatible(a, b, maxLogDiff = 0.085)
-                    val diffAspectOk = aspectCompatible(a, b, maxLogDiff = 0.045)
+                for (j in candidates.filter { it > i }.sorted()) {
+                    checkCancelled()
+                    val right = points[j]
+                    val b = right.media
+                    val fb = right.features
+                    val hb = right.phash
+                    val tagsB = right.tags
                     val phashDist = if (ha != null && hb != null) java.lang.Long.bitCount(ha xor hb) else 64
-                    val blockSim = AiFeatureCodec.maskedBlockSimilarity(fa?.blockHash, fb?.blockHash)
-                    val localDiffScore = AiFeatureCodec.localDiffSignatureScore(fa?.blockHash, fb?.blockHash)
-                    val siglipSim = if (fa?.siglipVec != null && fb?.siglipVec != null) {
+                    val sameRes = a.width > 0 && a.width == b.width && a.height == b.height
+                    val unusualCanvas = sameRes && left.unusualCanvas
+                    val mangaSignal = left.manga || right.manga
+                    val tallerRatio = maxOf(left.heightRatio, right.heightRatio)
+                    val sameWidthStrip = left.tallStrip && right.tallStrip &&
+                        abs(a.width - b.width) <= maxOf(6, (maxOf(a.width, b.width) * 0.025f).toInt()) &&
+                        (!sameRes || unusualCanvas || left.heightRatio >= 2.15f)
+                    val mayBeStrip = sameWidthStrip && (mangaSignal || tallerRatio >= 2.15f)
+                    val mayBeSequence = (mangaSignal || unusualCanvas) && fa?.siglipVec != null && fb?.siglipVec != null
+                    if (phashDist > 14 && !mayBeStrip && !mayBeSequence) continue
+
+                    val aspectGap = if (left.aspect > 0.0 && right.aspect > 0.0) abs(ln(left.aspect / right.aspect)) else 0.0
+                    val mayBeAlt = phashDist <= 14 && aspectGap <= 0.045
+                    val sharedTags = if (mayBeStrip || mayBeSequence) tagsA.count { it in tagsB } else 0
+                    val sequenceEligible = mayBeSequence && aspectGap <= 0.085 && sharedTags >= 3
+                    if (!mayBeAlt && !mayBeStrip && !sequenceEligible) continue
+
+                    val blockSim = if (mayBeAlt) AiFeatureCodec.maskedBlockSimilarity(fa?.blockHash, fb?.blockHash) else 0f
+                    val localDiffScore = if (mayBeAlt) AiFeatureCodec.localDiffSignatureScore(fa?.blockHash, fb?.blockHash) else 0f
+                    val siglipSim = if (fa?.siglipVec != null && fb?.siglipVec != null && VisualSpace.compatible(fa.visualEngineId, fb.visualEngineId)) {
                         AiFeatureCodec.cosineFloat16Pair(fa.siglipVec, fb.siglipVec).coerceIn(0f, 1f)
                     } else {
                         0f
                     }
-                    val sparseSim = if (fa?.wdJtpSparse != null && fb?.wdJtpSparse != null) {
+                    val sparseSim = if (fa?.wdJtpSparse != null && fb?.wdJtpSparse != null && VisualSpace.compatible(fa.visualEngineId, fb.visualEngineId)) {
                         AiFeatureCodec.sparseCosine(fa.wdJtpSparse, fb.wdJtpSparse)
                     } else {
                         tagJaccard(tagsA, tagsB)
                     }
-                    val dinoSim = if (fa?.dinov2Vec != null && fb?.dinov2Vec != null) {
+                    val dinoSim = if (fa?.dinov2Vec != null && fb?.dinov2Vec != null &&
+                        VisualSpace.compatible(fa.visualEngineId, fb.visualEngineId)
+                    ) {
                         AiFeatureCodec.cosineFloat16Pair(fa.dinov2Vec!!, fb.dinov2Vec!!).coerceIn(0f, 1f)
                     } else {
                         null
                     }
                     // #16 铁律：画面高度重叠的相邻帧只能是差分，不能抢成漫画/条漫。
-                    val forceDiff = diffAspectOk && (
-                        P1Similarity.isHighOverlap(phashDist, dinoSim) ||
-                            (dinoSim == null && phashDist <= 6 && (blockSim >= 0.72f || blockSim == 0f))
+                    val forceDiff = mayBeAlt && (
+                        (dinoSim != null && P1Similarity.isHighOverlap(phashDist, dinoSim)) ||
+                            (dinoSim == null && phashDist <= 6 && blockSim >= 0.72f)
                         )
 
-                    val sameTw = twA != null && twA == twB
-                    val sameRes = a.width > 0 && a.width == b.width && a.height == b.height
-                    val unusualCanvas = sameRes && isUnusualCanvas(a.width, a.height)
-                    val sharedTags = tagsA.count { it in tagsB }
-                    val mangaHitsA = MangaContinuityAnalyzer.mangaTagHits(tagsA)
-                    val mangaHitsB = MangaContinuityAnalyzer.mangaTagHits(tagsB)
-                    val mangaSignal = mangaHitsA >= 1 || mangaHitsB >= 1 ||
-                        (fa?.textRatio ?: 0f) >= 0.025f || (fb?.textRatio ?: 0f) >= 0.025f
-
-                    val ratioA = if (a.width > 0) a.height.toFloat() / a.width else 0f
-                    val ratioB = if (b.width > 0) b.height.toFloat() / b.width else 0f
-                    val bothTall = ratioA >= 1.85f && ratioB >= 1.85f &&
-                        !isLikelyScreenshot(a) && !isLikelyScreenshot(b)
-                    val widthTol = maxOf(6, (maxOf(a.width, b.width) * 0.025f).toInt())
-                    val sameWidthStrip = bothTall && abs(a.width - b.width) <= widthTol &&
-                        (!sameRes || isUnusualCanvas(a.width, a.height) || ratioA >= 2.15f)
+                    val sameTw = left.twitterPrefix != null && left.twitterPrefix == right.twitterPrefix
 
                     // 严格差分判据：禁用推特 5 位时间前缀与 4×4 均色单独拉边；无 DINOv2 时只信极近 pHash 或多重结构印证
-                    val strictDinoAlt = diffAspectOk && dinoSim != null && (
+                    val strictDinoAlt = mayBeAlt && dinoSim != null && (
                         (dinoSim >= 0.88f && phashDist <= 12) ||
                             (dinoSim >= 0.84f && phashDist <= 10 && localDiffScore >= 0.80f)
                         )
-                    val strictFallbackAlt = diffAspectOk && dinoSim == null && (
+                    val strictFallbackAlt = mayBeAlt && dinoSim == null && (
                         phashDist <= 6 ||
                             (phashDist <= 10 && (localDiffScore >= 0.82f || blockSim >= 0.78f) &&
                                 (siglipSim == 0f || siglipSim >= 0.75f))
@@ -516,9 +583,9 @@ object SeriesClusterDetector {
                     }
 
                     // 严格条漫切分判据：必须真长竖图且带漫画/文字气泡特征或语义+DINOv2 连贯，绝不凭"保存时间近"拉边
-                    val stripQualified = !forceDiff && visualAltScore == 0f && sameWidthStrip && (
+                    val stripQualified = !forceDiff && visualAltScore == 0f && mayBeStrip && (
                         (mangaSignal && (siglipSim >= 0.55f || sharedTags >= 2)) ||
-                            (maxOf(ratioA, ratioB) >= 2.15f && (
+                            (tallerRatio >= 2.15f && (
                                 siglipSim >= 0.68f ||
                                     (dinoSim != null && dinoSim in 0.48f..0.84f && sharedTags >= 2)
                                 ))
@@ -532,17 +599,14 @@ object SeriesClusterDetector {
                     }
 
                     // 严格连续套图/漫画页：必须同画幅 + 强语义/角色/漫画信号 + DINOv2 中等连贯区间
-                    val seqScore = if (!forceDiff && visualAltScore == 0f && stripScore == 0f && aspectOk) {
+                    val seqScore = if (!forceDiff && visualAltScore == 0f && stripScore == 0f && sequenceEligible) {
                         val sem = (siglipSim * 0.55f + sparseSim * 0.45f).coerceIn(0f, 1f)
                         val dinoMidOk = if (dinoSim != null) {
                             dinoSim in 0.52f..0.84f
                         } else {
                             sparseSim >= 0.52f && sharedTags >= 4
                         }
-                        val qualified = (mangaSignal || unusualCanvas) &&
-                            sharedTags >= 3 &&
-                            siglipSim >= 0.72f &&
-                            dinoMidOk
+                        val qualified = siglipSim >= 0.72f && dinoMidOk
                         if (qualified) {
                             (sem * 0.76f + (if (mangaSignal) 0.16f else 0.08f) + (if (unusualCanvas) 0.08f else 0f))
                                 .coerceIn(0f, 1f)
@@ -567,6 +631,7 @@ object SeriesClusterDetector {
                     }
                 }
             }
+            onGraphProgress(n, n)
 
             // Mutual k-NN filtering (edge survives only if u in top-K(v) AND v in top-K(u))
             val topNeighbors = Array(n) { i ->
@@ -587,6 +652,7 @@ object SeriesClusterDetector {
             // Connected components over mutual k-NN + average-linkage cohesion pruning
             val visited = BooleanArray(n)
             for (start in 0 until n) {
+                checkCancelled()
                 if (visited[start] || mutualAdj[start].isEmpty()) continue
                 val comp = ArrayList<Int>()
                 val queue = ArrayDeque<Int>()
@@ -603,30 +669,29 @@ object SeriesClusterDetector {
                     }
                 }
 
-                // Prune weak bridge outliers in larger clusters
-                while (comp.size > 2) {
-                    var worstIdx = -1
-                    var worstAvg = Float.MAX_VALUE
-                    for (pos in comp.indices) {
-                        val u = comp[pos]
-                        var sumW = 0f
-                        var edges = 0
-                        for (other in comp) {
-                            if (other == u) continue
-                            val w = weightMap[pairKey(u.toLong(), other.toLong())]?.weight ?: 0f
-                            sumW += w
-                            if (w > 0f) edges++
-                        }
-                        val avgAll = sumW / (comp.size - 1)
-                        if (avgAll < worstAvg && (edges == 0 || avgAll < 0.48f)) {
-                            worstAvg = avgAll
-                            worstIdx = pos
-                        }
+                // Track weighted degrees so removing an outlier only updates its neighbors.
+                val degree = if (comp.size > 2) {
+                    val members = comp.toHashSet()
+                    comp.associateWithTo(HashMap()) { node ->
+                        adj[node].sumOf { (neighbor, edge) -> if (neighbor in members) edge.weight.toDouble() else 0.0 }
                     }
-                    if (worstIdx >= 0) comp.removeAt(worstIdx) else break
+                } else {
+                    emptyMap<Int, Double>().toMutableMap()
+                }
+                while (comp.size > 2) {
+                    checkCancelled()
+                    val weakIndex = comp.indices.minBy { degree.getValue(comp[it]) }
+                    val weak = comp[weakIndex]
+                    if (degree.getValue(weak) / (comp.size - 1) >= 0.48f) break
+                    comp.removeAt(weakIndex)
+                    degree.remove(weak)
+                    for ((neighbor, edge) in adj[weak]) {
+                        val previous = degree[neighbor] ?: continue
+                        degree[neighbor] = previous - edge.weight
+                    }
                 }
 
-                if (comp.size < 2 || comp.size > 40) continue
+                if (comp.size < 2) continue
                 val members = comp.map { pool[it] }
                 val ordered = members.sortedWith(
                     compareBy<MediaEntity, String>(NaturalSort.FilenameComparator) { it.displayName }
@@ -636,16 +701,8 @@ object SeriesClusterDetector {
                 val ids = ordered.map { it.id }
 
                 // Skip if every pair was already grouped in Dim 1
-                var allCoveredByDim1 = true
-                outer@ for (aIdx in ids.indices) {
-                    for (bIdx in aIdx + 1 until ids.size) {
-                        if (pairKey(ids[aIdx], ids[bIdx]) !in dim1PairKeys) {
-                            allCoveredByDim1 = false
-                            break@outer
-                        }
-                    }
-                }
-                if (allCoveredByDim1) continue
+                val filenameGroup = filenameGroupById[ids.first()]
+                if (filenameGroup != null && ids.all { filenameGroupById[it] == filenameGroup }) continue
 
                 var altEdges = 0
                 var stripEdges = 0
@@ -662,7 +719,7 @@ object SeriesClusterDetector {
                         if (e.weight >= 0.68f) strongPairSeq = true
                     }
                 }
-                val possiblePairs = (comp.size * (comp.size - 1)) / 2
+                val possiblePairs = comp.size.toLong() * (comp.size - 1) / 2
                 // ── 优先级：条漫 > 差分 ────────────────────────────────────────
                 val highOverlap = isHighOverlapGroup(ordered)
                 val isVerticalStrip = !highOverlap && (
@@ -673,7 +730,7 @@ object SeriesClusterDetector {
                     highOverlap || (altEdges > 0 && altEdges * 2 >= totalEdges.coerceAtLeast(1))
                     )
                 // 防链式滚雪球：多图差分至少 60% 成对直接相连
-                if (isVisualAlt && comp.size >= 3 && totalEdges * 5 < possiblePairs * 3) continue
+                if (isVisualAlt && comp.size >= 3 && totalEdges.toLong() * 5 < possiblePairs * 3) continue
                 if (!isVisualAlt && !isVerticalStrip && ordered.size < 3 && !strongPairSeq) continue
 
                 val kind = when {
@@ -683,7 +740,6 @@ object SeriesClusterDetector {
                 }
                 val sig = buildSignature(kind, ids)
                 if (sig !in ignoredSignatures && !alreadyGroupedInOneAlbum(ids)) {
-                    claimedIds.addAll(ids)
                     val reason = when {
                         isVisualAlt -> "同构图高度一致 · 疑似局部差分 (${ordered.size}张)"
                         isVerticalStrip -> "同宽条漫 / 上下分镜拼接 (${ordered.size}张)"
@@ -702,29 +758,6 @@ object SeriesClusterDetector {
                         targetExistingAlbum = findBestTargetAlbum(ids),
                     )
                 }
-            }
-        }
-
-        // ── 单图硬规则：每张独立的超长条漫单独成组，绝不把全库散落长图混进一个大杂烩 ──────
-        val standaloneWebtoons = deduplicateByContentHash(
-            images.filter { it.id !in claimedIds && isWebtoonAspect(it) && !isLikelyScreenshot(it) },
-        ).sortedWith(
-            compareBy<MediaEntity, String>(NaturalSort.FilenameComparator) { it.displayName }
-                .thenBy { it.takenAt }
-                .thenBy { it.id },
-        )
-        for (item in standaloneWebtoons) {
-            val ids = listOf(item.id)
-            val sig = buildSignature(SeriesClusterKind.VERTICAL_MANGA, ids)
-            if (sig !in ignoredSignatures && !alreadyGroupedInOneAlbum(ids)) {
-                candidates += SeriesClusterCandidate(
-                    signature = sig,
-                    kind = SeriesClusterKind.VERTICAL_MANGA,
-                    suggestedName = suggestVerticalStripName(listOf(item), tagCache),
-                    reason = "单图长宽比 >= 2.2 · 条漫候选",
-                    items = listOf(item),
-                    targetExistingAlbum = findBestTargetAlbum(ids),
-                )
             }
         }
 
@@ -752,12 +785,12 @@ object SeriesClusterDetector {
             val fOther = aiFeatures[other.id]
             val otherTags = other.tagList().filter { it !in NON_SUBJECT_TAGS }.toSet()
 
-            val siglip = if (fTarget?.siglipVec != null && fOther?.siglipVec != null) {
+            val siglip = if (fTarget?.siglipVec != null && fOther?.siglipVec != null && VisualSpace.compatible(fTarget.visualEngineId, fOther.visualEngineId)) {
                 AiFeatureCodec.cosineFloat16Pair(fTarget.siglipVec, fOther.siglipVec).coerceIn(0f, 1f)
             } else {
                 0f
             }
-            val sparse = if (fTarget?.wdJtpSparse != null && fOther?.wdJtpSparse != null) {
+            val sparse = if (fTarget?.wdJtpSparse != null && fOther?.wdJtpSparse != null && VisualSpace.compatible(fTarget.visualEngineId, fOther.visualEngineId)) {
                 AiFeatureCodec.sparseCosine(fTarget.wdJtpSparse, fOther.wdJtpSparse)
             } else {
                 0f
@@ -774,7 +807,7 @@ object SeriesClusterDetector {
                 val sharedCount = targetTags.count { it in otherTags }
                 val reason = when {
                     siglip >= 0.65f && sharedCount >= 3 -> "画风角色双高匹配 ($sharedCount 个共有标签)"
-                    siglip >= 0.58f -> "SigLIP2 画面语义高度相似"
+                    siglip >= 0.58f -> "画面语义高度相似"
                     else -> "共有 $sharedCount 个核心设定词条"
                 }
                 scored += SimilarRecommendation(other, combined.coerceIn(0f, 1f), reason)

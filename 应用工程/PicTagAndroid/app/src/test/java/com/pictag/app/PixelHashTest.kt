@@ -75,6 +75,40 @@ class PixelHashTest {
         assertNotEquals("宽高进入哈希输入，不同尺寸不得碰撞", okHash(square), okHash(wide))
     }
 
+    @Test
+    fun bandEncodingMatchesExistingBigEndianHashFormat() {
+        val width = 64
+        val height = 2100
+        val file = png("ph_compatibility.png", width, height, Color.RED)
+        val bytes = java.nio.ByteBuffer.allocate((4 + width * height) * 4)
+        bytes.putInt(PixelHash.ALGORITHM_ID)
+        bytes.putInt(PixelHash.VERSION)
+        bytes.putInt(width)
+        bytes.putInt(height)
+        // Compare against pixels from the same region decoder used by earlier releases.
+        // Robolectric does not always return the source ARGB values for decoded PNGs.
+        val decoder = file.inputStream().use { android.graphics.BitmapRegionDecoder.newInstance(it, false) }!!
+        try {
+            for (y in 0 until height step 2048) {
+                val bottom = minOf(y + 2048, height)
+                val band = decoder.decodeRegion(android.graphics.Rect(0, y, width, bottom),
+                    android.graphics.BitmapFactory.Options().apply {
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    },
+                )!!
+                val pixels = IntArray(width * (bottom - y))
+                band.getPixels(pixels, 0, width, 0, 0, width, bottom - y)
+                band.recycle()
+                for (pixel in pixels) bytes.putInt(pixel)
+            }
+        } finally {
+            decoder.recycle()
+        }
+        val expected = java.security.MessageDigest.getInstance("SHA-256").digest(bytes.array())
+            .joinToString("") { "%02x".format(it) }
+        assertEquals(expected, okHash(file))
+    }
+
     /**
      * alpha 参与哈希（哈希字节为 A,R,G,B）只能在真机/仪器测试验证：
      * Robolectric 的 `BitmapRegionDecoder.decodeRegion` 会把 alpha 丢成 0xFF

@@ -19,6 +19,8 @@ data class MediaItem(
     val trashedAt: Long = 0,
     val perceptualHash: String? = null,
     val entity: MediaEntity,
+    val tagCount: Int = tags.size,
+    val semanticMatchMs: Long? = null,
 ) {
     val aspectRatio: Float
         get() {
@@ -121,3 +123,36 @@ fun MediaEntity.toUi(): MediaItem = MediaItem(
     perceptualHash = perceptualHash,
     entity = this,
 )
+
+
+data class GalleryGridRow(
+    val id: Long,
+    val displayName: String,
+    val mimeType: String,
+    val mediaType: String,
+    val encryptedThumbName: String?,
+    val sizeBytes: Long,
+    val width: Int,
+    val height: Int,
+    val durationMs: Long?,
+    val takenAt: Long,
+    val importedAt: Long,
+    val isR18: Boolean,
+    val favorite: Boolean,
+    val tagStatus: String,
+    val tagsUpdatedAt: Long,
+    val tagOne: String?,
+    val tagTwo: String?,
+    val tagCount: Int,
+) {
+    fun toUi(): MediaItem = MediaItem(
+        id = id, name = displayName, type = mediaType, tags = listOfNotNull(tagOne, tagTwo),
+        isR18 = isR18, timestamp = takenAt, favorite = favorite, durationMs = durationMs, tagCount = tagCount,
+        entity = MediaEntity(
+            id = id, displayName = displayName, mimeType = mimeType, mediaType = mediaType,
+            encryptedName = "", encryptedThumbName = encryptedThumbName, sizeBytes = sizeBytes,
+            width = width, height = height, durationMs = durationMs, takenAt = takenAt, importedAt = importedAt,
+            isR18 = isR18, favorite = favorite, tagStatus = tagStatus, tagsUpdatedAt = tagsUpdatedAt,
+        ),
+    )
+}

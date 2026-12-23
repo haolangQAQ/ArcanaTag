@@ -83,7 +83,7 @@ object AiEngineRegistry {
     const val ID_PPOCR_V4 = "ppocr_v4"
     const val ID_COMIC_BUBBLE_DET = "comic_bubble_det_int8"
     const val ID_BABERU_OCR = "baberu_ocr_v12"
-    const val ID_NSFW_CURRENT = "marqo_nsfw_384_q8"
+    const val ID_NSFW_CURRENT = "safety_s_68667681"
     const val ID_FACE_YV11S = "face_yv11s_q8"
     const val ID_DEPTH_V2 = "depth_v2_small_q8"
     const val ID_MANGA_GGUF = "manga_qwen3_gguf"
@@ -165,6 +165,7 @@ object AiEngineRegistry {
             "标签/语义向量与标准档同源，切换只为拿到 4 个中间张量与三维解耦向量，不提升标签精度",
             "侧挂适配器只支持 448 档；极速档（v2.1 384）不暴露 s2/s3/s4/pooled，门控会自动跳过",
             "OC 白化矩阵（W_char 32 KB）与图文融合头未接入，角色/构图向量当前只做诊断输出",
+            "hotfix.16：侧挂输出暂无标签/分级/检索消费者，计算热路径已暂停，资产保留",
         ),
     )
 
@@ -251,20 +252,34 @@ object AiEngineRegistry {
     val nsfwCurrent = AiEngine(
         id = ID_NSFW_CURRENT,
         tarotName = "—",
-        displayName = "Marqo NSFW · 本地内容分级辅助",
+        displayName = "离线分流识别 · 全年龄 / R18",
         role = AiEngineRole.NSFW,
-        version = "v1",
-        license = "Apache-2.0",
-        inputSpec = "384×384 中心裁切，RGB，(x/255-0.5)/0.5",
-        outputSpec = "logits 2 类（safe / nsfw，softmax 后取 nsfw）",
+        version = "13",
+        license = "MIT / Apache-2.0",
+        inputSpec = "分流与通用识别 224，Viddexa 380，画风与插画分级 384，WD 动作与分级 448",
+        outputSpec = "区分暗示与露骨内容，按画面类型复核全年龄或 R18，另提供动作、道具及场景标签",
         assets = listOf(
-            EngineAsset(assetPath = "models/marqo_nsfw_384_q8.onnx", bytes = 6_823_013L),
+            EngineAsset("models/image-safety-classifier-s.onnx", 23_701_765L,
+                "fef443ed68ae25ed693b6fef9e456071692ed3963cff4168acb39c3de6f017e7"),
+            EngineAsset("models/anime-rating-mobilenetv3.onnx", 16_827_558L,
+                "76e5c44704421e2b6431a2dbb395f8943e205e59f415a5614b16f0601b55544d"),
+            EngineAsset("models/anime-rating-caformer-s36.onnx", 149_582_900L,
+                "020d981e27abb1f62c3d987626633e1268a5b0bb8c0ca185bbc9f078a9dc7f60"),
+            EngineAsset("models/viddexa-nsfw-mini.onnx", 70_176_784L,
+                "a7414414111eef3441137a310c0fc6ea82aa4183e7b15543fe3abb91bc0dd9f0"),
+            EngineAsset("models/wd-convnext-tagger-v3-quint8.onnx", 111_103_266L,
+                "1de64bf089c186a342a27c7a48c17390e5bed0bc4aed8ae0450f356c6af05bca"),
+            EngineAsset("models/wd-convnext-v3-tags.csv", 308_468L,
+                "298633d94d0031d2081c0893f29c82eab7f0df00b08483ba8f29d1e979441217"),
+            EngineAsset("models/anime-real-resnet18-w8.onnx", 11_224_246L,
+                "abc950f1bcdec120635bfbc1a2acb78f96a6d223af6ae7cd4e3a96a4e1f54da6"),
+            EngineAsset("models/anime-classification-mobilenetv3.onnx", 16_836_527L,
+                "ea8f4497b0e3ee86f43b6a6fd38884e25f960979a1debb5c4e1ee6a22e80d111"),
+            EngineAsset("models/marqo_nsfw_384_q8.onnx", 6_823_013L,
+                "916f610fd7f706f85669f020a2e2e2f22b1b14c86b23c544dadeb14be26ad850"),
         ),
         isDefault = true,
-        limitations = listOf(
-            "二分类：只有 nsfw 总分，不再有 NudeNet 的 buttocks/feet/armpits 细类",
-            "预处理按 ViT-base/384 通用契约（中心裁切 + 0.5 归一），未在真机标定阈值",
-        ),
+        limitations = listOf("画风和遮挡会影响自动分级，可手动更正"),
     )
 
     val faceYv11s = AiEngine(
@@ -305,7 +320,7 @@ object AiEngineRegistry {
     val mangaGguf = AiEngine(
         id = ID_MANGA_GGUF,
         tarotName = "—",
-        displayName = "Qwen3 Manga Translate · 离线漫画翻译（内置 0.6B）",
+        displayName = "Qwen3 Manga Translate · 离线漫画翻译（0.6B）",
         role = AiEngineRole.TRANSLATE,
         version = "qwen3-0.6b/1.7b q4_k_m",
         license = "Apache-2.0 / MIT（llama.cpp Android 封装 dev.ffmpegkit-maintained:llama-android 0.1.1）",
@@ -314,7 +329,7 @@ object AiEngineRegistry {
         assets = emptyList(),
         isDefault = true,
         limitations = listOf(
-            "0.6B 轻量版已内置于 APK；可选 1.7B 高质量版可推送到 files/models/",
+            "完整版含 0.6B，基础版可在关于页导入，1.7B 可放入 files/models/",
             "未安装或推理失败时自动回落备选离线翻译链路",
         ),
     )

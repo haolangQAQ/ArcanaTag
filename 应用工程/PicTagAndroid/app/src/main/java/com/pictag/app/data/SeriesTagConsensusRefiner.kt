@@ -33,8 +33,8 @@ object SeriesTagConsensusRefiner {
         "站姿", "坐姿", "躺姿", "蹲姿", "常规", "动图", "动图/GIF",
     )
 
-    private val MALE_CONSENSUS_TAGS = setOf("一名男性", "兽人男性", "两名男性", "三名男性", "多名男性", "肌肉男", "肌肉发达男性")
-    private val FEMALE_CONSENSUS_TAGS = setOf("一名女性", "兽人女性", "两名女性", "三名女性", "多名女性", "少女", "成熟女性")
+    private val MALE_CONSENSUS_TAGS = setOf("一名男性", "兽人男性", "男性兽人", "两名男性", "三名男性", "多名男性", "肌肉男", "肌肉发达男性")
+    private val FEMALE_CONSENSUS_TAGS = setOf("一名女性", "兽人女性", "女性兽人", "两名女性", "三名女性", "多名女性", "少女", "成熟女性")
 
     private fun isEligibleForPromotion(tag: String): Boolean {
         if (tag.isBlank() || tag in TRANSIENT_OR_LAYOUT_TAGS) return false
@@ -43,7 +43,9 @@ object SeriesTagConsensusRefiner {
     }
 
     private fun isPokemonTag(tag: String): Boolean =
-        tag == "宝可梦" || tag.endsWith("（宝可梦）") || tag == "宝可梦（作品名）"
+        TagCatalog.cachedOrNull()?.byZh?.get(tag)?.let {
+            it.pokemonSpecies || it.id in setOf("pokemon_(creature)", "copyright_pokemon")
+        } ?: (tag == "宝可梦" || tag.endsWith("（宝可梦）") || tag == "宝可梦（作品名）")
 
     fun refine(
         members: List<ClusterTagInput>,

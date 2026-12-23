@@ -1,0 +1,1236 @@
+{
+  "version": 1,
+  "equivalent": [
+    {
+      "id": "glasses",
+      "phrases": [
+        "眼镜",
+        "眼鏡",
+        "glasses"
+      ]
+    },
+    {
+      "id": "goggles",
+      "phrases": [
+        "护目镜",
+        "護目鏡",
+        "goggles"
+      ]
+    },
+    {
+      "id": "cat_tail",
+      "phrases": [
+        "猫尾",
+        "猫尾巴",
+        "貓尾",
+        "cat tail",
+        "cat_tail"
+      ]
+    },
+    {
+      "id": "fox_tail",
+      "phrases": [
+        "狐尾",
+        "狐狸尾巴",
+        "狐狸尾",
+        "狐尾巴",
+        "fox tail",
+        "fox_tail"
+      ]
+    },
+    {
+      "id": "dog_tail",
+      "phrases": [
+        "狗尾巴",
+        "狗尾",
+        "犬尾",
+        "dog tail",
+        "dog_tail"
+      ]
+    },
+    {
+      "id": "rabbit_tail",
+      "phrases": [
+        "兔尾巴",
+        "兔尾",
+        "兔子尾巴",
+        "rabbit tail",
+        "rabbit_tail"
+      ]
+    },
+    {
+      "id": "wolf_tail",
+      "phrases": [
+        "狼尾巴",
+        "狼的尾巴",
+        "wolf tail",
+        "wolf_tail"
+      ]
+    },
+    {
+      "id": "dragon_tail",
+      "phrases": [
+        "龙尾巴",
+        "龙尾",
+        "龍尾",
+        "dragon tail",
+        "dragon_tail"
+      ]
+    },
+    {
+      "id": "horse_tail",
+      "phrases": [
+        "马尾巴",
+        "马的尾巴",
+        "馬尾巴",
+        "horse tail",
+        "horse_tail"
+      ]
+    },
+    {
+      "id": "squirrel_tail",
+      "phrases": [
+        "松鼠尾巴",
+        "松鼠尾",
+        "squirrel tail",
+        "squirrel_tail"
+      ]
+    },
+    {
+      "id": "fish_tail",
+      "phrases": [
+        "鱼尾巴",
+        "鱼尾",
+        "魚尾",
+        "fish tail",
+        "fish_tail"
+      ]
+    },
+    {
+      "id": "long_hair",
+      "phrases": [
+        "长发",
+        "长头发",
+        "長髮",
+        "long hair",
+        "long_hair"
+      ]
+    },
+    {
+      "id": "short_hair",
+      "phrases": [
+        "短发",
+        "短头发",
+        "短髮",
+        "short hair",
+        "short_hair"
+      ]
+    },
+    {
+      "id": "medium_hair",
+      "phrases": [
+        "中长发",
+        "中长头发",
+        "中長髮",
+        "medium hair",
+        "medium_hair"
+      ]
+    },
+    {
+      "id": "very_long_hair",
+      "phrases": [
+        "超长发",
+        "超长头发",
+        "超長髮",
+        "very long hair",
+        "very_long_hair"
+      ]
+    },
+    {
+      "id": "straight_hair",
+      "phrases": [
+        "直发",
+        "直头发",
+        "直髮",
+        "straight hair",
+        "straight_hair"
+      ]
+    },
+    {
+      "id": "wavy_hair",
+      "phrases": [
+        "波浪发",
+        "波浪卷发",
+        "波浪髮",
+        "wavy hair",
+        "wavy_hair"
+      ]
+    },
+    {
+      "id": "messy_hair",
+      "phrases": [
+        "凌乱头发",
+        "乱发",
+        "凌乱的头发",
+        "messy hair",
+        "messy_hair"
+      ]
+    },
+    {
+      "id": "blonde_hair",
+      "phrases": [
+        "金头发",
+        "金发",
+        "金髮",
+        "金色头发",
+        "blond hair",
+        "blonde hair"
+      ]
+    },
+    {
+      "id": "long_sleeves",
+      "phrases": [
+        "长袖子",
+        "长袖",
+        "長袖",
+        "long sleeves",
+        "long_sleeves"
+      ]
+    },
+    {
+      "id": "short_sleeves",
+      "phrases": [
+        "短袖子",
+        "短袖",
+        "short sleeves",
+        "short_sleeves"
+      ]
+    },
+    {
+      "id": "hair_bow",
+      "phrases": [
+        "发结",
+        "头发上的蝴蝶结",
+        "蝴蝶结发饰",
+        "hair bow",
+        "hair_bow"
+      ]
+    },
+    {
+      "id": "fingerless_gloves",
+      "phrases": [
+        "露指手套",
+        "无指手套",
+        "fingerless gloves",
+        "fingerless_gloves"
+      ]
+    },
+    {
+      "id": "pleated_skirt",
+      "phrases": [
+        "百褶裙",
+        "百褶半身裙",
+        "百摺裙",
+        "pleated skirt",
+        "pleated_skirt"
+      ]
+    },
+    {
+      "id": "plaid_skirt",
+      "phrases": [
+        "格纹裙子",
+        "格子裙",
+        "格纹裙",
+        "plaid skirt",
+        "plaid_skirt"
+      ]
+    },
+    {
+      "id": "sleeveless_dress",
+      "phrases": [
+        "无袖连衣裙",
+        "無袖連衣裙",
+        "sleeveless dress",
+        "sleeveless_dress"
+      ]
+    },
+    {
+      "id": "blue_sky",
+      "phrases": [
+        "蓝天空",
+        "蓝天",
+        "藍天",
+        "blue sky",
+        "blue_sky"
+      ]
+    },
+    {
+      "id": "night_sky",
+      "phrases": [
+        "夜晚天空",
+        "夜空",
+        "night sky",
+        "night_sky"
+      ]
+    },
+    {
+      "id": "cloudy_sky",
+      "phrases": [
+        "多云天空",
+        "多云的天空",
+        "cloudy sky",
+        "cloudy_sky"
+      ]
+    },
+    {
+      "id": "gradient_background",
+      "phrases": [
+        "渐变背景",
+        "渐变色背景",
+        "漸變背景",
+        "gradient background",
+        "gradient_background"
+      ]
+    },
+    {
+      "id": "gradient_hair",
+      "phrases": [
+        "渐变发",
+        "渐变色头发",
+        "漸變髮",
+        "gradient hair",
+        "gradient_hair"
+      ]
+    },
+    {
+      "id": "multicolored_hair",
+      "phrases": [
+        "多色头发",
+        "多色发",
+        "彩色头发",
+        "multicolored hair",
+        "multicolored_hair"
+      ]
+    },
+    {
+      "id": "blurry_background",
+      "phrases": [
+        "模糊背景",
+        "背景虚化",
+        "背景模糊",
+        "blurry background",
+        "blurry_background"
+      ]
+    },
+    {
+      "id": "spiked_hair",
+      "phrases": [
+        "刺猬头",
+        "刺猬发型",
+        "spiked hair",
+        "spiked_hair"
+      ]
+    },
+    {
+      "id": "collared_shirt",
+      "phrases": [
+        "有领衬衫",
+        "带领衬衫",
+        "collared shirt",
+        "collared_shirt"
+      ]
+    },
+    {
+      "id": "elbow_gloves",
+      "phrases": [
+        "肘长手套",
+        "及肘手套",
+        "elbow gloves",
+        "elbow_gloves"
+      ]
+    },
+    {
+      "id": "puffy_sleeves",
+      "phrases": [
+        "泡泡袖",
+        "泡泡袖子",
+        "puffy sleeves",
+        "puffy_sleeves"
+      ]
+    },
+    {
+      "id": "sleeveless_shirt",
+      "phrases": [
+        "无袖衬衫",
+        "无袖衬衣",
+        "sleeveless shirt",
+        "sleeveless_shirt"
+      ]
+    },
+    {
+      "id": "open_shirt",
+      "phrases": [
+        "敞开衬衫",
+        "敞开的衬衫",
+        "open shirt",
+        "open_shirt"
+      ]
+    },
+    {
+      "id": "dress_shirt",
+      "phrases": [
+        "正装衬衫",
+        "正装衬衣",
+        "dress shirt",
+        "dress_shirt"
+      ]
+    },
+    {
+      "id": "wide_sleeves",
+      "phrases": [
+        "宽袖子",
+        "宽袖",
+        "寬袖",
+        "wide sleeves",
+        "wide_sleeves"
+      ]
+    },
+    {
+      "id": "detached_sleeves",
+      "phrases": [
+        "分离袖",
+        "分离式衣袖",
+        "detached sleeves",
+        "detached_sleeves"
+      ]
+    },
+    {
+      "id": "frilled_skirt",
+      "phrases": [
+        "褶边裙子",
+        "褶边半身裙",
+        "frilled skirt",
+        "frilled_skirt"
+      ]
+    },
+    {
+      "id": "black_hair",
+      "phrases": [
+        "黑头发",
+        "黑发",
+        "黑色头发",
+        "黑髮",
+        "black hair",
+        "black_hair"
+      ]
+    },
+    {
+      "id": "black_eyes",
+      "phrases": [
+        "黑眼睛",
+        "黑瞳",
+        "黑色眼睛",
+        "black eyes",
+        "black_eyes"
+      ]
+    },
+    {
+      "id": "black_background",
+      "phrases": [
+        "黑背景",
+        "黑色背景",
+        "black background",
+        "black_background"
+      ]
+    },
+    {
+      "id": "black_shirt",
+      "phrases": [
+        "黑衬衫",
+        "黑色衬衫",
+        "黑色襯衫",
+        "black shirt",
+        "black_shirt"
+      ]
+    },
+    {
+      "id": "black_skirt",
+      "phrases": [
+        "黑裙子",
+        "黑色裙子",
+        "black skirt",
+        "black_skirt"
+      ]
+    },
+    {
+      "id": "black_dress",
+      "phrases": [
+        "黑连衣裙",
+        "黑色连衣裙",
+        "黑色連衣裙",
+        "black dress",
+        "black_dress"
+      ]
+    },
+    {
+      "id": "black_bow",
+      "phrases": [
+        "黑蝴蝶结",
+        "黑色蝴蝶结",
+        "黑色蝴蝶結",
+        "black bow",
+        "black_bow"
+      ]
+    },
+    {
+      "id": "black_socks",
+      "phrases": [
+        "黑袜子",
+        "黑色袜子",
+        "黑色襪子",
+        "black socks",
+        "black_socks"
+      ]
+    },
+    {
+      "id": "black_gloves",
+      "phrases": [
+        "黑手套",
+        "黑色手套",
+        "black gloves",
+        "black_gloves"
+      ]
+    },
+    {
+      "id": "black_footwear",
+      "phrases": [
+        "黑色鞋",
+        "黑色鞋子",
+        "black footwear",
+        "black_footwear"
+      ]
+    },
+    {
+      "id": "blue_hair",
+      "phrases": [
+        "蓝头发",
+        "蓝发",
+        "蓝色头发",
+        "藍髮",
+        "blue hair",
+        "blue_hair"
+      ]
+    },
+    {
+      "id": "blue_eyes",
+      "phrases": [
+        "蓝眼睛",
+        "蓝瞳",
+        "蓝色眼睛",
+        "藍眼睛",
+        "blue eyes",
+        "blue_eyes"
+      ]
+    },
+    {
+      "id": "blue_background",
+      "phrases": [
+        "蓝背景",
+        "蓝色背景",
+        "藍色背景",
+        "blue background",
+        "blue_background"
+      ]
+    },
+    {
+      "id": "blue_shirt",
+      "phrases": [
+        "蓝衬衫",
+        "蓝色衬衫",
+        "藍色襯衫",
+        "blue shirt",
+        "blue_shirt"
+      ]
+    },
+    {
+      "id": "blue_skirt",
+      "phrases": [
+        "蓝裙子",
+        "蓝色裙子",
+        "藍色裙子",
+        "blue skirt",
+        "blue_skirt"
+      ]
+    },
+    {
+      "id": "blue_dress",
+      "phrases": [
+        "蓝连衣裙",
+        "蓝色连衣裙",
+        "藍色連衣裙",
+        "blue dress",
+        "blue_dress"
+      ]
+    },
+    {
+      "id": "blue_bow",
+      "phrases": [
+        "蓝蝴蝶结",
+        "蓝色蝴蝶结",
+        "藍色蝴蝶結",
+        "blue bow",
+        "blue_bow"
+      ]
+    },
+    {
+      "id": "blue_socks",
+      "phrases": [
+        "蓝袜子",
+        "蓝色袜子",
+        "藍色襪子",
+        "blue socks",
+        "blue_socks"
+      ]
+    },
+    {
+      "id": "blue_gloves",
+      "phrases": [
+        "蓝手套",
+        "蓝色手套",
+        "藍色手套",
+        "blue gloves",
+        "blue_gloves"
+      ]
+    },
+    {
+      "id": "blue_footwear",
+      "phrases": [
+        "蓝鞋类",
+        "蓝色鞋子",
+        "藍色鞋子",
+        "blue footwear",
+        "blue_footwear"
+      ]
+    },
+    {
+      "id": "red_hair",
+      "phrases": [
+        "红头发",
+        "红发",
+        "红色头发",
+        "紅髮",
+        "red hair",
+        "red_hair"
+      ]
+    },
+    {
+      "id": "red_eyes",
+      "phrases": [
+        "红眼睛",
+        "红瞳",
+        "红色眼睛",
+        "紅眼睛",
+        "red eyes",
+        "red_eyes"
+      ]
+    },
+    {
+      "id": "red_background",
+      "phrases": [
+        "红背景",
+        "红色背景",
+        "紅色背景",
+        "red background",
+        "red_background"
+      ]
+    },
+    {
+      "id": "red_shirt",
+      "phrases": [
+        "红衬衫",
+        "红色衬衫",
+        "紅色襯衫",
+        "red shirt",
+        "red_shirt"
+      ]
+    },
+    {
+      "id": "red_skirt",
+      "phrases": [
+        "红裙子",
+        "红色裙子",
+        "紅色裙子",
+        "red skirt",
+        "red_skirt"
+      ]
+    },
+    {
+      "id": "red_dress",
+      "phrases": [
+        "红连衣裙",
+        "红色连衣裙",
+        "紅色連衣裙",
+        "red dress",
+        "red_dress"
+      ]
+    },
+    {
+      "id": "red_bow",
+      "phrases": [
+        "红蝴蝶结",
+        "红色蝴蝶结",
+        "紅色蝴蝶結",
+        "red bow",
+        "red_bow"
+      ]
+    },
+    {
+      "id": "red_socks",
+      "phrases": [
+        "红袜子",
+        "红色袜子",
+        "紅色襪子",
+        "red socks",
+        "red_socks"
+      ]
+    },
+    {
+      "id": "red_gloves",
+      "phrases": [
+        "红手套",
+        "红色手套",
+        "紅色手套",
+        "red gloves",
+        "red_gloves"
+      ]
+    },
+    {
+      "id": "red_footwear",
+      "phrases": [
+        "红鞋类",
+        "红色鞋子",
+        "紅色鞋子",
+        "red footwear",
+        "red_footwear"
+      ]
+    },
+    {
+      "id": "white_hair",
+      "phrases": [
+        "白头发",
+        "白发",
+        "白色头发",
+        "白髮",
+        "white hair",
+        "white_hair"
+      ]
+    },
+    {
+      "id": "white_eyes",
+      "phrases": [
+        "白眼睛",
+        "白瞳",
+        "白色眼睛",
+        "white eyes",
+        "white_eyes"
+      ]
+    },
+    {
+      "id": "white_background",
+      "phrases": [
+        "白背景",
+        "白色背景",
+        "white background",
+        "white_background"
+      ]
+    },
+    {
+      "id": "white_shirt",
+      "phrases": [
+        "白衬衫",
+        "白色衬衫",
+        "白色襯衫",
+        "white shirt",
+        "white_shirt"
+      ]
+    },
+    {
+      "id": "white_skirt",
+      "phrases": [
+        "白裙子",
+        "白色裙子",
+        "white skirt",
+        "white_skirt"
+      ]
+    },
+    {
+      "id": "white_dress",
+      "phrases": [
+        "白连衣裙",
+        "白色连衣裙",
+        "白色連衣裙",
+        "white dress",
+        "white_dress"
+      ]
+    },
+    {
+      "id": "white_bow",
+      "phrases": [
+        "白蝴蝶结",
+        "白色蝴蝶结",
+        "白色蝴蝶結",
+        "white bow",
+        "white_bow"
+      ]
+    },
+    {
+      "id": "white_socks",
+      "phrases": [
+        "白袜子",
+        "白色袜子",
+        "白色襪子",
+        "white socks",
+        "white_socks"
+      ]
+    },
+    {
+      "id": "white_gloves",
+      "phrases": [
+        "白手套",
+        "白色手套",
+        "white gloves",
+        "white_gloves"
+      ]
+    },
+    {
+      "id": "white_footwear",
+      "phrases": [
+        "白鞋类",
+        "白色鞋子",
+        "white footwear",
+        "white_footwear"
+      ]
+    },
+    {
+      "id": "grey_hair",
+      "phrases": [
+        "灰头发",
+        "灰发",
+        "灰色头发",
+        "灰髮",
+        "grey hair",
+        "grey_hair"
+      ]
+    },
+    {
+      "id": "grey_eyes",
+      "phrases": [
+        "灰眼睛",
+        "灰瞳",
+        "灰色眼睛",
+        "grey eyes",
+        "grey_eyes"
+      ]
+    },
+    {
+      "id": "grey_background",
+      "phrases": [
+        "灰背景",
+        "灰色背景",
+        "grey background",
+        "grey_background"
+      ]
+    },
+    {
+      "id": "grey_shirt",
+      "phrases": [
+        "灰衬衫",
+        "灰色衬衫",
+        "灰色襯衫",
+        "grey shirt",
+        "grey_shirt"
+      ]
+    },
+    {
+      "id": "grey_skirt",
+      "phrases": [
+        "灰裙子",
+        "灰色裙子",
+        "grey skirt",
+        "grey_skirt"
+      ]
+    },
+    {
+      "id": "grey_dress",
+      "phrases": [
+        "灰连衣裙",
+        "灰色连衣裙",
+        "灰色連衣裙",
+        "grey dress",
+        "grey_dress"
+      ]
+    },
+    {
+      "id": "grey_bow",
+      "phrases": [
+        "灰蝴蝶结",
+        "灰色蝴蝶结",
+        "灰色蝴蝶結",
+        "grey bow",
+        "grey_bow"
+      ]
+    },
+    {
+      "id": "grey_socks",
+      "phrases": [
+        "灰袜子",
+        "灰色袜子",
+        "灰色襪子",
+        "grey socks",
+        "grey_socks"
+      ]
+    },
+    {
+      "id": "grey_gloves",
+      "phrases": [
+        "灰手套",
+        "灰色手套",
+        "grey gloves",
+        "grey_gloves"
+      ]
+    },
+    {
+      "id": "grey_footwear",
+      "phrases": [
+        "灰鞋类",
+        "灰色鞋子",
+        "grey footwear",
+        "grey_footwear"
+      ]
+    },
+    {
+      "id": "green_hair",
+      "phrases": [
+        "绿头发",
+        "绿发",
+        "绿色头发",
+        "綠髮",
+        "green hair",
+        "green_hair"
+      ]
+    },
+    {
+      "id": "green_eyes",
+      "phrases": [
+        "绿眼睛",
+        "绿瞳",
+        "绿色眼睛",
+        "綠眼睛",
+        "green eyes",
+        "green_eyes"
+      ]
+    },
+    {
+      "id": "green_background",
+      "phrases": [
+        "绿背景",
+        "绿色背景",
+        "綠色背景",
+        "green background",
+        "green_background"
+      ]
+    },
+    {
+      "id": "green_shirt",
+      "phrases": [
+        "绿衬衫",
+        "绿色衬衫",
+        "綠色襯衫",
+        "green shirt",
+        "green_shirt"
+      ]
+    },
+    {
+      "id": "green_skirt",
+      "phrases": [
+        "绿裙子",
+        "绿色裙子",
+        "綠色裙子",
+        "green skirt",
+        "green_skirt"
+      ]
+    },
+    {
+      "id": "green_dress",
+      "phrases": [
+        "绿连衣裙",
+        "绿色连衣裙",
+        "綠色連衣裙",
+        "green dress",
+        "green_dress"
+      ]
+    },
+    {
+      "id": "green_bow",
+      "phrases": [
+        "绿蝴蝶结",
+        "绿色蝴蝶结",
+        "綠色蝴蝶結",
+        "green bow",
+        "green_bow"
+      ]
+    }
+  ],
+  "combined": [
+    {
+      "query": "眼鏡 排除黑色袜子",
+      "expected": "glasses",
+      "forbidden": "black_socks"
+    },
+    {
+      "query": "護目鏡 排除黑色手套",
+      "expected": "goggles",
+      "forbidden": "black_gloves"
+    },
+    {
+      "query": "猫尾巴 排除黑色鞋子",
+      "expected": "cat_tail",
+      "forbidden": "black_footwear"
+    },
+    {
+      "query": "狐狸尾巴 排除蓝发",
+      "expected": "fox_tail",
+      "forbidden": "blue_hair"
+    },
+    {
+      "query": "狗尾 排除蓝瞳",
+      "expected": "dog_tail",
+      "forbidden": "blue_eyes"
+    },
+    {
+      "query": "兔尾 排除蓝色背景",
+      "expected": "rabbit_tail",
+      "forbidden": "blue_background"
+    },
+    {
+      "query": "狼的尾巴 排除蓝色衬衫",
+      "expected": "wolf_tail",
+      "forbidden": "blue_shirt"
+    },
+    {
+      "query": "龙尾 排除蓝色裙子",
+      "expected": "dragon_tail",
+      "forbidden": "blue_skirt"
+    },
+    {
+      "query": "马的尾巴 排除蓝色连衣裙",
+      "expected": "horse_tail",
+      "forbidden": "blue_dress"
+    },
+    {
+      "query": "松鼠尾 排除蓝色蝴蝶结",
+      "expected": "squirrel_tail",
+      "forbidden": "blue_bow"
+    },
+    {
+      "query": "鱼尾 排除蓝色袜子",
+      "expected": "fish_tail",
+      "forbidden": "blue_socks"
+    },
+    {
+      "query": "长头发 排除蓝色手套",
+      "expected": "long_hair",
+      "forbidden": "blue_gloves"
+    },
+    {
+      "query": "短头发 排除蓝色鞋子",
+      "expected": "short_hair",
+      "forbidden": "blue_footwear"
+    },
+    {
+      "query": "中长头发 排除红发",
+      "expected": "medium_hair",
+      "forbidden": "red_hair"
+    },
+    {
+      "query": "超长头发 排除红瞳",
+      "expected": "very_long_hair",
+      "forbidden": "red_eyes"
+    },
+    {
+      "query": "直头发 排除红色背景",
+      "expected": "straight_hair",
+      "forbidden": "red_background"
+    },
+    {
+      "query": "波浪卷发 排除红色衬衫",
+      "expected": "wavy_hair",
+      "forbidden": "red_shirt"
+    },
+    {
+      "query": "乱发 排除红色裙子",
+      "expected": "messy_hair",
+      "forbidden": "red_skirt"
+    },
+    {
+      "query": "金发 排除红色连衣裙",
+      "expected": "blonde_hair",
+      "forbidden": "red_dress"
+    },
+    {
+      "query": "长袖 排除红色蝴蝶结",
+      "expected": "long_sleeves",
+      "forbidden": "red_bow"
+    },
+    {
+      "query": "短袖 排除红色袜子",
+      "expected": "short_sleeves",
+      "forbidden": "red_socks"
+    },
+    {
+      "query": "头发上的蝴蝶结 排除红色手套",
+      "expected": "hair_bow",
+      "forbidden": "red_gloves"
+    },
+    {
+      "query": "无指手套 排除红色鞋子",
+      "expected": "fingerless_gloves",
+      "forbidden": "red_footwear"
+    },
+    {
+      "query": "百褶半身裙 排除白发",
+      "expected": "pleated_skirt",
+      "forbidden": "white_hair"
+    },
+    {
+      "query": "格子裙 排除白瞳",
+      "expected": "plaid_skirt",
+      "forbidden": "white_eyes"
+    },
+    {
+      "query": "無袖連衣裙 排除白色背景",
+      "expected": "sleeveless_dress",
+      "forbidden": "white_background"
+    },
+    {
+      "query": "蓝天 排除白色衬衫",
+      "expected": "blue_sky",
+      "forbidden": "white_shirt"
+    },
+    {
+      "query": "夜空 排除白色裙子",
+      "expected": "night_sky",
+      "forbidden": "white_skirt"
+    },
+    {
+      "query": "多云的天空 排除白色连衣裙",
+      "expected": "cloudy_sky",
+      "forbidden": "white_dress"
+    },
+    {
+      "query": "渐变色背景 排除白色蝴蝶结",
+      "expected": "gradient_background",
+      "forbidden": "white_bow"
+    },
+    {
+      "query": "渐变色头发 排除白色袜子",
+      "expected": "gradient_hair",
+      "forbidden": "white_socks"
+    },
+    {
+      "query": "多色发 排除白色手套",
+      "expected": "multicolored_hair",
+      "forbidden": "white_gloves"
+    },
+    {
+      "query": "背景虚化 排除白色鞋子",
+      "expected": "blurry_background",
+      "forbidden": "white_footwear"
+    },
+    {
+      "query": "刺猬发型 排除灰发",
+      "expected": "spiked_hair",
+      "forbidden": "grey_hair"
+    },
+    {
+      "query": "带领衬衫 排除灰瞳",
+      "expected": "collared_shirt",
+      "forbidden": "grey_eyes"
+    },
+    {
+      "query": "及肘手套 排除灰色背景",
+      "expected": "elbow_gloves",
+      "forbidden": "grey_background"
+    },
+    {
+      "query": "泡泡袖子 排除灰色衬衫",
+      "expected": "puffy_sleeves",
+      "forbidden": "grey_shirt"
+    },
+    {
+      "query": "无袖衬衣 排除灰色裙子",
+      "expected": "sleeveless_shirt",
+      "forbidden": "grey_skirt"
+    },
+    {
+      "query": "敞开的衬衫 排除灰色连衣裙",
+      "expected": "open_shirt",
+      "forbidden": "grey_dress"
+    },
+    {
+      "query": "正装衬衣 排除灰色蝴蝶结",
+      "expected": "dress_shirt",
+      "forbidden": "grey_bow"
+    },
+    {
+      "query": "宽袖 排除灰色袜子",
+      "expected": "wide_sleeves",
+      "forbidden": "grey_socks"
+    },
+    {
+      "query": "分离式衣袖 排除灰色手套",
+      "expected": "detached_sleeves",
+      "forbidden": "grey_gloves"
+    },
+    {
+      "query": "褶边半身裙 排除灰色鞋子",
+      "expected": "frilled_skirt",
+      "forbidden": "grey_footwear"
+    },
+    {
+      "query": "黑发 排除绿发",
+      "expected": "black_hair",
+      "forbidden": "green_hair"
+    },
+    {
+      "query": "黑瞳 排除绿瞳",
+      "expected": "black_eyes",
+      "forbidden": "green_eyes"
+    },
+    {
+      "query": "黑色背景 排除绿色背景",
+      "expected": "black_background",
+      "forbidden": "green_background"
+    },
+    {
+      "query": "黑色衬衫 排除绿色衬衫",
+      "expected": "black_shirt",
+      "forbidden": "green_shirt"
+    },
+    {
+      "query": "黑色裙子 排除绿色裙子",
+      "expected": "black_skirt",
+      "forbidden": "green_skirt"
+    },
+    {
+      "query": "黑色连衣裙 排除绿色连衣裙",
+      "expected": "black_dress",
+      "forbidden": "green_dress"
+    },
+    {
+      "query": "黑色蝴蝶结 排除绿色蝴蝶结",
+      "expected": "black_bow",
+      "forbidden": "green_bow"
+    }
+  ]
+}

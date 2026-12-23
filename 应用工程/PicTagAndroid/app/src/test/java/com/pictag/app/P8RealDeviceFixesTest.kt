@@ -64,13 +64,13 @@ class P8RealDeviceFixesTest {
             PerformanceTier.MID.description(),
         )
         assertEquals(
-            "使用 Arcana-Matto + Arcana-Fortuna，启用完整视觉特征解析",
+            "使用 Arcana-Matto 与 WD 联合打标（Arcana-Fortuna 侧挂计算当前已暂停）",
             PerformanceTier.HIGH.description(),
         )
         // 展示名：不暴露内部版本号（低档底层仍是 v2.1，中档底层仍是 v1）
         assertEquals("Arcana-Matto Lite", PerformanceTier.LOW.displayName())
         assertEquals("Arcana-Matto", PerformanceTier.MID.displayName())
-        assertEquals("Arcana-Matto + Arcana-Fortuna", PerformanceTier.HIGH.displayName())
+        assertEquals("Arcana-Matto + WD", PerformanceTier.HIGH.displayName())
     }
 
     @Test
@@ -100,19 +100,26 @@ class P8RealDeviceFixesTest {
     @Test
     fun offlineModelListIsVerbatim() {
         val rows = OfflineModelCatalog.rows
-        assertEquals("清单条数固定为 9", 9, rows.size)
+        assertEquals("清单含动作与分级分流模型", 16, rows.size)
         val labels = rows.map { "${it.name} · ${it.detail} · ${it.license}" }
         assertEquals(
             listOf(
                 "Arcana-Matto · 视觉标签与语义检索主力 · Apache-2.0",
                 "Arcana-Matto Lite · 轻量快速视觉标签 · Apache-2.0",
-                "Arcana-Fortuna · 解耦视觉特征适配 · Apache-2.0",
+                "Arcana-Fortuna · 解耦视觉特征适配（侧挂计算已暂停） · Apache-2.0",
                 "Arcana-Mago · 离线文本检索 · MIT / Apache-2.0",
                 "Comic Text & Bubble Detector · 漫画气泡与文字区域检测 · Apache-2.0",
                 "Baberu OCR · 离线日/英/中漫画文字识别 · Apache-2.0",
-                "Marqo NSFW · 本地内容分级辅助 · Apache-2.0",
+                "OwenElliott Safety S · 通用内容初筛 · MIT / Apache-2.0",
+                "DeepGHS Anime Rating MobileNetV3 · 插画分级初筛 · MIT",
+                "DeepGHS Anime Rating CAFormer S36 · 插画分级复核 · MIT",
+                "WD ConvNeXt V3 · 动作、偏好标签与四级内容识别 · Apache-2.0",
+                "Anime / Real ResNet18 · 真人与绘画分流 · Apache-2.0",
+                "DeepGHS Anime Classification · 漫画、动画、插画和 3D 识别 · MIT",
+                "Viddexa NSFW Detection 2 Mini · 区分性暗示与露骨内容 · Apache-2.0",
+                "Marqo NSFW 384 · 仅在 Viddexa 不可用时备用 · Apache-2.0",
                 "Depth Anything V2 Small · 3D 景深视差估计 · Apache-2.0",
-                "Qwen3 Manga Translate · 离线漫画翻译（内置） · Apache-2.0 / MIT",
+                "Qwen3 Manga Translate · 离线漫画翻译 · Apache-2.0 / MIT",
             ),
             labels,
         )
@@ -125,7 +132,7 @@ class P8RealDeviceFixesTest {
         val row = OfflineModelCatalog.rows.last()
         val missing = OfflineModelCatalog.label(context, row)
         assertEquals(
-            "Qwen3 Manga Translate · 离线漫画翻译（内置）（外置 · 未安装） · Apache-2.0 / MIT",
+            "Qwen3 Manga Translate · 离线漫画翻译（外置 · 未安装） · Apache-2.0 / MIT",
             missing,
         )
 
@@ -134,7 +141,7 @@ class P8RealDeviceFixesTest {
         file.parentFile?.mkdirs()
         RandomAccessFile(file, "rw").use { it.setLength(120L * 1024 * 1024) }
         assertEquals(
-            "Qwen3 Manga Translate · 离线漫画翻译（内置）（外置 · 已就绪） · Apache-2.0 / MIT",
+            "Qwen3 Manga Translate · 离线漫画翻译（外置 · 已就绪） · Apache-2.0 / MIT",
             OfflineModelCatalog.label(context, row),
         )
     }
@@ -203,7 +210,7 @@ class P8RealDeviceFixesTest {
 
     @Test
     fun translationCacheKeepsTextColor() {
-        assertEquals(9, ImageTranslator.CACHE_VERSION)
+        assertEquals(11, ImageTranslator.CACHE_VERSION)
         val blocks = listOf(
             com.pictag.app.data.TranslatedBlock(
                 left = 1, top = 2, right = 30, bottom = 40,
@@ -313,13 +320,13 @@ class P8RealDeviceFixesTest {
     fun r18ThresholdIsSane() {
         assertTrue(
             "阈值不能高到漏判（>0.6 会漏掉大量二次元图）",
-            com.pictag.app.data.AutoTagger.MARQO_NSFW_THRESHOLD <= 0.6f,
+            com.pictag.app.data.AutoTagger.SAFETY_THRESHOLD <= 0.6f,
         )
         assertTrue(
             "阈值不能低到误判（<0.35 会把泳装/肤色图全判 R18）",
-            com.pictag.app.data.AutoTagger.MARQO_NSFW_THRESHOLD >= 0.35f,
+            com.pictag.app.data.AutoTagger.SAFETY_THRESHOLD >= 0.35f,
         )
-        assertTrue(abs(com.pictag.app.data.AutoTagger.MARQO_NSFW_THRESHOLD - 0.5f) < 1e-6f)
+        assertTrue(abs(com.pictag.app.data.AutoTagger.SAFETY_THRESHOLD - 0.5f) < 1e-6f)
     }
 
     // ── 附带：译文框底色采样不崩 ─────────────────────────────────────

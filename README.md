@@ -3,11 +3,11 @@
 </p>
 
 <p align="center">
-  <img src="./项目文档/assets/arcanatag-banner.png" width="720" alt="ArcanaTag v1.0.0 Banner" />
+  <img src="./项目文档/assets/arcanatag-banner.png" width="720" alt="ArcanaTag v1.1 Banner" />
 </p>
 
 <p align="center">
-  <a href="https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.0.0">📦 下载 v1.0.0 APK</a> |
+  <a href="https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.1">📦 下载 v1.1 APK</a> |
   <a href="#-arcanatag-的功能">✨ 功能介绍</a> |
   <a href="https://github.com/haolangQAQ/Arcana-Models">🧠 模型与蒸馏经验仓</a> |
   <a href="./THIRD_PARTY_LICENSES.md">⚖️ 开源许可</a> |
@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/Release-v1.0.0-2563EB?style=flat-square" alt="Release v1.0.0" /></a>
+  <a href="https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.1"><img src="https://img.shields.io/badge/Release-v1.1-2563EB?style=flat-square" alt="Release v1.1" /></a>
   <img src="https://img.shields.io/badge/Android-10%2B%20(arm64--v8a)-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 10+" />
   <img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" alt="Apache-2.0" />
   <img src="https://img.shields.io/badge/Compliance-Zero%20GPL%20%2F%20AGPL-10B981?style=flat-square" alt="Zero GPL" />
@@ -23,7 +23,7 @@
 </p>
 
 > [!IMPORTANT]
-> **ArcanaTag `v1.0.0` 正式版已发布（2026-12-14）**：专门用来收纳和整理手机里的 **R18 插画、短篇漫画、差分、套图、furry / kemono / 兽人及各类小众 XP 散图、视频和 GIF**——本地自动打 Tag、好找又防社死。APK 与全部 Arcana 蒸馏模型权重均在 [GitHub Releases v1.0.0](https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.0.0)。
+> **ArcanaTag `v1.1` 正式版已发布（2026-12-23）**：集中更新打标与分级可靠性、概念搜索与排序、套图整理、视频播放与断点恢复、Android/PC 功能对齐，以及完整的升级迁移和发布校验。详细内容见 [v1.1 更新日志](./CHANGELOG.md) 与 [GitHub Releases v1.1](https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.1)。
 
 > [!TIP]
 > **隐私与数据承诺**：ArcanaTag 默认纯离线在手机本地跑，没有开发者服务器，**坚决不会上传、收集或拿你图库里的任何素材去训练 AI**。代码全部开源，随时可查。
@@ -47,6 +47,14 @@
 
 ## 🔥 发布动态 (News)
 
+- **2026-12-23 · ArcanaTag `v1.1` 正式版发布**：
+  - 打标与分级链路升级为可追踪证据模型，新增 Safety S + DeepGHS 分级复核、待复核状态和视频/GIF 帧覆盖校验。
+  - 新增概念词典、别名与动作概念搜索，重构相关度分层、分页和显式排序；新增主体一致性守卫与可控的重打标流程。
+  - 新增套图分组策略与快照、视频检查点和任务恢复、Media3 播放路径、短静音视频兼容修复及本地诊断轨迹。
+  - PC 端补齐图库查询、标签、相册、查重、套图、翻译、景深、锁屏、同步和系统控制接口，并修复 Windows 启动路径。
+  - Room 数据库升级至 v19，补齐 `15→16→17→18→19` 迁移；Android 包升级为 `versionName 1.1` / `versionCode 164`。
+  - 完整更新、修复、升级说明与下载校验信息见 [`CHANGELOG.md`](./CHANGELOG.md)。
+
 - **2026-12-14 · ArcanaTag `v1.0.0` 正式版发布**：
   - 正式定名为 **ArcanaTag**，启用全新吊牌画作风格 App 图标（桌面自适应图标 + 通知栏纯白镂空小图标同步更新）。
   - 完整公开 **Arcana** 多教师蒸馏模型家族（Matto / Matto Lite / Fortuna / Mago / Mondo）与 **Qwen3 Manga Translate** GGUF 权重。
@@ -59,7 +67,7 @@
 
 ```mermaid
 flowchart LR
-    A["本地图片 / 视频 / GIF"] --> B["AES-256-GCM 加密图库\n(SQLCipher + Room v15)"]
+    A["本地图片 / 视频 / GIF"] --> B["AES-256-GCM 加密图库\n(SQLCipher + Room v19)"]
     B --> C["Arcana-Matto / Lite\n(全媒体打标 + 768d 语义向量)"]
     B --> D["Arcana-Fortuna\n(角色 / 画风 / 构图解耦)"]
     C --> E["Arcana-Mago 文本塔\n(离线自然语言搜图)"]
@@ -95,7 +103,8 @@ ArcanaTag 严格遵守 **100% 零 GPL / AGPL** 原则，所有辅助模型均保
 
 - **Comic Text & Bubble Detector**（Apache-2.0）：`comic_bubble_det_int8.onnx`（10.61 MB）
 - **Baberu OCR v1.2**（Apache-2.0）：`baberu_ocr/*.onnx`（116.61 MB）
-- **Marqo NSFW**（Apache-2.0）：`marqo_nsfw_384_q8.onnx`（6.51 MB）
+- [**OwenElliott Safety S**](https://huggingface.co/OwenElliott/image-safety-classifier-s/tree/68667681a0a99593d9d1abcc70d83b6a400e6406)（MIT / Apache-2.0）使用 `image-safety-classifier-s.onnx`（22.60 MiB）
+- [DeepGHS Anime Rating](https://huggingface.co/deepghs/anime_rating/tree/46be80bfe01a415efa5aa7c025528cac82a8b88a/mobilenetv3_sce_dist)（MIT）用于 Android 插画分级复核（16.05 MiB）。
 - **Depth Anything V2 Small**（Apache-2.0）：`depth_anything_v2_small_q8.onnx`（26.02 MB）
 - **Google ML Kit**（专有，免费可商用）：离线文字识别兜底
 
@@ -103,7 +112,7 @@ ArcanaTag 严格遵守 **100% 零 GPL / AGPL** 原则，所有辅助模型均保
 
 ## 📲 下载安装与快速上手
 
-1. 前往 **[GitHub Releases v1.0.0](https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.0.0)** 下载 `ArcanaTag-v1.0.0-arm64-v8a-release.apk`。
+1. 前往 **[GitHub Releases v1.1](https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.1)** 下载 `ArcanaTag-v1.1-arm64-v8a-release.apk`。
 2. 在 Android 10+（`arm64-v8a`）手机上安装；APK 已内置全部核心视觉、OCR 与 0.6B 漫画翻译模型，装完即可离线使用。
 3. （可选）如需更高翻译质量，可从 Release 下载 `Arcana-Manga-Qwen3-1.7B-Q4_K_M.gguf`，重命名为 `arcana_manga_qwen3_1.7b_q4_k_m.gguf` 后推送至手机 `/sdcard/Android/data/com.pictag.app/files/models/`。
 
@@ -115,6 +124,7 @@ ArcanaTag 严格遵守 **100% 零 GPL / AGPL** 原则，所有辅助模型均保
 ArcanaTag/
 ├── README.md / README_EN.md / README_JA.md   # 多语言项目主页
 ├── LICENSE                                   # Apache-2.0 开源协议
+├── CHANGELOG.md                              # 版本更新与升级说明
 ├── THIRD_PARTY_LICENSES.md                   # 第三方组件与模型许可清单
 ├── taxonomy.json                             # 标签词库
 ├── 应用工程/                                 # Android / PC / Demo 工程

@@ -16,6 +16,13 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.pictag.app.data.TaggingRuntime
+import com.pictag.app.data.TaggingDiagnostics
+import com.pictag.app.data.TaggingSessionController
+import com.pictag.app.data.activeWorkFraction
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
@@ -24,25 +31,26 @@ import kotlin.math.roundToInt
  * extras that cause HyperOS SystemUI to drop and re-insert the card.
  */
 class TaggingService : Service() {
+    private var recoveryJob: Job? = null
+
     override fun onCreate() {
         super.onCreate()
-        activeInstance = this
         ensureChannel(this)
-        acquireWakeLock(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        TaggingDiagnostics.record("fgs_command", TaggingSessionController.current())
         val action = intent?.action
         if (action == ACTION_TOGGLE_PAUSE || action == ACTION_STOP_TAGGING) {
             runCatching { TaggingRuntime.handleServiceAction(action) }
-            return START_NOT_STICKY
+            return START_STICKY
         }
         // Android 12+ 起，若服务在后台被拉起，startForeground 会抛
         // ForegroundServiceStartNotAllowedException；Android 14+ 还可能抛
         // SecurityException（缺 dataSync 权限声明）。这里绝不能让它冒到主线程 ——
         // 那正是「导入刚结束就闪退」的一条真实路径。
         val ok = runCatching {
-            val notification = synchronized(Companion) {
+            synchronized(Companion) {
                 if (sessionWhenMs == 0L) {
                     resetSessionState()
                 }
@@ -56,48 +64,81 @@ class TaggingService : Service() {
                     paused = false,
                     phase = "prepare",
                 ).also { lastSnapshot = it }
-                buildNotificationFromSnapshot(this, snapshot)
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    buildNotificationFromSnapshot(this, snapshot),
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                    } else {
+                        0
+                    },
+                )
+                activeInstance = this
+                startRequested = true
+                foregroundState = ForegroundState.STARTED
+                AppLogger.i("TaggingService", "event=fgs_started")
+                TaggingDiagnostics.record("fgs_started", TaggingSessionController.current())
+                if (!snapshot.paused) acquireWakeLock(this)
             }
-            ServiceCompat.startForeground(
-                this,
-                NOTIFICATION_ID,
-                notification,
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                } else {
-                    0
-                },
-            )
         }.onFailure { e ->
-            AppLogger.e("TaggingService", "startForeground 失败，降级为普通后台任务", e)
+            TaggingDiagnostics.record("fgs_failed", TaggingSessionController.current(), e.javaClass.simpleName)
+            AppLogger.w("TaggingService", "event=fgs_failed type=${e.javaClass.simpleName}")
         }.isSuccess
         if (!ok) {
-            // 进不了前台就安静收尾，让打标继续在当前进程里跑完，
-            // 绝不用"抛异常"的方式结束（那会连带把打标一起崩掉）。
-            runCatching { stopSelf() }
+            synchronized(Companion) {
+                startRequested = false
+                foregroundState = ForegroundState.FAILED
+            }
+            stopSelf(startId)
             return START_NOT_STICKY
         }
-        return START_NOT_STICKY
+        if (intent == null && recoveryJob == null) {
+            recoveryJob = TaggingSessionController.scope.launch(Dispatchers.Main.immediate) {
+                val app = application as PicTagApplication
+                val state = app.container.initState.first { it != AppInitState.INITIALIZING }
+                val running = if (state == AppInitState.READY) {
+                    TaggingSessionController.bind(app, app.container.repository)
+                    TaggingSessionController.restoreInterruptedImports()
+                } else {
+                    false
+                }
+                if (!running && !TaggingSessionController.hasActiveSession()) stopSelf(startId)
+            }
+        }
+        return START_STICKY
     }
 
     override fun onDestroy() {
-        activeInstance = null
-        releaseWakeLock()
+        recoveryJob?.cancel()
+        synchronized(Companion) {
+            if (activeInstance === this) {
+                activeInstance = null
+                startRequested = false
+                foregroundState = ForegroundState.IDLE
+            }
+            releaseWakeLock()
+        }
         runCatching {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         }.onFailure { e ->
             AppLogger.w("TaggingService", "stopForeground 失败: ${e.message}")
         }
-        clearSessionState()
         super.onDestroy()
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         AppLogger.w("TaggingService", "dataSync FGS 达到系统时长上限 (startId=$startId type=$fgsType)，安全暂停打标")
-        if (lastSnapshot?.paused != true) {
-            runCatching { TaggingRuntime.handleServiceAction(ACTION_TOGGLE_PAUSE) }
+        TaggingDiagnostics.record("fgs_timeout", TaggingSessionController.current())
+        runCatching { TaggingSessionController.pauseForServiceTimeout() }
+        synchronized(Companion) {
+            if (activeInstance === this) {
+                activeInstance = null
+                startRequested = false
+                foregroundState = ForegroundState.IDLE
+            }
+            releaseWakeLock()
         }
-        releaseWakeLock()
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
         runCatching { stopSelf(startId) }
     }
@@ -107,9 +148,12 @@ class TaggingService : Service() {
     /** 部分 CPU 唤醒锁：灭屏后继续打标，打标结束立刻释放，不常驻耗电。 */
     @Volatile
     private var wakeLock: android.os.PowerManager.WakeLock? = null
+    private var acquiredAt = 0L
 
     private fun acquireWakeLock(context: Context) {
-        if (wakeLock?.isHeld == true) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (wakeLock?.isHeld == true && now - acquiredAt < 15 * 60 * 1000L) return
+        releaseWakeLock()
         runCatching {
             val pm = context.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
                 ?: return
@@ -118,8 +162,9 @@ class TaggingService : Service() {
                 "pictag:tagging",
             )
             lock.setReferenceCounted(false)
-            lock.acquire(WAKE_LOCK_TIMEOUT_MS)
+            lock.acquire(20 * 60 * 1000L)
             wakeLock = lock
+            acquiredAt = now
         }.onFailure { e ->
             AppLogger.w("TaggingService", "acquireWakeLock 失败: ${e.message}")
         }
@@ -135,8 +180,6 @@ class TaggingService : Service() {
     }
 
     companion object {
-        /** 最长持锁 2 小时，防止异常情况下永久占锁。 */
-        private const val WAKE_LOCK_TIMEOUT_MS = 2L * 60 * 60 * 1000
         private const val CHANNEL_ID = "pictag_tagging_v4"
         private const val NOTIFICATION_ID = 4102
         private const val CHANNEL_NAME = "后台打标"
@@ -173,6 +216,14 @@ class TaggingService : Service() {
 
         @Volatile
         private var activeInstance: TaggingService? = null
+
+        private var startRequested = false
+
+        internal enum class ForegroundState { IDLE, REQUESTED, STARTED, FAILED }
+
+        @Volatile
+        internal var foregroundState = ForegroundState.IDLE
+            private set
 
         @Volatile
         private var channelReady: Boolean = false
@@ -211,14 +262,34 @@ class TaggingService : Service() {
          * 不再"每 8 张小批重置一次会话时间戳/高水位"，避免通知跳动。
          */
         fun start(context: Context) {
-            runCatching {
-                ensureChannel(context)
+            synchronized(this) {
                 resetSessionState()
-                ContextCompat.startForegroundService(
-                    context,
-                    Intent(context, TaggingService::class.java),
-                )
+                ensureForeground(context)
             }
+        }
+
+        fun ensureForeground(context: Context) {
+            synchronized(this) {
+                if (startRequested) return
+                startRequested = true
+                foregroundState = ForegroundState.REQUESTED
+                AppLogger.i("TaggingService", "event=fgs_requested")
+                TaggingDiagnostics.record("fgs_requested", TaggingSessionController.current())
+                runCatching {
+                    ContextCompat.startForegroundService(context, Intent(context, TaggingService::class.java))
+                }.onFailure { e ->
+                    startRequested = false
+                    foregroundState = ForegroundState.FAILED
+                    AppLogger.w("TaggingService", "event=fgs_failed type=${e.javaClass.simpleName}")
+                    TaggingDiagnostics.record("fgs_failed", TaggingSessionController.current(), e.javaClass.simpleName)
+                }
+            }
+        }
+
+        @Synchronized
+        fun setWorking(working: Boolean) {
+            val service = activeInstance ?: return
+            if (working) service.acquireWakeLock(service) else service.releaseWakeLock()
         }
 
         fun updateProgress(
@@ -236,15 +307,11 @@ class TaggingService : Service() {
         ) {
             runCatching {
                 ensureChannel(context)
-                activeInstance?.let { svc ->
-                    if (paused) svc.releaseWakeLock() else svc.acquireWakeLock(svc)
-                }
-                if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
-                    return@runCatching
-                }
-                val notification = synchronized(this) {
-                    if (sessionWhenMs == 0L) {
-                        sessionWhenMs = System.currentTimeMillis()
+                synchronized(this) {
+                    if (sessionWhenMs == 0L) return@runCatching
+                    val service = activeInstance
+                    if (service != null) {
+                        if (paused || phase == "retry" || phase == "waiting") service.releaseWakeLock() else service.acquireWakeLock(service)
                     }
                     val snapshot = computeSnapshot(
                         processed = processed,
@@ -261,17 +328,25 @@ class TaggingService : Service() {
                         return@runCatching
                     }
                     lastSnapshot = snapshot
-                    buildNotificationFromSnapshot(context, snapshot)
+                    if (service != null && NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+                        NotificationManagerCompat.from(context).notify(
+                            NOTIFICATION_ID,
+                            buildNotificationFromSnapshot(context, snapshot),
+                        )
+                    }
                 }
-                NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, notification)
             }
         }
 
         fun stop(context: Context) {
-            clearSessionState()
-            // onDestroy 里会做 stopForeground(STOP_FOREGROUND_REMOVE) + 释放 WakeLock，
-            // 这里只负责请求停止，全程 runCatching 兜住生命周期异常。
-            runCatching { context.stopService(Intent(context, TaggingService::class.java)) }
+            synchronized(this) {
+                clearSessionState()
+                startRequested = false
+                foregroundState = ForegroundState.IDLE
+                activeInstance?.releaseWakeLock()
+                activeInstance = null
+                runCatching { context.stopService(Intent(context, TaggingService::class.java)) }
+            }
         }
 
         private fun resolveLargeIcon(context: Context): Bitmap? {
@@ -326,7 +401,7 @@ class TaggingService : Service() {
             val effectivePreparing = (preparing || total <= 0) && !hasEnteredDeterminate
             val cancelling = phase == "cancelling"
             val indeterminate = !paused && !cancelling && effectivePreparing
-            val rawPercent = (fraction * 100f).roundToInt().coerceIn(0, 100)
+            val rawPercent = (activeWorkFraction(fraction) * 100f).toInt()
             val effectivePercent = if (hasEnteredDeterminate) {
                 maxOf(highWaterPercent, rawPercent).also { highWaterPercent = it }
             } else {
@@ -338,7 +413,7 @@ class TaggingService : Service() {
                 paused && total > 0 && phase != "stage2" && phase != "stage3" -> "打标已暂停 $processed/$total$failSuffix"
                 paused && hasEnteredDeterminate -> "打标已暂停 ($effectivePercent%)$failSuffix"
                 paused -> "打标已暂停$failSuffix"
-                effectivePreparing -> "正在准备打标"
+                effectivePreparing -> if (preparing) "正在准备打标" else "正在打标$failSuffix"
                 phase == "stage2" -> if (processed > 0 && total > 0) {
                     "正在打标 · 语义索引 $processed/$total$failSuffix"
                 } else {

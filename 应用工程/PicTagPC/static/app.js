@@ -4,6 +4,13 @@
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
+  const startupSeen = new Set();
+  function startupStage(stage) {
+    if (startupSeen.has(stage)) return;
+    startupSeen.add(stage);
+    fetch(`/api/startup/stage/${stage}`, { method: "POST", keepalive: true }).catch(() => {});
+  }
+
   const state = {
     tab: "gallery",
     view: "all",
@@ -24,6 +31,9 @@
     presets: [],
     env: null,
     tagPollTimer: null,
+    galleryAbort: null,
+    galleryQuery: null,
+    usbStop: null,
   };
 
   async function api(url, opts = {}) {
@@ -64,6 +74,7 @@
     const lock = await fetch("/api/lock/status").then((r) => r.json()).catch(() => ({}));
     $("btnLockNow").classList.toggle("hidden", !lock.pin_enabled);
     if (lock.locked) showLockModal();
+    return !lock.locked && disc.accepted;
   }
 
   function showLockModal() {
@@ -74,13 +85,15 @@
   }
 
   // ---- Gallery ----
-  async function loadGallery() {
+  async function loadGallery(pageOffset) {
+    const paging = typeof pageOffset === "number";
+    const offset = paging ? pageOffset : 0;
     const parseList = (v) => v.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean);
-    const body = {
+    const body = paging && state.galleryQuery ? { ...state.galleryQuery, offset } : {
       view: state.tab === "favorites" ? "favorites" : state.view,
       album_id: state.albumId,
       smart_album_id: state.smartAlbumId,
-      search: $("chkSemantic").checked ? "" : $("searchInput").value.trim(),
+      search: $("searchInput").value.trim(),
       semantic_query: $("chkSemantic").checked ? $("searchInput").value.trim() : "",
       include_tags: parseList($("boolAnd").value),
       any_tags: parseList($("boolOr").value),
@@ -89,13 +102,39 @@
       r18_filter: state.r18Filter,
       tag_status: state.tagStatus,
       sort: $("sortSelect").value,
-      offset: 0,
-      limit: 200,
+      offset,
+      limit: 60,
+      shuffle_seed: Date.now() % 2147483647,
     };
-    const data = await api("/api/gallery/query", { method: "POST", body: JSON.stringify(body) });
-    state.items = data.items || [];
-    $("galleryCount").textContent = `${data.total ?? state.items.length} 项`;
-    renderGallery();
+    state.galleryAbort?.abort();
+    const request = new AbortController();
+    state.galleryAbort = request;
+    state.galleryQuery = body;
+    try {
+      const data = await api("/api/gallery/query", { method: "POST", body: JSON.stringify(body), signal: request.signal });
+      if (state.galleryAbort !== request) return;
+      state.items = data.items || [];
+      const total = data.total ?? state.items.length;
+      const counts = data.matches;
+      const detail = body.search && counts
+        ? ` · 精确 ${counts.exact} · 细类 ${counts.narrower} · 语义 ${counts.semantic}`
+        : "";
+      const missing = body.semantic_query && data.missing_embeddings ? ` · 缺向量 ${data.missing_embeddings}` : "";
+      $("galleryCount").textContent = `${total} 项${detail}${missing}`;
+      $("galleryPageRange").textContent = state.items.length ? `${offset + 1}–${offset + state.items.length} / ${total}` : "";
+      $("galleryPrev").disabled = offset === 0;
+      $("galleryNext").disabled = data.next_offset == null;
+      $("galleryPrev").onclick = () => loadGallery(Math.max(0, offset - body.limit));
+      $("galleryNext").onclick = () => loadGallery(data.next_offset);
+      renderGallery();
+      startupStage("gallery_ready");
+      const firstImage = $("galleryContainer").querySelector("img");
+      if (firstImage?.complete && firstImage.naturalWidth) startupStage("first_thumbnail");
+      else firstImage?.addEventListener("load", () => startupStage("first_thumbnail"), { once: true });
+      if (offset > 0) $("mainScroll").scrollTop = 0;
+    } catch (error) {
+      if (!request.signal.aborted) $("galleryCount").textContent = error.message;
+    }
   }
 
   function renderGallery() {
@@ -109,13 +148,14 @@
       const sel = state.selectedIds.has(it.item_id) ? "selected" : "";
       const badges = [];
       if (it.is_r18) badges.push(`<span class="badge badge-r18">R18</span>`);
+      if (it.rating_review) badges.push(`<span class="badge">待复核</span>`);
       if (it.is_animated_gif) badges.push(`<span class="badge">GIF</span>`);
       else if (it.media_type === "video") badges.push(`<span class="badge">VIDEO</span>`);
       if (it.favorite) badges.push(`<span class="badge">⭐</span>`);
       const tagCount = (it.tags || []).length;
       return `
         <div class="media-card ${sel}" data-idx="${idx}" data-id="${esc(it.item_id)}">
-          <img class="media-thumb" loading="lazy" src="/api/thumb/${esc(it.item_id)}" alt="${esc(it.display_name)}" />
+          <img class="media-thumb" loading="${idx < 8 ? "eager" : "lazy"}" decoding="async" src="${esc(it.thumb_url || "/api/thumb/" + encodeURIComponent(it.item_id))}" alt="${esc(it.display_name)}" />
           <div class="media-badges"><div>${badges.join(" ")}</div><span class="badge">${tagCount} 标签</span></div>
           <div class="media-meta">
             <span class="media-name" title="${esc(it.display_name)}">${esc(it.display_name)}</span>
@@ -184,21 +224,109 @@
     $("lbMediaWrap").style.transform = `scale(${state.lbZoom})`;
   }
 
-  function renderLbTags(it) {
-    const box = $("lbTags");
-    box.innerHTML = (it.tags || []).map((t) => `
-      <span class="tag-pill">${esc(t)} <button data-tag="${esc(t)}" title="移除并抑制该标签">×</button></span>
-    `).join("");
-    box.querySelectorAll("button").forEach((b) => {
-      b.addEventListener("click", async () => {
-        const res = await api(`/api/items/${encodeURIComponent(it.item_id)}/update`, {
-          method: "POST",
-          body: JSON.stringify({ suppress_tag: b.dataset.tag }),
-        });
-        state.items[state.lbIndex] = res.item;
-        renderLbTags(res.item);
+  async function editLightboxItem(changes) {
+    const item = state.items[state.lbIndex];
+    if (!item) return;
+    try {
+      const result = await api(`/api/items/${encodeURIComponent(item.item_id)}/update`, {
+        method: "POST", body: JSON.stringify(changes),
       });
-    });
+      const index = state.items.findIndex((row) => row.item_id === item.item_id);
+      if (index < 0) return;
+      state.items[index] = result.item;
+      if (index === state.lbIndex) renderLbTags(result.item);
+      renderGallery();
+    } catch (error) {
+      $("lbTranslateStatus").textContent = error.message;
+    }
+  }
+
+  function renderLbTags(it) {
+    const manual = it.manual_r18 != null;
+    const grade = it.is_r18 ? "R18" : "全年龄";
+    const suggestion = it.model_r18 == null ? "待复核" : (it.model_r18 ? "R18" : "全年龄");
+    $("lbRating").textContent = manual ? `${grade} · 人工锁定` :
+      (it.rating_review ? "待复核" : it.status === "done" ? grade : "待识别");
+    $("lbR18Btn").textContent = it.is_r18 ? "标为全年龄" : "设为 R18";
+    $("lbResetRating").textContent = `撤销人工分级 · 模型建议 ${suggestion}`;
+    $("lbResetRating").classList.toggle("hidden", !manual);
+    $("lbConfirmGeneral").classList.toggle("hidden", !it.rating_review || it.is_r18);
+    const box = $("lbTags");
+    const groups = it.tag_groups || { legacy: it.tags || [] };
+    const sections = [
+      ["appearance", "角色数量、外貌与服饰"],
+      ["interaction", "XP 与玩法"],
+      ["legacy", "其他标签"],
+    ];
+    const times = new Map();
+    for (const hit of it.timed_tags || []) {
+      if (!times.has(hit.id)) times.set(hit.id, hit.ms);
+    }
+    const positions = new Map((it.concepts || []).map((hit) => [hit.name, times.get(hit.id)]));
+    box.replaceChildren();
+    if (it.sampled_ms?.length) {
+      const summary = document.createElement("p");
+      summary.className = "small-note";
+      summary.textContent = `已检查 ${it.sampled_ms.length} 个时间点 · 末次 ${(Math.max(...it.sampled_ms) / 1000).toFixed(1)} 秒`;
+      box.append(summary);
+    }
+    if (it.media_type === "video") {
+      if (Number.isFinite(it.semantic_match_ms)) {
+        const match = document.createElement("button");
+        match.className = "tag-pill";
+        match.textContent = "搜索命中 · " + (it.semantic_match_ms / 1000).toFixed(1) + " 秒";
+        match.onclick = () => { $("lbVideo").currentTime = it.semantic_match_ms / 1000; };
+        box.append(match);
+      }
+      const names = new Map([
+        ["no_humans", "无人物"], ["solo", "单人"], ["e621_duo", "双人"],
+        ["e621_trio", "三人"], ["multiple", "多人"], ["e621_group", "多人同框"],
+      ]);
+      const changes = document.createElement("div");
+      changes.className = "tag-cloud";
+      let previous;
+      for (const hit of it.timed_tags || []) {
+        if (!names.has(hit.id) || previous === hit.id || !Number.isFinite(hit.ms)) continue;
+        previous = hit.id;
+        const jump = document.createElement("button");
+        jump.className = "tag-pill";
+        jump.textContent = names.get(hit.id) + " · " + (hit.ms / 1000).toFixed(1) + "s";
+        jump.onclick = () => { $("lbVideo").currentTime = hit.ms / 1000; };
+        changes.append(jump);
+      }
+      if (changes.childElementCount > 1) box.append(changes);
+    }
+    for (const [key, label] of sections) {
+      const tags = groups[key] || [];
+      if (!tags.length) continue;
+      const section = document.createElement("section");
+      section.className = "field";
+      const title = document.createElement("label");
+      title.textContent = `${label} · ${tags.length}`;
+      const cloud = document.createElement("div");
+      cloud.className = "tag-cloud";
+      for (const tag of tags) {
+        const pill = document.createElement("span");
+        pill.className = "tag-pill";
+        pill.append(tag);
+        const ms = positions.get(tag);
+        if (it.media_type === "video" && Number.isFinite(ms)) {
+          const jump = document.createElement("button");
+          jump.textContent = `${(ms / 1000).toFixed(1)}s`;
+          jump.title = "跳转到首次识别位置";
+          jump.onclick = () => { $("lbVideo").currentTime = ms / 1000; };
+          pill.append(jump);
+        }
+        const remove = document.createElement("button");
+        remove.textContent = "×";
+        remove.title = `移除并屏蔽此作品的“${tag}”`;
+        remove.onclick = () => editLightboxItem({ suppress_tag: tag });
+        pill.append(remove);
+        cloud.append(pill);
+      }
+      section.append(title, cloud);
+      box.append(section);
+    }
   }
 
   async function runTranslate(force) {
@@ -393,15 +521,15 @@
     const el = $("viewDedup");
     const exact = res.exact_groups || [];
     const near = res.near_groups || [];
-    const renderGroups = (groups) => groups.length ? groups.map((g, gi) => `
+    const renderGroups = (groups, exactGroups) => groups.length ? groups.map((g, gi) => `
       <div class="panel-card" id="dedupGrp${gi}">
         <div class="panel-title"><span>${esc(g.label)} (${g.similarity}%)</span>
-          <button class="btn btn-danger btn-sm" data-trash-grp='${JSON.stringify(g.items.filter((x) => x.item_id !== g.recommended_keep_id).map((x) => x.item_id))}'>保留最高分辨率，其余移入回收站</button>
+          ${exactGroups ? `<button class="btn btn-danger btn-sm" data-exact-group="${gi}">复核并移入回收站</button>` : '<span class="small-note">仅供比对</span>'}
         </div>
         <div class="gallery-grid">${g.items.map((it) => `
           <div class="media-card">
             <img class="media-thumb" src="/api/thumb/${esc(it.item_id)}" alt="" />
-            <div class="media-badges"><span class="badge">${it.item_id === g.recommended_keep_id ? "推荐保留" : "重复项"}</span></div>
+            <div class="media-badges"><span class="badge">${exactGroups ? (it.item_id === g.recommended_keep_id ? "推荐保留" : "重复项") : "相似项"}</span></div>
             <div class="media-meta"><span class="media-name">${esc(it.display_name)}</span><span>${it.width}×${it.height}</span></div>
           </div>`).join("")}
         </div>
@@ -415,9 +543,9 @@
       <div class="dedup-layout">
         <div class="dedup-list">
           <h4>精确重复（字节 / EXIF 归一化像素完全一致）</h4>
-          ${renderGroups(exact)}
+          ${renderGroups(exact, true)}
           <h4>视觉近似（已过滤纯色/低方差 pHash 误判）</h4>
-          ${renderGroups(near)}
+          ${renderGroups(near, false)}
         </div>
         <div class="dedup-slider-rail"><input id="dedupJump" type="range" class="dedup-slider" min="0" max="100" value="0" title="快速翻页滑块" /></div>
       </div>`;
@@ -427,10 +555,30 @@
       const sc = $("mainScroll");
       sc.scrollTop = (Number(ev.target.value) / 100) * (sc.scrollHeight - sc.clientHeight);
     };
-    el.querySelectorAll("[data-trash-grp]").forEach((b) => {
-      b.onclick = async () => {
-        await api("/api/items/batch", { method: "POST", body: JSON.stringify({ item_ids: JSON.parse(b.dataset.trashGrp), action: "trash" }) });
-        loadDedupView();
+    el.querySelectorAll("[data-exact-group]").forEach((button) => {
+      button.onclick = async () => {
+        const group = exact[Number(button.dataset.exactGroup)];
+        const keep = group.items.find((item) => item.item_id === group.recommended_keep_id);
+        const protectedIds = new Set(exact.map((entry) => entry.recommended_keep_id));
+        const removeIds = group.items.map((item) => item.item_id).filter((id) => !protectedIds.has(id));
+        if (!removeIds.length) {
+          alert("本组成员仍是其他分组的保留项。");
+          return;
+        }
+        if (!confirm(`保留「${keep.display_name}」，重新验证 ${removeIds.length} 项后移入回收站？`)) return;
+        button.disabled = true;
+        try {
+          const result = await api("/api/dedup/cleanup", {
+            method: "POST",
+            body: JSON.stringify({ keep_id: keep.item_id, remove_ids: removeIds, kind: group.kind }),
+          });
+          if (result.skipped) alert(`已处理 ${result.moved} 项，有 ${result.skipped} 项证据变化或无法读取。`);
+          await loadDedupView();
+        } catch (error) {
+          alert(error.message);
+        } finally {
+          button.disabled = false;
+        }
       };
     });
   }
@@ -461,45 +609,193 @@
 
   // ---- Phone Sync ----
   async function loadSyncView() {
-    const usb = await api("/api/usb/devices").catch(() => ({ devices: [] }));
     const el = $("viewSync");
-    const devs = usb.devices || [];
     el.innerHTML = `
       <div class="panel-card">
         <div class="panel-title"><span>📱 USB 零流量手机同步 (.ptvault)</span><button id="btnRefreshUsb" class="btn btn-sm">刷新设备</button></div>
-        <div class="field"><label>已连接 ADB 设备</label>
-          <select id="usbSelect" class="select">${devs.length ? devs.map((d) => `<option value="${esc(d.serial)}">${esc(d.model || d.serial)} (${esc(d.status)})</option>`).join("") : '<option value="">未检测到 USB 调试设备</option>'}</select>
+        <div class="field"><label for="adbPath">ADB 路径</label>
+          <select id="adbPath" class="select" disabled><option value="">自动选择</option></select>
+        </div>
+        <div class="field"><label for="usbSelect">已连接 ADB 设备</label>
+          <select id="usbSelect" class="select" disabled></select>
+          <div id="usbDeviceStatus" class="small-note" role="status"></div>
         </div>
         <div class="field"><label>保险箱密码（与手机端一致）</label><input id="syncPwd" type="password" class="input" placeholder="输入 .ptvault 加密密码..." /></div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button id="btnPullPhone" class="btn btn-sm">⬇️ 从手机拉取待打标媒体</button>
-          <button id="btnPushPhone" class="btn btn-primary btn-sm">⬆️ 打包并推送 .ptvault 到手机</button>
+          <button id="btnPullPhone" class="btn btn-sm" disabled>⬇️ 从手机常用目录拉取媒体</button>
+          <button id="btnPushPhone" class="btn btn-primary btn-sm" disabled>⬆️ 打包并推送 .ptvault 到手机</button>
         </div>
-        <div id="syncLog" class="small-note" style="margin-top:10px"></div>
+        <div id="syncLog" class="small-note" style="margin-top:10px" role="status"></div>
       </div>`;
-    $("btnRefreshUsb").onclick = loadSyncView;
-    $("btnPullPhone").onclick = async () => {
-      const serial = $("usbSelect").value;
-      $("syncLog").textContent = "正在从手机拉取...";
-      const r = await api("/api/usb/pull", { method: "POST", body: JSON.stringify({ serial }) });
-      $("syncLog").textContent = `拉取完成：${r.pulled_count ?? 0} 项`;
+    const adbPath = $("adbPath");
+    const select = $("usbSelect");
+    const status = $("usbDeviceStatus");
+    const refresh = $("btnRefreshUsb");
+    const pull = $("btnPullPhone");
+    const push = $("btnPushPhone");
+    const password = $("syncPwd");
+    const log = $("syncLog");
+    let devices = [];
+    let busy = false;
+
+    function updateControls() {
+      const device = devices.find((entry) => entry.serial === select.value);
+      status.textContent = device?.status_zh ||
+        (devices.length ? "" : "未检测到 USB 调试设备。请解锁手机、开启 USB 调试，并使用可传输数据的线缆。");
+      adbPath.disabled = busy || adbPath.options.length <= 1;
+      select.disabled = busy || !devices.length;
+      refresh.disabled = busy;
+      pull.disabled = busy || !device?.ready;
+      push.disabled = busy || !device?.ready;
+    }
+
+    let closed = false;
+    let usbRequest = null;
+    let usbTimer = null;
+    let selectedSerial = "";
+    let lastStatusError = "";
+    function scheduleUsb() {
+      clearTimeout(usbTimer);
+      if (!closed) usbTimer = setTimeout(refreshUsb, 2500);
+    }
+    async function refreshUsb() {
+      if (closed) return;
+      if (busy || usbRequest || document.hidden) {
+        scheduleUsb();
+        return;
+      }
+      const controller = new AbortController();
+      usbRequest = controller;
+      try {
+        const response = await api("/api/usb/devices", { signal: controller.signal });
+        if (closed || controller.signal.aborted) return;
+        devices = response.devices || [];
+        const current = select.value || selectedSerial;
+        select.replaceChildren(...devices.map((device) =>
+          new Option(`${device.model || device.serial} · ${device.state}`, device.serial)));
+        select.value = devices.find((entry) => entry.serial === current)?.serial ||
+          (current ? "" : (devices.find((entry) => entry.ready)?.serial || devices[0]?.serial || ""));
+        if (select.value) selectedSerial = select.value;
+        lastStatusError = "";
+      } catch (error) {
+        if (closed || controller.signal.aborted) return;
+        devices = [];
+        select.replaceChildren();
+        lastStatusError = error.message;
+      } finally {
+        usbRequest = null;
+        if (!closed) {
+          updateControls();
+          if (lastStatusError) status.textContent = lastStatusError;
+          scheduleUsb();
+        }
+      }
+    }
+    async function refreshPaths() {
+      try {
+        const result = await api("/api/usb/paths");
+        if (closed) return;
+        const choices = result.paths.map((row) => {
+          const option = new Option([row.source, row.message, row.path].join(" · "), row.path);
+          option.disabled = !row.valid;
+          return option;
+        });
+        adbPath.replaceChildren(new Option("自动选择", ""), ...choices);
+        adbPath.value = result.selected || "";
+        adbPath.disabled = busy || choices.length === 0;
+      } catch (error) {
+        if (!closed) log.textContent = error.message;
+      }
+    }
+    adbPath.onchange = async () => {
+      busy = true;
+      usbRequest?.abort();
+      updateControls();
+      try {
+        await api("/api/usb/paths?choice=" + encodeURIComponent(adbPath.value), { method: "POST" });
+        devices = [];
+        select.replaceChildren();
+        selectedSerial = "";
+        log.textContent = "";
+      } catch (error) {
+        log.textContent = error.message;
+        await refreshPaths();
+      } finally {
+        busy = false;
+        if (!closed) {
+          updateControls();
+          await refreshUsb();
+        }
+      }
     };
-    $("btnPushPhone").onclick = async () => {
-      const serial = $("usbSelect").value;
-      const password = $("syncPwd").value;
-      $("syncLog").textContent = "正在打包并推送...";
-      const r = await api("/api/sync/usb", { method: "POST", body: JSON.stringify({ serial, password, only_done: true }) });
-      $("syncLog").textContent = `推送完成：${r.count} 项 -> ${r.remote_path}`;
+    refresh.onclick = () => { refreshPaths(); refreshUsb(); };
+    state.usbStop = () => {
+      closed = true;
+      usbRequest?.abort();
+      clearTimeout(usbTimer);
     };
+    select.onchange = () => { selectedSerial = select.value; updateControls(); };
+    pull.onclick = async () => {
+      busy = true;
+      updateControls();
+      log.textContent = "正在清点手机常用目录…";
+      try {
+        const job = await api("/api/usb/pull", {
+          method: "POST",
+          body: JSON.stringify({ serial: select.value, common_folders: true }),
+        });
+        if (!job.started) throw new Error("未能启动拉取任务。");
+        while (true) {
+          const progress = await api("/api/usb/pull/status");
+          if (progress.error) throw new Error(progress.error);
+          if (!progress.running) {
+            if (progress.cancelled) {
+              log.textContent = "拉取已取消";
+            } else if (!progress.total) {
+              log.textContent = progress.stage || "未找到可拉取媒体";
+            } else {
+              log.textContent = `拉取完成，新增 ${progress.added} 项，复用 ${progress.reused} 项`;
+            }
+            break;
+          }
+          log.textContent = progress.total > 0 ? `${progress.stage} ${progress.done}/${progress.total}` : progress.stage;
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+      } catch (e) {
+        log.textContent = e.message;
+      } finally {
+        busy = false;
+        updateControls();
+      }
+    };
+    push.onclick = async () => {
+      busy = true;
+      updateControls();
+      log.textContent = "正在打包并推送…";
+      try {
+        const r = await api("/api/sync/usb", {
+          method: "POST",
+          body: JSON.stringify({ serial: select.value, password: password.value, only_done: true }),
+        });
+        log.textContent = `推送完成：${r.count} 项 → ${r.remote_path}`;
+      } catch (e) {
+        log.textContent = e.message;
+      } finally {
+        busy = false;
+        updateControls();
+      }
+    };
+    await Promise.all([refreshPaths(), refreshUsb()]);
   }
 
   // ---- Settings & About ----
   async function loadSettingsView() {
-    const [s, presetsRes, env, cache] = await Promise.all([
+    const [s, presetsRes, env, cache, localAliases] = await Promise.all([
       api("/api/settings"),
       api("/api/translate/presets"),
       api("/api/env"),
       api("/api/translate/cache"),
+      api("/api/tags/aliases"),
     ]);
     state.settings = s;
     state.presets = presetsRes.presets || [];
@@ -528,6 +824,17 @@
         </div>
       </div>
 
+      <div class="panel-card">
+        <div class="panel-title"><span>本地搜索别名</span></div>
+        <div class="grid-2">
+          <div class="field"><label for="localName">常用叫法</label><input id="localName" class="input" /></div>
+          <div class="field"><label for="localTarget">内置标签名或英文 ID</label><input id="localTarget" class="input" /></div>
+        </div>
+        <button class="btn btn-primary btn-sm" id="saveAlias">保存别名</button>
+        <button class="btn btn-sm" id="exportAliases">导出 JSON</button>
+        <span class="small-note" id="aliasFeedback" role="status"></span>
+        <div class="tag-cloud" id="aliasEntries"></div>
+      </div>
       <div class="panel-card">
         <div class="panel-title"><span>💬 漫画翻译与在线视觉 API（12 家预设 + 独立 Key 保险库）</span></div>
         <div class="grid-2">
@@ -573,7 +880,7 @@
       </div>
 
       <div class="panel-card">
-        <div class="panel-title"><span>ℹ️ 关于 ArcanaTag 桌面端 v1.0.0</span></div>
+        <div class="panel-title"><span>ℹ️ 关于 ArcanaTag 桌面端 v1.1</span></div>
         <div class="star-card" id="btnGitHubStar">
           <div>
             <div style="font-weight:700;font-size:15px">⭐ 觉得好用就给我点个 Star 吧！</div>
@@ -586,6 +893,45 @@
           <button id="btnViewDisclaimer" class="btn btn-sm">📜 查看完整免责声明</button>
         </div>
       </div>`;
+
+    let dictionary = localAliases;
+    let editing = false;
+    function renderAliases() {
+      const entries = $("aliasEntries");
+      entries.replaceChildren();
+      $("exportAliases").disabled = Object.keys(dictionary.aliases).length === 0;
+      for (const [alias, target] of Object.entries(dictionary.aliases)) {
+        const undo = document.createElement("button");
+        undo.className = "tag-pill";
+        undo.textContent = alias + " → " + target + "　撤销";
+        undo.onclick = () => saveAlias(alias, null);
+        entries.append(undo);
+      }
+    }
+    async function saveAlias(alias, target) {
+      if (editing) return;
+      editing = true;
+      try {
+        dictionary = await api("/api/tags/aliases", { method: "POST", body: JSON.stringify({ alias, target }) });
+        renderAliases();
+        $("localName").value = "";
+        $("localTarget").value = "";
+        $("aliasFeedback").textContent = target === null ? "已撤销" : "已保存";
+      } catch (error) {
+        $("aliasFeedback").textContent = error.message;
+      } finally {
+        editing = false;
+      }
+    }
+    $("saveAlias").onclick = () => saveAlias($("localName").value, $("localTarget").value);
+    $("exportAliases").onclick = () => {
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(new Blob([JSON.stringify(dictionary, null, 2)], { type: "application/json" }));
+      link.download = "ArcanaTag-aliases.json";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    };
+    renderAliases();
 
     $("setVlmPreset").onchange = () => {
       const p = state.presets.find((x) => x.id === $("setVlmPreset").value);
@@ -656,6 +1002,8 @@
 
   // ---- Tab Switching ----
   function switchTab(tab) {
+    state.usbStop?.();
+    state.usbStop = null;
     state.tab = tab;
     if (tab === "gallery") {
       if (state.view === "favorites") state.view = "all";
@@ -811,21 +1159,15 @@
     state.items[state.lbIndex] = r.item;
     $("lbFavBtn").textContent = r.item.favorite ? "⭐ 已收藏" : "☆ 收藏";
   };
-  $("lbR18Btn").onclick = async () => {
-    const it = state.items[state.lbIndex];
-    const r = await api(`/api/items/${encodeURIComponent(it.item_id)}/update`, { method: "POST", body: JSON.stringify({ is_r18: !it.is_r18 }) });
-    state.items[state.lbIndex] = r.item;
-    $("lbR18Btn").textContent = r.item.is_r18 ? "🔞 R18 (是)" : "🔞 设为 R18";
-  };
+  $("lbR18Btn").onclick = () => editLightboxItem({ is_r18: !state.items[state.lbIndex].is_r18 });
+  $("lbResetRating").onclick = () => editLightboxItem({ reset_rating: true });
+  $("lbConfirmGeneral").onclick = () => editLightboxItem({ is_r18: false });
   $("lbAddTagBtn").onclick = async () => {
     const it = state.items[state.lbIndex];
     const val = $("lbAddTagInput").value.trim();
-    if (!val) return;
-    const next = [...(it.tags || []), val];
-    const r = await api(`/api/items/${encodeURIComponent(it.item_id)}/update`, { method: "POST", body: JSON.stringify({ tags: next }) });
-    state.items[state.lbIndex] = r.item;
+    if (!val || !it) return;
+    await editLightboxItem({ tags: [...(it.tags || []), val] });
     $("lbAddTagInput").value = "";
-    renderLbTags(r.item);
   };
   document.addEventListener("keydown", (e) => {
     if ($("lightbox").classList.contains("hidden")) return;
@@ -836,9 +1178,17 @@
 
   // Boot
   (async () => {
-    const s = await fetch("/api/settings").then((r) => r.json()).catch(() => ({ theme: "dark" }));
-    applyTheme(s.theme || "dark");
-    await checkDisclaimerAndLock();
-    loadGallery();
+    requestAnimationFrame(() => startupStage("first_paint"));
+    try {
+      const [settings, canBrowse] = await Promise.all([
+        fetch("/api/settings").then((r) => r.json()).catch(() => ({ theme: "dark" })),
+        checkDisclaimerAndLock(),
+      ]);
+      applyTheme(settings.theme || "dark");
+      startupStage("unlock_ready");
+      if (canBrowse) await loadGallery();
+    } catch (error) {
+      $("galleryCount").textContent = error.message;
+    }
   })();
 })();

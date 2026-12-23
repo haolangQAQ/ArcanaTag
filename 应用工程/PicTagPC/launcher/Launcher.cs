@@ -47,7 +47,7 @@ namespace ArcanaTagLauncher
                 MessageBox.Show(
                     "未找到运行环境或入口脚本。\n" +
                     "请确认 ArcanaTag桌面端.exe 位于项目根目录或 应用工程 目录。",
-                    "ArcanaTag 桌面端 v1.0.0",
+                    "ArcanaTag 桌面端 v1.1",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error
                 );
@@ -64,14 +64,20 @@ namespace ArcanaTagLauncher
                     UseShellExecute = false,
                     CreateNoWindow = true,
                 };
-                Process.Start(psi);
+                psi.EnvironmentVariables["ARCANA_START_ID"] = Guid.NewGuid().ToString("N");
+                psi.EnvironmentVariables["ARCANA_STARTED_UNIX_MS"] =
+                    new DateTimeOffset(DateTime.UtcNow).ToUnixTimeMilliseconds().ToString(
+                        System.Globalization.CultureInfo.InvariantCulture
+                    );
+                using (Process.Start(psi)) { }
+
                 return 0;
             }
             catch (Exception ex)
             {
                 MessageBox.Show(
                     "启动 ArcanaTag 桌面端失败：\n" + ex.Message,
-                    "ArcanaTag 桌面端 v1.0.0",
+                    "ArcanaTag 桌面端 v1.1",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error
                 );

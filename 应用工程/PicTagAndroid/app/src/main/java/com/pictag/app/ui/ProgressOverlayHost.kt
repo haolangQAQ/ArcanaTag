@@ -1,5 +1,7 @@
 package com.pictag.app.ui
 
+import com.pictag.app.data.activeWorkFraction
+
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -32,7 +34,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import kotlin.math.roundToInt
 
 /**
  * — 不遮挡页面的进度浮层容器。
@@ -102,12 +103,12 @@ internal fun ProgressOverlayHost(
 /** 收起态：一枚小胶囊，只显示百分比与细进度环，点一下展开。 */
 @Composable
 internal fun CollapsedProgressPill(
-    fraction: Float,
+    fraction: Float?,
     label: String,
     onExpand: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val pct = (fraction.coerceIn(0f, 1f) * 100f).roundToInt()
+    val progress = fraction?.takeIf { it.isFinite() }?.let { activeWorkFraction(it) }
     Surface(
         modifier = modifier
             .widthIn(max = 168.dp)
@@ -125,17 +126,24 @@ internal fun CollapsedProgressPill(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Box(modifier = Modifier.size(22.dp), contentAlignment = Alignment.Center) {
-                androidx.compose.material3.CircularProgressIndicator(
-                    progress = { fraction.coerceIn(0f, 1f) },
-                    strokeWidth = 2.5.dp,
-                    modifier = Modifier.size(22.dp),
-                )
-                Text(
-                    text = "$pct",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary,
-                )
+                if (progress == null) {
+                    androidx.compose.material3.CircularProgressIndicator(
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier.size(22.dp),
+                    )
+                } else {
+                    androidx.compose.material3.CircularProgressIndicator(
+                        progress = { progress },
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier.size(22.dp),
+                    )
+                    Text(
+                        text = "${(progress * 100f).toInt()}%",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
             }
             Text(
                 text = label.ifBlank { "进行中" },

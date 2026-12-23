@@ -461,53 +461,38 @@ object MangaContinuityAnalyzer {
      * - > [BLOCK_CHANGED_DELTA]   → 明显变化
      * - 之间 → 轻微变化
      */
-    fun compareBlocks(a128: IntArray, b128: IntArray): BlockDiff {
-        val side = BLOCK_SIDE
-        val grid = BLOCK_GRID
-        val cell = side / grid
-        if (a128.size < side * side || b128.size < side * side) {
-            return BlockDiff(0f, 0f, 0f, 255f)
-        }
-        var unchanged = 0
-        var changed = 0
-        var moderate = 0
-        var total = 0f
-        for (gy in 0 until grid) {
-            for (gx in 0 until grid) {
-                var ra = 0f
-                var ga = 0f
-                var ba = 0f
-                var rb = 0f
-                var gb = 0f
-                var bb = 0f
-                for (y in 0 until cell) {
-                    val row = (gy * cell + y) * side
-                    for (x in 0 until cell) {
-                        val pa = a128[row + gx * cell + x]
-                        val pb = b128[row + gx * cell + x]
-                        ra += ch(pa, 16); ga += ch(pa, 8); ba += ch(pa, 0)
-                        rb += ch(pb, 16); gb += ch(pb, 8); bb += ch(pb, 0)
-                    }
-                }
-                val n = cell * cell
-                val delta = (
-                    abs(ra - rb) + abs(ga - gb) + abs(ba - bb)
-                    ) / (3f * n)
-                total += delta
-                when {
-                    delta < BLOCK_UNCHANGED_DELTA -> unchanged++
-                    delta > BLOCK_CHANGED_DELTA -> changed++
-                    else -> moderate++
+    fun compareBlocks(a128: IntArray, b128: IntArray): BlockDiff = verifyFineDiff(a128, b128).blockDiff
+
+    /** Per block, persist three channel sums and the mean absolute luminance deviation. */
+    internal fun describeBlocks(pixels: IntArray): FloatArray {
+        val cell = BLOCK_SIDE / BLOCK_GRID
+        val values = FloatArray(BLOCK_GRID * BLOCK_GRID * 4)
+        val luminance = FloatArray(cell * cell)
+        for (block in 0 until BLOCK_GRID * BLOCK_GRID) {
+            val left = (block % BLOCK_GRID) * cell
+            val top = (block / BLOCK_GRID) * cell
+            val offset = block * 4
+            var total = 0f
+            for (y in 0 until cell) {
+                for (x in 0 until cell) {
+                    val pixel = pixels[(top + y) * BLOCK_SIDE + left + x]
+                    val red = ch(pixel, 16)
+                    val green = ch(pixel, 8)
+                    val blue = ch(pixel, 0)
+                    values[offset] += red
+                    values[offset + 1] += green
+                    values[offset + 2] += blue
+                    val light = 0.299f * red + 0.587f * green + 0.114f * blue
+                    luminance[y * cell + x] = light
+                    total += light
                 }
             }
+            val mean = total / luminance.size
+            var deviation = 0f
+            for (light in luminance) deviation += abs(light - mean)
+            values[offset + 3] = deviation / luminance.size
         }
-        val blocks = (grid * grid).toFloat()
-        return BlockDiff(
-            unchangedRatio = unchanged / blocks,
-            changedRatio = changed / blocks,
-            moderateRatio = moderate / blocks,
-            meanDelta = total / blocks,
-        )
+        return values
     }
 
     /** 精细差分：剔除双方皆为空白纯色的背景块后，对有效绘制块做锁死与局部变化校验。 */
@@ -533,69 +518,120 @@ object MangaContinuityAnalyzer {
      * 解决「白底/纯色背景占画面一半以上时，不同角色的两张图因背景块全相等而误判成差分」的问题。
      */
     fun verifyFineDiff(a128: IntArray, b128: IntArray): FineDiffCheck {
-        val diff = compareBlocks(a128, b128)
-        val side = BLOCK_SIDE
-        val grid = BLOCK_GRID
-        val cell = side / grid
-        if (a128.size < side * side || b128.size < side * side) {
-            return FineDiffCheck(diff, 0, 0f, 0f, isVerifiedFineDiff = false, isExactDuplicate = false)
+        if (a128.size < BLOCK_SIDE * BLOCK_SIDE || b128.size < BLOCK_SIDE * BLOCK_SIDE) {
+            return FineDiffCheck(BlockDiff(0f, 0f, 0f, 255f), 0, 0f, 0f, false, false)
         }
-        val n = cell * cell
+        return verifyDescriptors(describeBlocks(a128), describeBlocks(b128))
+    }
+
+    /** Compare oriented previews after a small translation. Only used to suggest local edits for review. */
+    internal fun localizedPreviewChange(a: IntArray, b: IntArray, width: Int, height: Int): Boolean {
+        if (max(width, height) < 384 || min(width, height) < 48 ||
+            width > 512 || height > 512 || a.size != width * height || b.size != a.size
+        ) return false
+        var shift = 0
+        var lowestError = Long.MAX_VALUE
+        for (dy in -2..2) for (dx in -2..2) {
+            val offset = dy * width + dx
+            var cost = 0L
+            for (y in 3 until height - 3 step 4) for (x in 3 until width - 3 step 4) {
+                val i = y * width + x
+                cost += min(32, abs(a[i] - b[i + offset]))
+            }
+            if (cost < lowestError || (cost == lowestError && offset == 0)) {
+                shift = offset
+                lowestError = cost
+            }
+        }
+
+        val residuals = IntArray(256)
+        var stableEdges = 0
+        var samples = 0
+        for (y in 3 until height - 3) for (x in 3 until width - 3) {
+            val i = y * width + x
+            val delta = abs(a[i] - b[i + shift])
+            residuals[delta]++
+            samples++
+            val gradient = abs(a[i] - a[i - 1]) + abs(a[i] - a[i - width])
+            if (delta <= 8 && gradient >= 24) stableEdges++
+        }
+        if (stableEdges < samples / 100) return false
+        var cumulative = 0
+        val noise = residuals.indices.first { level ->
+            cumulative += residuals[level]
+            cumulative * 10 >= samples * 9
+        }
+        if (noise > 12) return false
+        val threshold = max(28, 4 * noise)
+        val changed = BooleanArray(a.size)
+        var total = 0
+        for (y in 3 until height - 3) for (x in 3 until width - 3) {
+            val i = y * width + x
+            if (abs(a[i] - b[i + shift]) >= threshold) {
+                changed[i] = true
+                total++
+            }
+        }
+        if (total !in 16..samples / 10) return false
+        val pending = IntArray(total)
+        var largest = 0
+        val offsets = intArrayOf(1, -1, width, -width)
+        for (start in changed.indices) {
+            if (!changed[start]) continue
+            var read = 0
+            var size = 1
+            pending[0] = start
+            changed[start] = false
+            while (read < size) {
+                val current = pending[read++]
+                for (delta in offsets) {
+                    val next = current + delta
+                    if (changed[next]) {
+                        changed[next] = false
+                        pending[size++] = next
+                    }
+                }
+            }
+            largest = max(largest, size)
+        }
+        return largest >= 16 && largest * 3 >= total
+    }
+
+    internal fun verifyDescriptors(a: FloatArray, b: FloatArray): FineDiffCheck {
+        val cell = BLOCK_SIDE / BLOCK_GRID
+        val count = BLOCK_GRID * BLOCK_GRID
+        require(a.size == count * 4 && b.size == a.size)
+        var unchanged = 0
+        var changed = 0
+        var totalDelta = 0f
         var activeBlocks = 0
         var activeUnchanged = 0
         var activeChanged = 0
         var activeModerate = 0
         var maxActiveDelta = 0f
-
-        for (gy in 0 until grid) {
-            for (gx in 0 until grid) {
-                var ra = 0f; var ga = 0f; var ba = 0f
-                var rb = 0f; var gb = 0f; var bb = 0f
-                var laSum = 0f; var lbSum = 0f
-                for (y in 0 until cell) {
-                    val row = (gy * cell + y) * side
-                    for (x in 0 until cell) {
-                        val pa = a128[row + gx * cell + x]
-                        val pb = b128[row + gx * cell + x]
-                        val ar = ch(pa, 16); val ag = ch(pa, 8); val ab = ch(pa, 0)
-                        val br = ch(pb, 16); val bg = ch(pb, 8); val bbv = ch(pb, 0)
-                        ra += ar; ga += ag; ba += ab
-                        rb += br; gb += bg; bb += bbv
-                        laSum += 0.299f * ar + 0.587f * ag + 0.114f * ab
-                        lbSum += 0.299f * br + 0.587f * bg + 0.114f * bbv
-                    }
-                }
-                val meanLa = laSum / n
-                val meanLb = lbSum / n
-                var spreadA = 0f
-                var spreadB = 0f
-                for (y in 0 until cell) {
-                    val row = (gy * cell + y) * side
-                    for (x in 0 until cell) {
-                        val pa = a128[row + gx * cell + x]
-                        val pb = b128[row + gx * cell + x]
-                        val la = 0.299f * ch(pa, 16) + 0.587f * ch(pa, 8) + 0.114f * ch(pa, 0)
-                        val lb = 0.299f * ch(pb, 16) + 0.587f * ch(pb, 8) + 0.114f * ch(pb, 0)
-                        spreadA += abs(la - meanLa)
-                        spreadB += abs(lb - meanLb)
-                    }
-                }
-                spreadA /= n
-                spreadB /= n
-                val delta = (abs(ra - rb) + abs(ga - gb) + abs(ba - bb)) / (3f * n)
-                val bothFlatBackground = delta < 10f && spreadA < 10f && spreadB < 10f
-                if (!bothFlatBackground) {
-                    activeBlocks++
-                    if (delta > maxActiveDelta) maxActiveDelta = delta
-                    when {
-                        delta < BLOCK_UNCHANGED_DELTA -> activeUnchanged++
-                        delta > BLOCK_CHANGED_DELTA -> activeChanged++
-                        else -> activeModerate++
-                    }
-                }
+        for (i in a.indices step 4) {
+            val delta = (abs(a[i] - b[i]) + abs(a[i + 1] - b[i + 1]) +
+                abs(a[i + 2] - b[i + 2])) / (3f * cell * cell)
+            totalDelta += delta
+            when {
+                delta < BLOCK_UNCHANGED_DELTA -> unchanged++
+                delta > BLOCK_CHANGED_DELTA -> changed++
+            }
+            if (delta < 10f && a[i + 3] < 10f && b[i + 3] < 10f) continue
+            activeBlocks++
+            maxActiveDelta = maxOf(maxActiveDelta, delta)
+            when {
+                delta < BLOCK_UNCHANGED_DELTA -> activeUnchanged++
+                delta > BLOCK_CHANGED_DELTA -> activeChanged++
+                else -> activeModerate++
             }
         }
-
+        val diff = BlockDiff(
+            unchanged.toFloat() / count,
+            changed.toFloat() / count,
+            (count - unchanged - changed).toFloat() / count,
+            totalDelta / count,
+        )
         val activeLockedRatio = if (activeBlocks > 0) activeUnchanged.toFloat() / activeBlocks else diff.unchangedRatio
         val activeChangedRatio = if (activeBlocks > 0) activeChanged.toFloat() / activeBlocks else diff.changedRatio
         val activeTouchedRatio = if (activeBlocks > 0) {

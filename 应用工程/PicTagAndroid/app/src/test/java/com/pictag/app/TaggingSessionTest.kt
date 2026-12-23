@@ -62,6 +62,27 @@ class TaggingSessionTest {
     }
 
     @Test
+    fun finishingAnImportBatchCannotCompleteLaterBatches() {
+        val session = TaggingSession.create(dynamicTotal = true)
+        session.discover(2)
+        session.onItemFinished(TaggingItemOutcome.TAGGED)
+        session.finishRecognitionBatch()
+        assertNull(session.snapshot().fraction)
+        session.discover(4)
+        session.freezeTotal(4)
+        assertEquals(0.25f, session.snapshot().fraction ?: -1f, 0f)
+
+        session.onItemFinished(TaggingItemOutcome.FAILED)
+        session.finishRecognitionBatch()
+        assertEquals(2, session.snapshot().completed)
+        assertEquals(0.5f, session.snapshot().fraction ?: -1f, 0f)
+        session.onItemProgress(0.8f)
+        val forward = session.snapshot().fraction
+        session.onItemProgress(0.1f)
+        assertEquals(forward, session.snapshot().fraction)
+    }
+
+    @Test
     fun terminalCountsAreConserved() {
         val session = TaggingSession(sessionId = 3, generation = 3)
         session.freezeTotal(4)

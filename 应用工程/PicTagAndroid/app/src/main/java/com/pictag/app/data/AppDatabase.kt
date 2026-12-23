@@ -20,13 +20,22 @@ import org.json.JSONArray
         MediaAiFeatureEntity::class,
         ViewHistoryEntity::class,
         SeriesGroupEntity::class,
+        TagJobRow::class,
+        TagJobItemRow::class,
+        SeriesSnapshotRow::class,
+        SeriesVerificationRow::class,
+        MediaConceptRow::class,
+        SeriesFeatureRow::class,
     ],
-    version = 15,
+    version = 19,
     exportSchema = true,
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun mediaDao(): MediaDao
     abstract fun albumDao(): AlbumDao
+    internal abstract fun tagJobDao(): TagJobDao
+    internal abstract fun seriesAnalysisDao(): SeriesAnalysisDao
+    internal abstract fun mediaConceptDao(): MediaConceptDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -449,6 +458,76 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_15_16 = object : Migration(15, 16) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS tag_job (" +
+                        "id TEXT PRIMARY KEY NOT NULL, mode TEXT NOT NULL, options BLOB NOT NULL, " +
+                        "retryFailed INTEGER NOT NULL, includeBackfill INTEGER NOT NULL, " +
+                        "producerClosed INTEGER NOT NULL, paused INTEGER NOT NULL, state TEXT NOT NULL, " +
+                        "createdAt INTEGER NOT NULL)",
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS tag_job_item (" +
+                        "jobId TEXT NOT NULL, mediaId INTEGER NOT NULL, contentRevision TEXT NOT NULL, " +
+                        "state TEXT NOT NULL, lease TEXT, attempt INTEGER NOT NULL, retryAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL, " +
+                        "PRIMARY KEY(jobId, mediaId), FOREIGN KEY(jobId) REFERENCES tag_job(id) ON DELETE CASCADE)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_tag_job_item_jobId_state_mediaId " +
+                        "ON tag_job_item(jobId, state, mediaId)",
+                )
+            }
+        }
+
+        val MIGRATION_16_17 = object : Migration(16, 17) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS series_snapshot (" +
+                        "slot INTEGER PRIMARY KEY NOT NULL, stamp TEXT NOT NULL, groups TEXT NOT NULL)",
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS series_verification (" +
+                        "fingerprint TEXT PRIMARY KEY NOT NULL, groups TEXT NOT NULL, checkedAt INTEGER NOT NULL)",
+                )
+            }
+        }
+
+        val MIGRATION_17_18 = object : Migration(17, 18) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE tag_job_item ADD COLUMN videoCheckpoint BLOB")
+                db.execSQL("ALTER TABLE media_ai_features ADD COLUMN sceneVectors BLOB")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS analysis_feature (" +
+                        "mediaId INTEGER PRIMARY KEY NOT NULL, revision TEXT NOT NULL, descriptor BLOB NOT NULL, " +
+                        "FOREIGN KEY(mediaId) REFERENCES media(id) ON DELETE CASCADE)",
+                )
+                db.execSQL("ALTER TABLE media ADD COLUMN manualR18 INTEGER")
+                db.execSQL("ALTER TABLE media ADD COLUMN modelR18 INTEGER")
+                db.execSQL("ALTER TABLE media ADD COLUMN ratingEditedAt INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE media ADD COLUMN ratingReview INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE media ADD COLUMN sampledMsJson TEXT NOT NULL DEFAULT '[]'")
+                db.execSQL("ALTER TABLE media ADD COLUMN timedTagsJson TEXT NOT NULL DEFAULT '[]'")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS media_concept (" +
+                        "mediaId INTEGER NOT NULL, conceptId TEXT NOT NULL, displayName TEXT NOT NULL, " +
+                        "score REAL NOT NULL, source TEXT NOT NULL, PRIMARY KEY(mediaId, conceptId), " +
+                        "FOREIGN KEY(mediaId) REFERENCES media(id) ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_media_concept_conceptId_mediaId ON media_concept(conceptId, mediaId)")
+            }
+        }
+
+
+
+
+        val MIGRATION_18_19 = object : Migration(18, 19) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // hotfix.15 review §5.4: distinguish a carried-over rating from a new conclusion.
+                db.execSQL("ALTER TABLE media ADD COLUMN ratingStale INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun open(context: Context, passphrase: ByteArray): AppDatabase {
             val factory = SupportOpenHelperFactory(passphrase)
             return Room.databaseBuilder(
@@ -472,6 +551,10 @@ abstract class AppDatabase : RoomDatabase() {
                     MIGRATION_12_13,
                     MIGRATION_13_14,
                     MIGRATION_14_15,
+                    MIGRATION_15_16,
+                    MIGRATION_16_17,
+                    MIGRATION_17_18,
+                    MIGRATION_18_19,
                 )
                 .build()
         }

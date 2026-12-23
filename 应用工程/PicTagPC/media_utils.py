@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import math
-from dataclasses import dataclass
+import struct
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
@@ -41,6 +42,61 @@ class DecodedMedia:
     is_animated_gif: bool
     media_type: str  # "image" | "video"
     mime_type: str
+    sampled_ms: list[int] = field(default_factory=list)
+
+
+_SCENE_RECORD = 8 + 768 * 2
+_SCENE_LIMIT = 4
+
+
+def encode_scene_vectors(times: list[int], embeddings: np.ndarray) -> bytes:
+    """Use the same timestamp and normalized FP16 representation as Android."""
+    samples = {}
+    for time_ms, raw in zip(times, embeddings):
+        vector = np.asarray(raw, dtype=np.float32).reshape(-1)
+        length = np.linalg.norm(vector)
+        if time_ms < 0 or len(vector) != 768 or not np.isfinite(length) or length <= 1e-8:
+            continue
+        unit = vector / length
+        if any(np.dot(unit, other) >= 0.985 for other in samples.values()):
+            continue
+        samples[int(time_ms)] = unit
+        if len(samples) > _SCENE_LIMIT:
+            interior = sorted(samples)[1:-1]
+            nearest = {
+                t: max(float(np.dot(samples[t], v)) for other, v in samples.items() if t != other)
+                for t in interior
+            }
+            del samples[max(interior, key=nearest.get)]
+    if not samples:
+        return b""
+    payload = bytearray(struct.pack("<i", 1))
+    for time_ms, vector in sorted(samples.items()):
+        payload.extend(struct.pack("<q", time_ms))
+        payload.extend(vector.astype("<f2").tobytes())
+    return bytes(payload)
+
+
+def decode_scene_vectors(payload: bytes, duration_ms: int | None = None) -> list[tuple[int, np.ndarray]]:
+    if not payload:
+        return []
+    count, remainder = divmod(len(payload) - 4, _SCENE_RECORD)
+    if remainder or not 1 <= count <= _SCENE_LIMIT or struct.unpack_from("<i", payload)[0] != 1:
+        return []
+    result = []
+    last = -1
+    for index in range(count):
+        offset = 4 + index * _SCENE_RECORD
+        time_ms = struct.unpack_from("<q", payload, offset)[0]
+        if time_ms <= last or (duration_ms and duration_ms > 0 and time_ms > duration_ms):
+            return []
+        vector = np.frombuffer(payload, dtype="<f2", count=768, offset=offset + 8).astype(np.float32)
+        norm2 = np.dot(vector, vector)
+        if not 0.98 <= norm2 <= 1.02:
+            return []
+        result.append((time_ms, vector / np.sqrt(norm2)))
+        last = time_ms
+    return result
 
 
 def classify_media_path(path: Path) -> tuple[str, str, bool]:
@@ -100,7 +156,7 @@ def _compute_frame_sig(im: Image.Image) -> np.ndarray:
     return (arr[:, :, 0] * 30 + arr[:, :, 1] * 59 + arr[:, :, 2] * 11) // 100
 
 
-def _decode_gif(path: Path, max_frames: int = 5) -> DecodedMedia:
+def _decode_gif(path: Path, max_frames: int = 8) -> DecodedMedia:
     with Image.open(path) as im:
         w, h = im.size
         n_frames = int(getattr(im, "n_frames", 1) or 1)
@@ -118,28 +174,37 @@ def _decode_gif(path: Path, max_frames: int = 5) -> DecodedMedia:
                 mime_type="image/gif",
             )
 
+        delays = []
+        for idx in range(n_frames):
+            im.seek(idx)
+            delays.append(max(20, int(im.info.get("duration", 100) or 100)))
+        total_dur = sum(delays)
         sample_total = min(n_frames, max_frames)
-        # Iterate sequentially so Pillow properly composites partial/disposal GIF frames,
-        # stopping early if huge (>240 frames) by keeping uniform stride.
-        target_indices = {int((i + 0.5) * min(n_frames, 240) / sample_total) for i in range(sample_total)}
-        frames: list[Image.Image] = []
-        total_dur = 0
-        last_sig: np.ndarray | None = None
-        for idx, frame in enumerate(ImageSequence.Iterator(im)):
-            dur = int(frame.info.get("duration", 100) or 100)
-            total_dur += dur if dur >= 20 else 100
-            if idx in target_indices:
-                rgb = _limit_image(_to_rgb_white(frame), 1024)
-                sig = _compute_frame_sig(rgb)
-                if frames and last_sig is not None and float(np.mean(np.abs(sig - last_sig))) < 2.5 and len(target_indices) > 1:
-                    continue
-                frames.append(rgb)
-                last_sig = sig
-            if idx >= 240 and frames:
+        sample_times = [round((total_dur - 1) * idx / max(1, sample_total - 1)) for idx in range(sample_total)]
+        target_indices = {}
+        end_time = 0
+        for idx, delay in enumerate(delays):
+            end_time += delay
+            while sample_times and sample_times[0] < end_time:
+                target_indices.setdefault(idx, sample_times.pop(0))
+            if not sample_times:
                 break
+        frames: list[Image.Image] = []
+        sampled_ms: list[int] = []
+        last_sig: np.ndarray | None = None
+        for idx, offset in target_indices.items():
+            im.seek(idx)
+            rgb = _limit_image(_to_rgb_white(im), 1024)
+            sig = _compute_frame_sig(rgb)
+            if last_sig is not None and np.array_equal(sig, last_sig) and idx != n_frames - 1:
+                continue
+            frames.append(rgb)
+            sampled_ms.append(offset)
+            last_sig = sig
         if not frames:
             im.seek(0)
             frames = [_limit_image(_to_rgb_white(im), 1024)]
+            sampled_ms = [0]
         rep = frames[len(frames) // 2] if len(frames) > 1 else frames[0]
         return DecodedMedia(
             frames=frames,
@@ -150,7 +215,33 @@ def _decode_gif(path: Path, max_frames: int = 5) -> DecodedMedia:
             is_animated_gif=True,
             media_type="image",
             mime_type="image/gif",
+            sampled_ms=sampled_ms,
         )
+
+
+def _scene_samples(cap, uniform: list[int]) -> list[int]:
+    """Reserve the uniform spine including the last frame. Probe changes at reduced resolution."""
+    probes = (len(uniform) - 1) * 3
+    if not probes:
+        return uniform
+    changes = []
+    previous = None
+    for index in range(probes + 1):
+        position = round(uniform[-1] * index / probes)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, position)
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            continue
+        small = cv2.resize(frame, (8, 8), interpolation=cv2.INTER_AREA)
+        signature = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.int16)
+        if previous is not None and position not in uniform:
+            distance = float(np.abs(previous - signature).mean())
+            if distance > 3:
+                changes.append((distance, position))
+        previous = signature
+    changes.sort(key=lambda pair: -pair[0])
+    extra = {position for _, position in changes[:len(uniform) // 2]}
+    return sorted(set(uniform) | extra)
 
 
 def _decode_video(path: Path) -> DecodedMedia:
@@ -164,19 +255,16 @@ def _decode_video(path: Path) -> DecodedMedia:
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         duration_ms = int((total_frames / fps) * 1000) if (fps > 0.1 and total_frames > 0) else 0
 
-        if duration_ms > 0 and duration_ms < 15_000:
-            target = 3
-        elif duration_ms >= 90_000:
-            target = 5
-        else:
-            target = 4
-
+        target = 8
         if total_frames > 0:
-            sample_indices = [min(total_frames - 1, max(0, int((i + 0.5) * total_frames / target))) for i in range(target)]
+            sample_indices = sorted({round((total_frames - 1) * i / (target - 1)) for i in range(target)})
+            if duration_ms >= 300_000:
+                sample_indices = _scene_samples(cap, sample_indices)
         else:
             sample_indices = [0]
 
         frames: list[Image.Image] = []
+        sampled_ms: list[int] = []
         last_sig: np.ndarray | None = None
         for idx_pos, frame_idx in enumerate(sample_indices):
             cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
@@ -190,10 +278,11 @@ def _decode_video(path: Path) -> DecodedMedia:
             sig = _compute_frame_sig(limited)
             is_flat = int(sig.max() - sig.min()) < 10
             is_dup = len(frames) > 0 and last_sig is not None and float(np.mean(np.abs(sig - last_sig))) < 3.0
-            last_resort = (idx_pos == len(sample_indices) - 1) and len(frames) == 0
-            if (is_flat or is_dup) and not last_resort:
+            required = idx_pos in (0, len(sample_indices) - 1)
+            if (is_flat or is_dup) and not required:
                 continue
             frames.append(limited)
+            sampled_ms.append(int(cap.get(cv2.CAP_PROP_POS_MSEC) or (1000 * frame_idx / fps if fps > 0 else 0)))
             last_sig = sig
 
         if not frames:
@@ -205,6 +294,7 @@ def _decode_video(path: Path) -> DecodedMedia:
             if w <= 0 or h <= 0:
                 w, h = rgb.size
             frames = [_limit_image(rgb, 1024)]
+            sampled_ms = [0]
 
         # Representative frame: highest spatial edge energy
         rep = frames[0]
@@ -227,7 +317,54 @@ def _decode_video(path: Path) -> DecodedMedia:
             is_animated_gif=False,
             media_type="video",
             mime_type=classify_media_path(path)[1],
+            sampled_ms=sampled_ms,
         )
+    finally:
+        cap.release()
+
+
+def rating_neighbors(path: Path, peak_ms: int, sampled: list[int]) -> list[tuple[int, Image.Image]]:
+    """Decode the two adjacent source frames, skipping frames already evaluated."""
+    result = []
+    if path.suffix.lower() == ".gif":
+        with Image.open(path) as image:
+            starts = []
+            offset = 0
+            for index in range(image.n_frames):
+                image.seek(index)
+                starts.append(offset)
+                offset += max(20, int(image.info.get("duration", 100) or 100))
+            ends = starts[1:] + [offset]
+            peak = next((i for i, end in enumerate(ends) if peak_ms < end), None)
+            if peak is None:
+                return []
+            for index in (peak - 1, peak + 1):
+                if not 0 <= index < len(starts):
+                    continue
+                if any(starts[index] <= t < ends[index] for t in sampled):
+                    continue
+                image.seek(index)
+                result.append((starts[index], _limit_image(_to_rgb_white(image))))
+        return result
+
+    cap = cv2.VideoCapture(str(path))
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS))
+        if not math.isfinite(fps) or fps <= 0.1:
+            return []
+        peak = round(peak_ms * fps / 1000)
+        seen = {round(t * fps / 1000) for t in sampled}
+        for index in (peak - 1, peak + 1):
+            if index < 0 or index in seen or not cap.set(cv2.CAP_PROP_POS_FRAMES, index):
+                continue
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            time_ms = int(cap.get(cv2.CAP_PROP_POS_MSEC) or 1000 * index / fps)
+            if time_ms not in sampled:
+                rgb = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                result.append((time_ms, _limit_image(rgb)))
+        return result
     finally:
         cap.release()
 
@@ -443,6 +580,54 @@ def compute_normalized_pixel_hash(im: Image.Image) -> str:
     h_obj.update(f"{w}x{h}:".encode("ascii"))
     h_obj.update(rgb.tobytes())
     return h_obj.hexdigest()
+
+
+PIXEL_HASH_ALGORITHM = "pc-exif-rgba8-sha256"
+PIXEL_HASH_VERSION = 1
+
+
+def file_revision(path: Path) -> str:
+    st = path.stat()
+    return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
+
+
+def hash_full_resolution_pixels(path: Path) -> str:
+    # Read the original static image, including EXIF orientation and alpha.
+    with Image.open(path) as original:
+        if getattr(original, "n_frames", 1) != 1:
+            return ""
+        if original.format not in {"BMP", "GIF", "JPEG", "PNG", "WEBP"}:
+            return ""
+        if original.format == "PNG":
+            # Pillow can represent some 16-bit PNGs as 8-bit RGB/RGBA.
+            with path.open("rb") as stream:
+                header = stream.read(25)
+            if len(header) != 25 or header[24] > 8:
+                return ""
+        if original.mode not in {"1", "L", "LA", "P", "RGB", "RGBA", "RGBX"}:
+            return ""
+        rgba = ImageOps.exif_transpose(original).convert("RGBA")
+        width, height = rgba.size
+        digest = hashlib.sha256(f"{PIXEL_HASH_ALGORITHM}:{PIXEL_HASH_VERSION}:{width}x{height}:".encode("ascii"))
+        rows = max(1, (1024 * 1024) // (width * 4))
+        for top in range(0, height, rows):
+            digest.update(rgba.crop((0, top, width, min(height, top + rows))).tobytes())
+        return digest.hexdigest()
+
+
+def read_exact_evidence(path: Path, pixel: bool) -> tuple[str, str, str]:
+    revision = file_revision(path)
+    content_hash = sha256_file(path)
+    pixel_hash = ""
+    if pixel:
+        try:
+            pixel_hash = hash_full_resolution_pixels(path)
+        except (OSError, ValueError, Image.DecompressionBombError):
+            # The complete byte digest is still available for unsupported/damaged images.
+            pass
+    if file_revision(path) != revision:
+        raise OSError("Source changed while reading exact duplicate evidence")
+    return content_hash, pixel_hash, revision
 
 
 def is_degenerate_phash(phash_hex: str) -> bool:

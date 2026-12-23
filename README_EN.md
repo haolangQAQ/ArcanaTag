@@ -3,11 +3,11 @@
 </p>
 
 <p align="center">
-  <img src="./项目文档/assets/arcanatag-banner.png" width="720" alt="ArcanaTag v1.0.0 Banner" />
+  <img src="./项目文档/assets/arcanatag-banner.png" width="720" alt="ArcanaTag v1.1 Banner" />
 </p>
 
 <p align="center">
-  <a href="https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.0.0">📦 Download v1.0.0 APK</a> |
+  <a href="https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.1">📦 Download v1.1 APK</a> |
   <a href="#-arcanatag-features">✨ Features</a> |
   <a href="https://github.com/haolangQAQ/Arcana-Models">🧠 Arcana-Models Repo</a> |
   <a href="./THIRD_PARTY_LICENSES.md">⚖️ Licenses</a> |
@@ -15,14 +15,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/Release-v1.0.0-2563EB?style=flat-square" alt="Release v1.0.0" /></a>
+  <a href="https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.1"><img src="https://img.shields.io/badge/Release-v1.1-2563EB?style=flat-square" alt="Release v1.1" /></a>
   <img src="https://img.shields.io/badge/Android-10%2B%20(arm64--v8a)-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 10+" />
   <img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" alt="Apache-2.0" />
   <img src="https://img.shields.io/badge/Compliance-Zero%20GPL%20%2F%20AGPL-10B981?style=flat-square" alt="Zero GPL" />
 </p>
 
 > [!IMPORTANT]
-> **ArcanaTag `v1.0.0` Official Release (2026-12-14)**: Built for organizing **R18 illustrations, short manga, variations/diffs (差分), picture sets (套图), furry / kemono, niche fetish art, videos, GIFs, and loose images** on your phone — local auto-tagging, fast search, and strong privacy. Download the APK and all distilled weights from [GitHub Releases v1.0.0](https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.0.0).
+> **ArcanaTag `v1.1` Official Release (2026-12-23)**: Improves tagging and rating reliability, concept search and sorting, set organization, media playback and resume support, Android/PC feature parity, database migrations, and release verification. See the full [v1.1 changelog](./CHANGELOG.md) and [GitHub Releases v1.1](https://github.com/haolangQAQ/ArcanaTag/releases/tag/v1.1).
 
 > [!TIP]
 > **Privacy & Data Pledge**: ArcanaTag runs **100% offline on your device by default** with zero developer servers. **We NEVER upload, collect, or use any asset in your gallery to train AI.**

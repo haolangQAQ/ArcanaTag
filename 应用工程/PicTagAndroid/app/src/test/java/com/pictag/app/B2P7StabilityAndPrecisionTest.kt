@@ -140,11 +140,21 @@ class B2P7StabilityAndPrecisionTest {
     }
 
     @Test
-    fun `application and tagging service protect active background tagging`() {
+    fun `application and tagging service protect active background tagging`() = runBlocking {
         val appText = File("src/main/java/com/pictag/app/PicTagApplication.kt").readText()
         val svcText = File("src/main/java/com/pictag/app/TaggingService.kt").readText()
-        assertTrue(appText.contains("TaggingRuntime.isRunning()"))
-        assertTrue(appText.contains("releaseAuxTaggingMemory()"))
+        val controller = com.pictag.app.data.TaggingSessionController
+        var released = false
+        controller.mutex.lock()
+        try {
+            controller.trimIdleModels { released = true }
+            assertFalse(released)
+        } finally {
+            controller.mutex.unlock()
+        }
+        controller.trimIdleModels { released = true }
+        assertTrue(released)
+        assertTrue(appText.contains("TaggingSessionController.trimIdleModels"))
         assertTrue(svcText.contains("override fun onTimeout("))
     }
 
@@ -265,7 +275,7 @@ class B2P7StabilityAndPrecisionTest {
         val tallA = makeImage(5, "art_alpha.jpg", 1000, 1900, tags = listOf("狼人", "铠甲"), takenAt = 10_000L)
         val tallB = makeImage(6, "art_beta.jpg", 1000, 1900, tags = listOf("狼人", "铠甲"), takenAt = 11_000L)
 
-        // 4. 两张毫无关系的独立长条漫 (800x2400) + 一张手机长截图 -> 截图剔除，两条漫各自独立成组
+        // 4. 两张毫无关系的独立长条漫 (800x2400) + 一张手机长截图 -> 截图和单张条漫均不展示
         val web1 = makeImage(7, "manga_one.jpg", 800, 2400, tags = listOf("条漫"), pHash = "0101010101010101")
         val web2 = makeImage(8, "other_strip.jpg", 800, 2600, tags = listOf("分镜"), pHash = "fefefefefefefefe")
         val shot = makeImage(9, "Screenshot_2026-12-07.png", 1080, 2700, tags = listOf("文字"))
@@ -274,14 +284,13 @@ class B2P7StabilityAndPrecisionTest {
             allMedia = listOf(tw1, tw2, tg1, tg2, tallA, tallB, web1, web2, shot),
             albums = emptyList(),
         )
-        // 只应该剩下各自独立的 2 组单图条漫 (web1 1张, web2 1张)
+        // 单张长图不应被推荐为组
         assertFalse("Twitter 不同 pHash 散图不能被判成差分", clusters.any { c -> setOf(1L, 2L).any { it in c.items.map { m -> m.id } } })
         assertFalse("Telegram 同日照片不能被判成漫画", clusters.any { c -> setOf(3L, 4L).any { it in c.items.map { m -> m.id } } })
         assertFalse("同宽同时间普通竖图不能被判成条漫", clusters.any { c -> setOf(5L, 6L).any { it in c.items.map { m -> m.id } } })
         assertFalse("手机长截屏不能被判成条漫", clusters.any { c -> 9L in c.items.map { m -> m.id } })
 
         val webClusters = clusters.filter { it.kind == SeriesClusterKind.VERTICAL_MANGA }
-        assertEquals("两条无关长条漫必须各自独立成组，不能混进一个大杂烩", 2, webClusters.size)
-        assertTrue(webClusters.all { it.items.size == 1 })
+        assertTrue("单张图片不能生成条漫组", webClusters.isEmpty())
     }
 }

@@ -1,9 +1,67 @@
 # 图库整理 Android（PicTag）
 
-当前源码：`versionName 1.0.0` / `versionCode 146`（`compileSdk 35` / `minSdk 29` / `targetSdk 35`，仅 `arm64-v8a`，Room **v15**，视觉主干 `Arcana-Matto`：`Arcana-Matto-v1-448-Q8.onnx` / `Arcana-Matto-Lite-v2.1-384-Q8.onnx`）
+当前源码为 `versionName 1.1` / `versionCode 164`（`compileSdk 35` / `minSdk 29` / `targetSdk 35`，仅 `arm64-v8a`，Room **v19**，视觉主干为 `Arcana-Matto-v1-448-Q8.onnx` 或 `Arcana-Matto-Lite-v2.1-384-Q8.onnx`）。
 
 > 源码仓库：https://github.com/haolangQAQ/ArcanaTag
 > 签名沿用 debug 证书（可覆盖安装，Room 迁移链与加密图库数据不受影响）。
+
+## v1.1
+
+本版把 `v1.0.0` 之后的 Android 更新统一为正式版本，重点包括：Safety S + DeepGHS 分级复核与待复核状态、帧覆盖与证据轨迹、概念/别名/动作搜索、分层分页与显式排序、主体一致性守卫、可控重打标、套图快照与策略、视频检查点、Media3 播放路径与短视频兼容、Room `15→19` 迁移，以及模型契约和 Release 校验。完整说明见仓库根目录 [`CHANGELOG.md`](../../CHANGELOG.md)。
+
+## hotfix.17
+
+发布工程与模型契约对齐（无运行时行为变化；不更换模型权重；Room 仍为 v19）：
+
+- **`model_io_contract.json` 与实际资产对齐**：按磁盘上的 15 个 ONNX 重新生成（size / sha256 / ir_version / opsets / inputs / outputs / preprocessing / license），补充 WD 词表条目；移除已不存在的 Camie/NudeNet/DINOv2/semantic/student_pro 等 9 个旧条目；把未引用的 `arcana_binary_512_proj.onnx` 标注为未使用资产。
+- **契约校验**：新增 `scripts/verify_model_contract.py`（纯标准库，支持目录与 APK）；`scripts/verify_release.ps1` 增加契约覆盖、摘要一致性与“测试素材不得进 release 包”校验。
+- **legacy 标注**：`AutoTagger.computeFusedR18`、`TaggingGates.shouldRunNudeNet` 标注为 LEGACY/`@Deprecated`（无生产调用，仅旧测试夹具使用）。
+- **测试补齐（androidTest，仅测试构建）**：新增 `RealGifTaggingTest` + `smoke_anim.gif`，在 x86_64 模拟器用真实模型验证 GIF 路径与 `FrameCoverage`。
+- **未包含**：阶段 D 离线准确率对比、阶段 E 视频两段式/场景聚合重构、删除 WD/换模型/蒸馏。
+
+## hotfix.16
+
+打标分级确定性修复与低风险提速（不更换模型权重；Room v18→v19）：
+
+- **缺失整图评分不再被弱局部分数补成阴性**：`BinaryRating.withPanels(null, …)` 只有 ≥0.95 的强局部峰值可独立成立，其余保持证据不足并进入待复核。
+- **视频/GIF 覆盖统计**：新增 `FrameCoverage`（计划/解码/跳过/评分/缺失/场景覆盖）；任一基础帧或补充帧评分缺失、场景帧未覆盖、正帧未确认都会待复核，不再用“任一帧成功”代表整段有效。
+- **旧 R18 黏性修复**：证据不足时保留旧展示值但写入 `ratingReview + ratingStale`（界面显示“待复核 · 上次结果”）；可靠新结论才覆盖。设置页新增“重置自动分级”（保留手动分级、标签、屏蔽词、收藏、相册）。
+- **原始证据与派生 explicit 分离**：新增 `RatingEvidence` / `RatingDecision` / `R18TagEvidence` 候选分层；评分轨迹扩展 traceId、帧时间、crop、阈值、策略版本、原始模型输出、标签证据与覆盖。
+- **低风险提速**：打标链路跳过未被消费的 PP-OCR rec；暂停无消费者的 Fortuna 侧挂热路径（资产保留）；复用 `VisualExperts` 预处理位图；视频评分专用邻帧/补充帧跳过主模型与向量计算（专项头启用时保留完整路径）。
+- **界面文案**：视频抽帧改为 1 fps 固定说明；移除旧的 5–8/12 帧开关；高档位模型名改为 Arcana-Matto + WD。
+- **未包含**：M0–M4 离线对比与按域校准器、标签直接翻转规则、视频两段式/场景聚合重构（需要人工标注集与真机数据验证）。
+
+## hotfix.15
+
+排序、重打标、标签类别/物种守卫、视频抽帧与可观测性修复（不更换模型权重）：
+
+- **主页排序（ranked 路径）**：单标签 / 搜索仍保留概念扩展与人工标签加权，但用户显式选择 时间 / 名称 / 最近打标 时，在各相关度层级内按同一筛选的 SQL 排序序列展示；语义分页改为按游标定位，不再假设全局相关度顺序。
+- **重新自动打标全部**：默认模式不变（成功后才替换自动标签，保留人工/屏蔽词/手动分级）；新增显式「清空后重打」模式（默认关闭 + 二次强确认），先在同一事务清空自动标签、自动分级、自动 `media_concept` 与稀疏标签头，保留向量与视频检查点；可选同时删除手动标签/屏蔽词/手动分级（默认不勾选）。概览在重打标期间显示「重新打标中 x/N」，并新增独立的「标签关联」总数。
+- **老标签一次性对账**：启动时扫描 `tagsJson` 与 `media_tag` 差异，把仅存在于 `tagsJson` 的标签显式落为 `manual`（只执行一次）；此后 `applyAutomaticTags` 以 `media_tag.source` 为唯一人工标签依据，运行时不一致会记录日志并按不丢标签补齐。
+- **e621 标签类别 0/3/4/5**：`TagCategory` 运行时派生（general 8677 / copyright 48 / character 2828 / species 1086），101 条复合物种词条（计数/性别/部位/动作）归回通用类；标签芯片配色优先读取数值类别并保留旧后缀回退。
+- **主体一致性守卫**：新增 `SubjectResolver`，每个角色最多保留一个具体物种族（同族只留最高分，solo≤1 / duo≤2 / trio≤3 / 未知多人≤2），并修复无人数/性别标签时早退绕过约束的问题。
+- **视频 / 动图 1 fps 抽帧**：新增 `VideoSampling`（1 fps，极短保底 3 帧、长视频封顶 240 帧），视频/GIF/诊断预览统一走新采样；长视频场景探针封顶 120；视频检查点 planId 升为 `routed-14`（旧检查点自动失效重算）。
+- **可观测与资产**：设置 → 诊断日志新增本机 R18 评分轨迹（结构化 JSONL，可开关/导出/清空，不记录文件名/路径/像素）；模型缺失/降级原因（专家失败、Viddexa→Marqo 降级、专项分类头未提供、OCR 资源缺失）写入诊断；`specialist_v1.json` 明确标注未启用并记日志；补齐打标用 PP-OCRv4 资产（det/rec/keys，SHA-256 与代码常量一致）。
+
+## hotfix.14
+
+打标准确性修复（只改流程与规则，不更换模型权重）：
+
+- **兽人细节增强（e621/JTP 头）默认关闭**：实测该头对纯色/噪声空图也输出 `male`/`female`/`anthro`/`mammal`/`text` 等高分，普通插画库开启会带来大量 `性别不明确`、`e621_*` 误标。设置项改为 opt-in（并换用新偏好键 `enable_furry_jtp_v2`，升级后一律回到关闭），仅兽人图库建议手动开启。
+- **JTP 证据门控**：即使手动开启，物种/性别/人数/毛皮等身份类标签必须由 WD/Matto 证据支持或已确认兽人主体；动作/癖好类细节标签保持原行为。
+- **兽人确认需解剖证据**：`furry` 分 ≥0.50 且 `snout/pawpads/body_fur/claws` 至少一项 ≥0.35 才算确认兽人；仅 `animal_ears`/`tail`（兽耳娘）不再确认。`jtp anthro+species` 不再能单独确认。
+- **人数标签互斥**：同一性别只保留一个人数标签（`2boys` 与 `multiple_boys`/`6+boys` 不再同时出现）；`multiple` 场景下较弱的性别（<0.50 或不足较强侧的 65%）会被丢弃，不再男女同时出现。
+- **长条图局部面板不再写回主体证据**：长图 panel 的 WD 原始分不再合并进 `furry`/性别/人数/物种列（原逻辑会把 0.98 的 panel WD 分以 ×0.94 写入全图，造成长图误判兽人）。
+- **单 panel 翻盘加严**：`withPanels` 单个局部 ≥0.95（原 0.90）才可改写全图分级，与视频单峰确认口径一致。
+- 单元测试 508 例全部通过；用同一目录 200 张图离线复刻复验：`性别不明确` 87.5%→0、`e621_*` 清零、平均标签数 38.5→约 20、人数冲突与男女共存显著下降。
+
+## hotfix.11
+
+正式打标组合 Safety S 与 DeepGHS Anime Rating，沿用手动分级。旧图需重新打标。明确的标签须有对应标签证据，自由描述才会补充向量匹配。套图页统一展示可操作分组，忽略和批量建夹共享结果，独立长图不成组。详见 [安装与验收](../../06-安装包/ArcanaTag-hotfix.11-安装与验收.md)。
+
+## hotfix.10
+
+本版只构建完整离线包。OwenElliott Safety S 负责全年龄和 R18 二分。旧库需重新打标才会更新自动分级，修复搜索索引不改原有分级。搜索合并为一组结果，父词包含已配置的子词。详见 [安装与验收](../../06-安装包/ArcanaTag-hotfix.10-安装与验收.md)。
 
 ## v1.0.0 正式版更新重点
 

@@ -107,7 +107,6 @@ import com.pictag.app.ui.theme.PicTagTokens
 import com.pictag.app.ui.theme.PicTagType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -116,8 +115,24 @@ internal val VideoSpeeds = listOf(0.25f, 0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f, 3f)
 internal const val VIDEO_CHROME_HIDE_MS = 3_000L
 internal const val VIDEO_SEEK_STEP_MS = 10_000
 
+/** A reported terminal error can switch the engine only before its first frame. */
+internal fun canUseSystemVideoFallback(hasRendered: Boolean, surfaceIsCurrent: Boolean): Boolean =
+    !hasRendered && surfaceIsCurrent
+
 internal fun formatSpeed(speed: Float): String =
     if (speed % 1f == 0f) "%.1f×".format(speed) else "${speed}×"
+
+internal fun videoErrorMessage(what: Int, extra: Int): String {
+    val reason = when {
+        what == MediaPlayer.MEDIA_ERROR_SERVER_DIED -> "系统播放服务已停止"
+        extra == MediaPlayer.MEDIA_ERROR_IO -> "视频数据读取失败"
+        extra == MediaPlayer.MEDIA_ERROR_TIMED_OUT -> "读取视频超时"
+        extra == MediaPlayer.MEDIA_ERROR_MALFORMED -> "无法解析视频容器或数据"
+        extra == MediaPlayer.MEDIA_ERROR_UNSUPPORTED -> "系统播放器不支持此视频格式"
+        else -> "系统播放器无法播放此视频"
+    }
+    return "$reason（$what / $extra）"
+}
 
 private tailrec fun Context.findPlayerHostActivity(): Activity? = when (this) {
     is Activity -> this
@@ -126,7 +141,7 @@ private tailrec fun Context.findPlayerHostActivity(): Activity? = when (this) {
 }
 
 /**
- * Full-bleed pro streaming video player backed by `TextureView` + `MediaPlayer`.
+ * Full-bleed pro streaming video player using Media3 with the system player as a first-frame fallback.
  * Features:
  * - Streaming `PTG3` random-access playback via `MediaDataSource` (zero decrypt temp wait).
  * - `SEEK_CLOSEST` frame-accurate A-B loop repeat (`loopA`..`loopB`).
@@ -139,6 +154,9 @@ private tailrec fun Context.findPlayerHostActivity(): Activity? = when (this) {
 @Composable
 internal fun VideoPlayer(
     source: PlaybackVideoSource,
+    onCompatibilityNeeded: () -> Unit,
+    preferMedia3: Boolean = true,
+    onShortCompatRequested: (() -> Unit)? = null,
     preview: Bitmap?,
     chromeVisible: Boolean,
     onChromeVisibleChange: (Boolean) -> Unit,
@@ -153,6 +171,11 @@ internal fun VideoPlayer(
     val viewRef = remember { arrayOfNulls<TextureView>(1) }
     val surfaceRef = remember { arrayOfNulls<Surface>(1) }
     val playerRef = remember { arrayOfNulls<MediaPlayer>(1) }
+    val media3Ref = remember { arrayOfNulls<Media3VideoEngine>(1) }
+    val generation = remember { longArrayOf(0L) }
+    var awaitingFrame by remember(source) { mutableStateOf<Long?>(null) }
+    val usingSystemPlayer = remember(source, preferMedia3) { booleanArrayOf(!preferMedia3) }
+    val hasRendered = remember(source) { booleanArrayOf(false) }
     val dataSourceRef = remember { arrayOfNulls<MediaDataSource>(1) }
     val currentChromeVisible by rememberUpdatedState(chromeVisible)
     val currentOnChromeChange by rememberUpdatedState(onChromeVisibleChange)
@@ -164,10 +187,14 @@ internal fun VideoPlayer(
     var prepared by remember { mutableStateOf(false) }
     var firstFrame by remember { mutableStateOf(false) }
     var buffering by remember { mutableStateOf(false) }
-    var failed by remember { mutableStateOf(false) }
+    var failureMessage by remember { mutableStateOf<String?>(null) }
+    val failed = failureMessage != null
+    var showShortCompat by remember(source) { mutableStateOf(false) }
     var completed by remember { mutableStateOf(false) }
     var videoAspect by remember { mutableStateOf<Float?>(null) }
     var speed by remember { mutableStateOf(1f) }
+    // New players already start at 1x. Don't enter the optional playback-rate path at startup.
+    var appliedSpeed by remember { mutableStateOf(1f) }
     val playerContext = LocalContext.current
     val hostActivity = remember(playerContext) { playerContext.findPlayerHostActivity() }
     val audioManager = remember(playerContext) {
@@ -211,98 +238,219 @@ internal fun VideoPlayer(
     val scrubRetriever = scrubHandle?.first
     var scrubBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
-    LaunchedEffect(source) {
-        var opened: Pair<MediaMetadataRetriever, MediaDataSource?>? = null
-        var handedOff = false
-        try {
-            opened = withContext(Dispatchers.IO) {
-                val r = MediaMetadataRetriever()
-                var ds: MediaDataSource? = null
-                val ok = runCatching {
-                    when (source) {
-                        is PlaybackVideoSource.StreamingPtG3 -> {
-                            ds = source.crypto.openMediaDataSource(source.file)
-                            r.setDataSource(ds)
-                            true
-                        }
-                        is PlaybackVideoSource.ExternalUri -> {
-                            r.setDataSource(playerContext, source.uri)
-                            true
-                        }
-                        is PlaybackVideoSource.TempFile -> {
-                            r.setDataSource(source.file.absolutePath)
-                            true
-                        }
-                    }
-                }.getOrDefault(false)
-                if (ok && coroutineContext.isActive) {
-                    r to ds
-                } else {
-                    runCatching { r.release() }
-                    runCatching { ds?.close() }
-                    null
-                }
-            }
-            if (opened != null && isActive) {
-                val prev = scrubHandle
-                scrubHandle = opened
-                handedOff = true
-                if (prev != null && prev !== opened) {
-                    runCatching { prev.first.release() }
-                    runCatching { prev.second?.close() }
-                }
-            }
-        } finally {
-            if (!handedOff) {
-                runCatching { opened?.first?.release() }
-                runCatching { opened?.second?.close() }
-            }
-        }
+    // Don't start a second media pipeline while the main decoder is starting.
+    var seekPreviewRequested by remember(source) { mutableStateOf(false) }
+    LaunchedEffect(dragPosition) {
+        if (dragPosition != null) seekPreviewRequested = true
     }
-    DisposableEffect(scrubHandle) {
-        val activeHandle = scrubHandle
-        onDispose {
-            runCatching { activeHandle?.first?.release() }
-            runCatching { activeHandle?.second?.close() }
+    LaunchedEffect(source, prepared, seekPreviewRequested) {
+        if (!prepared || !seekPreviewRequested) return@LaunchedEffect
+        var retriever: MediaMetadataRetriever? = null
+        var stream: MediaDataSource? = null
+        try {
+            val handle = withContext(Dispatchers.IO) {
+                val reader = MediaMetadataRetriever()
+                retriever = reader
+                when (source) {
+                    is PlaybackVideoSource.StreamingPtG3 -> {
+                        val data = source.crypto.openMediaDataSource(source.file)
+                        stream = data
+                        reader.setDataSource(data)
+                    }
+                    is PlaybackVideoSource.ExternalUri -> reader.setDataSource(playerContext, source.uri)
+                    is PlaybackVideoSource.TempFile -> reader.setDataSource(source.descriptor, 0L, source.length)
+                }
+                reader to stream
+            }
+            scrubHandle = handle
+            kotlinx.coroutines.awaitCancellation()
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // The system may support playback without supporting frame extraction.
+        } finally {
+            if (scrubHandle?.first === retriever) scrubHandle = null
+            runCatching { retriever?.release() }
+            runCatching { stream?.close() }
         }
     }
 
     fun player(): MediaPlayer? = playerRef[0]
 
+    fun currentPlaybackPosition(): Int =
+        runCatching { media3Ref[0]?.currentPositionMs ?: player()?.currentPosition ?: positionMs }
+            .getOrDefault(positionMs)
+
+    fun currentPlaybackDuration(): Int =
+        runCatching { media3Ref[0]?.durationMs ?: player()?.duration ?: 0 }.getOrDefault(0)
+
+    fun hasPlayer(): Boolean = media3Ref[0] != null || player() != null
+
     fun releasePlayer() {
-        playerRef[0]?.let { p ->
-            runCatching { p.stop() }
+        generation[0]++
+        awaitingFrame = null
+        val previousMedia3 = media3Ref[0]
+        media3Ref[0] = null
+        runCatching { previousMedia3?.close() }
+        val old = playerRef[0]
+        playerRef[0] = null
+        prepared = false
+        isPlaying = false
+        old?.let { p ->
+            runCatching { p.setOnErrorListener(null) }
+            runCatching { p.setOnPreparedListener(null) }
+            runCatching { p.setOnInfoListener(null) }
+            runCatching { p.setOnCompletionListener(null) }
             runCatching { p.setSurface(null) }
             runCatching { p.reset() }
             runCatching { p.release() }
         }
-        playerRef[0] = null
         runCatching { dataSourceRef[0]?.close() }
         dataSourceRef[0] = null
     }
 
     fun applyVolume() {
         val v = if (muted) 0f else 1f
-        player()?.let { runCatching { it.setVolume(v, v) } }
+        val modern = media3Ref[0]
+        if (modern != null) runCatching { modern.setVolume(v) }
+        else player()?.let { runCatching { it.setVolume(v, v) } }
     }
 
     fun applySpeed() {
-        val p = player() ?: return
-        if (!prepared || !p.isPlaying) return
-        runCatching { p.playbackParams = p.playbackParams.setSpeed(speed) }
+        if (!prepared || !isPlaying || appliedSpeed == speed || !hasPlayer()) return
+        val modern = media3Ref[0]
+        runCatching {
+            if (modern != null) modern.setSpeed(speed)
+            else player()?.let { it.playbackParams = it.playbackParams.setSpeed(speed) }
+        }.onSuccess { appliedSpeed = speed }
     }
 
-    fun startPlayerWithSurface(surface: Surface) {
+    fun updateDuration(value: Int) {
+        durationMs = value
+    }
+
+    fun updateBuffering(value: Boolean) {
+        buffering = value
+    }
+
+    fun playbackFailed(message: String) {
         releasePlayer()
-        prepared = false
-        failed = false
         buffering = false
-        val mp = MediaPlayer()
+        if (source is PlaybackVideoSource.StreamingPtG3 && !firstFrame) {
+            onCompatibilityNeeded()
+        } else {
+            failureMessage = message
+        }
+    }
+
+    fun startPlayerWithSurface(surface: Surface, useSystemPlayer: Boolean = usingSystemPlayer[0]) {
+        if (!surface.isValid) return
+        releasePlayer()
+        usingSystemPlayer[0] = useSystemPlayer
+        failureMessage = null
+        firstFrame = false
+        appliedSpeed = 1f
+        completed = false
+        buffering = false
+        if (!useSystemPlayer) {
+            val expectedGeneration = generation[0]
+            awaitingFrame = expectedGeneration
+            fun handleMedia3Failure(message: String) {
+                if (expectedGeneration != generation[0]) return
+                if (canUseSystemVideoFallback(
+                        hasRendered = hasRendered[0],
+                        surfaceIsCurrent = surfaceRef[0] === surface && surface.isValid,
+                    )
+                ) {
+                    startPlayerWithSurface(surface, useSystemPlayer = true)
+                } else {
+                    releasePlayer()
+                    buffering = false
+                    failureMessage = message
+                }
+            }
+            try {
+                val modern = Media3VideoEngine(
+                    playerContext, source, surface,
+                    object : Media3VideoEngine.Listener {
+                        override fun onReady(durationMs: Int, width: Int, height: Int) {
+                            if (generation[0] != expectedGeneration) return
+                            val engine = media3Ref[0] ?: return
+                            prepared = true
+                            buffering = false
+                            if (width > 0 && height > 0) videoAspect = width.toFloat() / height
+                            val total = durationMs.coerceAtLeast(0)
+                            updateDuration(total)
+                            val resume = resumePositionMs.coerceAtLeast(0)
+                            positionMs = if (total > 0) resume.coerceAtMost(total) else resume
+                            runCatching {
+                                engine.setLooping(looping)
+                                applyVolume()
+                                if (positionMs > 0) engine.seekTo(positionMs, exact = true)
+                                if (autoPlayOnPrepare) {
+                                    engine.start()
+                                    isPlaying = true
+                                    applySpeed()
+                                } else isPlaying = false
+                            }.onFailure { handleMedia3Failure("Media3 无法启动视频播放") }
+                        }
+
+                        override fun onBuffering(buffering: Boolean) {
+                            if (generation[0] == expectedGeneration) updateBuffering(buffering)
+                        }
+
+                        override fun onPlaybackIntent(play: Boolean) {
+                            if (generation[0] != expectedGeneration) return
+                            isPlaying = play
+                            if (!play) autoPlayOnPrepare = false
+                        }
+
+                        override fun onFirstFrame() {
+                            if (generation[0] == expectedGeneration) {
+                                firstFrame = true
+                                hasRendered[0] = true
+                            }
+                        }
+
+                        override fun onVideoSizeChanged(width: Int, height: Int) {
+                            if (generation[0] == expectedGeneration && width > 0 && height > 0) {
+                                videoAspect = width.toFloat() / height
+                            }
+                        }
+
+                        override fun onCompleted() {
+                            if (generation[0] != expectedGeneration) return
+                            if (!hasRendered[0]) {
+                                handleMedia3Failure("Media3 未能显示视频画面")
+                                return
+                            }
+                            isPlaying = false
+                            completed = true
+                            positionMs = currentPlaybackDuration().coerceAtLeast(0)
+                        }
+
+                        override fun onError(message: String) = handleMedia3Failure(message)
+                    },
+                )
+                media3Ref[0] = modern
+                modern.setLooping(looping)
+                modern.setVolume(if (muted) 0f else 1f)
+                modern.prepare()
+            } catch (_: Exception) {
+                handleMedia3Failure("Media3 无法打开视频")
+            }
+            return
+        }
+        val mp = try {
+            MediaPlayer()
+        } catch (_: Exception) {
+            failureMessage = "系统播放器初始化失败"
+            return
+        }
         playerRef[0] = mp
-        mp.setSurface(surface)
         mp.setOnPreparedListener { readyMp ->
+            if (readyMp !== player()) return@setOnPreparedListener
             prepared = true
-            failed = false
             buffering = false
             durationMs = readyMp.duration.coerceAtLeast(0)
             if (readyMp.videoWidth > 0 && readyMp.videoHeight > 0) {
@@ -323,15 +471,15 @@ internal fun VideoPlayer(
                     readyMp.start()
                     isPlaying = true
                     applySpeed()
-                }
+                }.onFailure { playbackFailed("无法启动视频播放") }
             } else {
                 isPlaying = false
             }
         }
         mp.setOnInfoListener { readyMp, what, _ ->
+            if (readyMp !== player()) return@setOnInfoListener false
             when (what) {
                 MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> {
-                    firstFrame = true
                     if (readyMp.videoWidth > 0 && readyMp.videoHeight > 0) {
                         videoAspect = readyMp.videoWidth.toFloat() / readyMp.videoHeight
                     }
@@ -342,17 +490,17 @@ internal fun VideoPlayer(
             false
         }
         mp.setOnCompletionListener {
+            if (it !== player()) return@setOnCompletionListener
             isPlaying = false
             completed = true
             positionMs = durationMs.coerceAtLeast(0)
         }
-        mp.setOnErrorListener { _, _, _ ->
-            isPlaying = false
-            failed = true
-            buffering = false
+        mp.setOnErrorListener { current, what, extra ->
+            if (current === player()) playbackFailed(videoErrorMessage(what, extra))
             true
         }
         try {
+            mp.setSurface(surface)
             when (source) {
                 is PlaybackVideoSource.StreamingPtG3 -> {
                     val ds = source.crypto.openMediaDataSource(source.file)
@@ -375,48 +523,90 @@ internal fun VideoPlayer(
                     }
                 }
                 is PlaybackVideoSource.TempFile -> {
-                    mp.setDataSource(source.file.absolutePath)
+                    mp.setDataSource(source.descriptor, 0L, source.length)
                 }
             }
             mp.prepareAsync()
         } catch (_: Exception) {
-            releasePlayer()
-            isPlaying = false
-            failed = true
-            buffering = false
+            playbackFailed("无法打开视频数据源")
+        }
+    }
+
+    // One fallback per live surface, only while waiting for the very first visible frame.
+    LaunchedEffect(source, awaitingFrame, firstFrame, failed, autoPlayOnPrepare) {
+        val token = awaitingFrame ?: return@LaunchedEffect
+        if (firstFrame || failed || !autoPlayOnPrepare) return@LaunchedEffect
+        delay(12_000L)
+        val surface = surfaceRef[0] ?: return@LaunchedEffect
+        if (token == generation[0] && media3Ref[0] != null && !usingSystemPlayer[0] &&
+            (!prepared || isPlaying) && canUseSystemVideoFallback(hasRendered[0], surface.isValid) &&
+            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        ) {
+            if (prepared) resumePositionMs = maxOf(resumePositionMs, currentPlaybackPosition())
+            startPlayerWithSurface(surface, useSystemPlayer = true)
+        }
+    }
+
+    // A prepared player can still stall before the first visible frame.
+    // Offer manual recovery in either case, without interrupting the original player.
+    LaunchedEffect(source, firstFrame, failed, onShortCompatRequested != null) {
+        showShortCompat = false
+        if (!firstFrame && !failed && onShortCompatRequested != null) {
+            delay(3_000L)
+            if (!firstFrame && !failed) showShortCompat = true
         }
     }
 
     fun knownDuration(): Int =
         durationMs.takeIf { it > 0 }
-            ?: runCatching { player()?.duration ?: 0 }.getOrDefault(0).coerceAtLeast(0)
+            ?: currentPlaybackDuration().coerceAtLeast(0)
+
+    fun seekPlayerTo(target: Int, exact: Boolean) {
+        val modern = media3Ref[0]
+        if (modern != null) runCatching { modern.seekTo(target, exact) }
+        else {
+            val p = player() ?: return
+            val mode = if (exact) MediaPlayer.SEEK_CLOSEST else MediaPlayer.SEEK_CLOSEST_SYNC
+            val ok = runCatching { p.seekTo(target.toLong(), mode) }.isSuccess
+            if (!ok) runCatching { p.seekTo(target) }
+        }
+    }
 
     fun seekTo(target: Int, exact: Boolean = true) {
-        val p = player() ?: return
-        if (!prepared) return
+        if (!prepared || !hasPlayer()) return
         val max = knownDuration()
         val clamped = if (max > 0) target.coerceIn(0, max) else target.coerceAtLeast(0)
-        val mode = if (exact) MediaPlayer.SEEK_CLOSEST else MediaPlayer.SEEK_CLOSEST_SYNC
-        val ok = runCatching { p.seekTo(clamped.toLong(), mode) }.isSuccess
-        if (!ok) runCatching { p.seekTo(clamped) }
+        seekPlayerTo(clamped, exact)
         positionMs = clamped
         if (completed && (max == 0 || clamped < max)) completed = false
     }
 
     fun play() {
-        val p = player() ?: return
-        if (failed || !prepared) return
+        if (failed || !prepared || !hasPlayer()) return
         if (completed) {
             seekTo(0)
             completed = false
         }
-        runCatching { p.start() }
+        val modern = media3Ref[0]
+        runCatching { if (modern != null) modern.start() else player()?.start() }.onFailure {
+            if (modern == null) playbackFailed("无法继续播放视频")
+            else {
+                releasePlayer()
+                buffering = false
+                failureMessage = "Media3 无法继续播放视频"
+            }
+            return
+        }
         isPlaying = true
         applySpeed()
     }
 
     fun pause() {
-        player()?.let { if (prepared && it.isPlaying) runCatching { it.pause() } }
+        if (prepared) {
+            val modern = media3Ref[0]
+            if (modern != null) runCatching { modern.pause() }
+            else player()?.let { if (it.isPlaying) runCatching { it.pause() } }
+        }
         isPlaying = false
     }
 
@@ -426,10 +616,9 @@ internal fun VideoPlayer(
     }
 
     fun seekBy(deltaMs: Int) {
-        val p = player() ?: return
-        if (!prepared) return
-        val current = runCatching { p.currentPosition }.getOrDefault(positionMs)
-        seekTo(current + deltaMs, exact = true)
+        if (!prepared || !hasPlayer()) return
+        val current = currentPlaybackPosition()
+        seekTo((current.toLong() + deltaMs).coerceIn(0, Int.MAX_VALUE.toLong()).toInt(), exact = true)
         interaction++
     }
 
@@ -445,10 +634,11 @@ internal fun VideoPlayer(
 
     fun retry() {
         firstFrame = false
+        hasRendered[0] = false
         autoPlayOnPrepare = true
         val surface = surfaceRef[0]
         if (surface != null && surface.isValid) {
-            startPlayerWithSurface(surface)
+            startPlayerWithSurface(surface, useSystemPlayer = !preferMedia3)
         }
     }
 
@@ -460,16 +650,14 @@ internal fun VideoPlayer(
             surfaceRef[0] = null
             viewRef[0] = null
             scrubBitmap = null
-            source.close()
         }
     }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
-                val p = player()
-                if (p != null && prepared) {
-                    resumePositionMs = runCatching { p.currentPosition }.getOrDefault(positionMs).coerceAtLeast(0)
-                    if (p.isPlaying) runCatching { p.pause() }
+                if (hasPlayer() && prepared) {
+                    resumePositionMs = currentPlaybackPosition().coerceAtLeast(0)
+                    pause()
                 }
                 autoPlayOnPrepare = false
                 isPlaying = false
@@ -481,9 +669,8 @@ internal fun VideoPlayer(
     val hasAbLoop = loopA != null && loopB != null && loopB!! > loopA!!
     LaunchedEffect(isPlaying, prepared, hasAbLoop, loopA, loopB) {
         while (isPlaying && prepared) {
-            val p = player()
-            if (p != null && dragPosition == null) {
-                val cur = runCatching { p.currentPosition }.getOrDefault(positionMs)
+            if (hasPlayer() && dragPosition == null) {
+                val cur = currentPlaybackPosition()
                 positionMs = cur
                 val a = loopA
                 val b = loopB
@@ -491,7 +678,7 @@ internal fun VideoPlayer(
                     seekTo(a, exact = true)
                 }
                 if (durationMs <= 0) {
-                    durationMs = runCatching { p.duration }.getOrDefault(0).coerceAtLeast(0)
+                    durationMs = currentPlaybackDuration().coerceAtLeast(0)
                 }
             }
             delay(if (hasAbLoop) 80L else 220L)
@@ -505,7 +692,7 @@ internal fun VideoPlayer(
         }
         delay(95)
         if (prepared) {
-            player()?.let { runCatching { it.seekTo(target.toLong(), MediaPlayer.SEEK_CLOSEST_SYNC) } }
+            seekPlayerTo(target, exact = false)
         }
         val r = scrubRetriever
         if (r != null) {
@@ -590,13 +777,23 @@ internal fun VideoPlayer(
                             ) = Unit
 
                             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                if (prepared) {
+                                    resumePositionMs = currentPlaybackPosition()
+                                    autoPlayOnPrepare = isPlaying
+                                }
                                 releasePlayer()
                                 runCatching { surfaceRef[0]?.release() }
                                 surfaceRef[0] = null
                                 return true
                             }
 
-                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                                // Wait for a buffer actually delivered to the view, not just onPrepared.
+                                if (prepared && !firstFrame) {
+                                    firstFrame = true
+                                    hasRendered[0] = true
+                                }
+                            }
                         }
                         viewRef[0] = this
                     }
@@ -786,9 +983,16 @@ internal fun VideoPlayer(
 
         when {
             failed -> ViewerErrorMessage(
-                text = "无法播放这个视频，手机暂不支持该编码格式",
+                text = failureMessage.orEmpty(),
                 onRetry = ::retry,
+                onCompatibility = onShortCompatRequested?.takeUnless { firstFrame },
             )
+            showShortCompat && !firstFrame -> Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                CircularProgressIndicator(color = accent, strokeWidth = 3.dp, modifier = Modifier.size(40.dp))
+                TextButton(onClick = { onShortCompatRequested?.invoke() }) { Text("尝试短片兼容播放") }
+            }
             !prepared || buffering -> CircularProgressIndicator(
                 color = accent,
                 strokeWidth = 3.dp,
@@ -887,7 +1091,7 @@ internal fun VideoPlayer(
                 ) {
                     Surface(
                         onClick = {
-                            val cur = runCatching { player()?.currentPosition ?: positionMs }.getOrDefault(positionMs)
+                            val cur = currentPlaybackPosition()
                             if (loopA == null) {
                                 loopA = cur
                             } else {
@@ -909,7 +1113,7 @@ internal fun VideoPlayer(
                     }
                     Surface(
                         onClick = {
-                            val cur = runCatching { player()?.currentPosition ?: positionMs }.getOrDefault(positionMs)
+                            val cur = currentPlaybackPosition()
                             val a = loopA
                             if (a == null) {
                                 loopA = (cur - 3_000).coerceAtLeast(0)
@@ -957,7 +1161,7 @@ internal fun VideoPlayer(
                             onClick = {
                                 val bmp = viewRef[0]?.bitmap
                                 if (bmp != null) {
-                                    val pos = runCatching { player()?.currentPosition ?: positionMs }.getOrDefault(positionMs)
+                                    val pos = currentPlaybackPosition()
                                     onCaptureFrame(bmp, pos.toLong())
                                 }
                                 interaction++
@@ -1123,7 +1327,9 @@ internal fun VideoPlayer(
                                 text = { Text(if (looping) "循环播放 · 开" else "循环播放 · 关") },
                                 onClick = {
                                     looping = !looping
-                                    player()?.let { runCatching { it.isLooping = looping } }
+                                    val modern = media3Ref[0]
+                                    if (modern != null) runCatching { modern.setLooping(looping) }
+                                    else player()?.let { runCatching { it.isLooping = looping } }
                                     speedMenuOpen = false
                                     interaction++
                                 },
@@ -1188,7 +1394,7 @@ internal fun ViewerPill(
 }
 
 @Composable
-internal fun ViewerErrorMessage(text: String, onRetry: () -> Unit) {
+internal fun ViewerErrorMessage(text: String, onRetry: () -> Unit, onCompatibility: (() -> Unit)? = null) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier.padding(horizontal = 32.dp),
@@ -1207,6 +1413,9 @@ internal fun ViewerErrorMessage(text: String, onRetry: () -> Unit) {
         )
         TextButton(onClick = onRetry, modifier = Modifier.padding(top = 4.dp)) {
             Text("重试", color = MaterialTheme.colorScheme.primary)
+        }
+        if (onCompatibility != null) {
+            TextButton(onClick = onCompatibility) { Text("尝试短片兼容播放") }
         }
     }
 }

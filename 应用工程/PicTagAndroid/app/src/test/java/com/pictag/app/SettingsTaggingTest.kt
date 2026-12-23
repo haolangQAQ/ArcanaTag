@@ -145,7 +145,18 @@ class SettingsTaggingTest {
     }
 
     @Test
-    fun customMaxTagsRoundTripsAndSubMbFormatBytesWorks() = runBlocking {
+    fun automaticLimitSurvivesSettingsReloadAndCanReturnToUnlimited() = runBlocking {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val repo = SettingsRepository(context)
+        for (limit in listOf(1, 18, 34, 0)) {
+            repo.setTaggingDefaults(TaggingOptions(automaticTagLimit = limit))
+            val restored = SettingsRepository(context).settings.first().toTaggingOptions()
+            assertEquals(limit, restored.automaticTagLimit)
+        }
+    }
+
+    @Test
+    fun legacyCountDoesNotOverrideTheExplicitLimit() = runBlocking {
         val context: Context = ApplicationProvider.getApplicationContext()
         val repo = SettingsRepository(context)
         repo.setTaggingDefaults(
@@ -156,8 +167,7 @@ class SettingsTaggingTest {
         )
         val roundTripped = repo.settings.first().toTaggingOptions()
         assertEquals(TaggingSensitivity.STRICT, roundTripped.sensitivity)
-        assertEquals(9, roundTripped.maxTags)
-        assertEquals(9, roundTripped.clampedMaxTags)
+        assertEquals(TaggingSensitivity.STRICT.maxTags, roundTripped.maxTags)
         assertEquals(1, TaggingOptions(maxTags = 0).clampedMaxTags)
         assertEquals(34, TaggingOptions(maxTags = 99).clampedMaxTags)
 

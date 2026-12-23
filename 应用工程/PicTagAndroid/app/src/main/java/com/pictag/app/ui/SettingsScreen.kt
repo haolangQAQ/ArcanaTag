@@ -42,6 +42,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -51,6 +53,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
@@ -72,6 +75,7 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -112,6 +116,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -142,6 +147,7 @@ import com.pictag.app.data.TaggingOptions
 import com.pictag.app.data.TaggingProfile
 import com.pictag.app.data.TaggingSensitivity
 import com.pictag.app.data.VaultStats
+import com.pictag.app.data.displayFraction
 import com.pictag.app.data.toTaggingOptions
 import com.pictag.app.ui.theme.LocalPicTagAccents
 import com.pictag.app.ui.theme.PicTagTokens
@@ -183,17 +189,19 @@ internal fun SettingsScreen(
     onClearPin: () -> Unit,
     onSetDecoyPin: (String) -> Unit,
     onClearDecoyPin: () -> Unit,
-    onTagPending: () -> Unit,
-    onRetryFailedTagging: () -> Unit,
+    onTagPending: (TaggingSensitivity) -> Unit,
+    onRetryFailedTagging: (TaggingSensitivity) -> Unit,
     taggingRunning: Boolean,
     taggingState: TransferUiState = TransferUiState(),
-    onTaggingDefaultsChange: (TaggingOptions) -> Unit,
+    onTaggingDefaultsChange: ((TaggingOptions) -> TaggingOptions) -> Unit,
     onSetTagThreshold: (String, Float?) -> Unit,
     onClearTagThresholds: () -> Unit,
     onDiagnose: () -> Unit,
     onClearDiagnostics: () -> Unit,
     diagnostics: String?,
-    onResetAndRetag: () -> Unit,
+    onResetAndRetag: (TaggingSensitivity, Boolean, Boolean) -> Unit,
+    onRepairSubjects: (TaggingSensitivity) -> Unit = {},
+    onResetAutoRating: () -> Unit = {},
     bottomNavSpace: Dp,
     isActivePage: Boolean = true,
     scrollToTopRequest: Int,
@@ -212,6 +220,7 @@ internal fun SettingsScreen(
     onArchiveLargePngs: () -> Unit = {},
     onLoadSlimPreview: (suspend () -> StorageSlimPreview)? = null,
     onBackfillMissingAiFeatures: () -> Unit = {},
+    missingSearchCount: Int? = null,
     onReplayOnboarding: () -> Unit = {},
     autoStackAlbumsInGallery: Boolean = true,
     gridQuickFavorite: Boolean = false,
@@ -221,6 +230,12 @@ internal fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val settingsRepo = remember(context) { SettingsRepository(context) }
+    val taggingDefaults = remember(settings) { settings.toTaggingOptions() }
+    var pendingDensity by remember(isDecoyMode) { mutableStateOf<TaggingSensitivity?>(null) }
+    val selectedDensity = pendingDensity ?: taggingDefaults.sensitivity
+    LaunchedEffect(taggingDefaults.sensitivity) {
+        if (pendingDensity == taggingDefaults.sensitivity) pendingDensity = null
+    }
     val audioPrefs = remember {
         context.getSharedPreferences("pictag_player", Context.MODE_PRIVATE)
     }
@@ -232,8 +247,15 @@ internal fun SettingsScreen(
     var showRemoveDialog by remember { mutableStateOf(false) }
     var showRemoveDecoyDialog by remember { mutableStateOf(false) }
     var showResetDialog by remember { mutableStateOf(false) }
+    var resetClearMode by remember { mutableStateOf(false) }
+    var resetClearManual by remember { mutableStateOf(false) }
+    // Step 2 of the strong confirmation lives inside the same AlertDialog (never stack two dialogs).
+    var resetConfirmStep by remember { mutableStateOf(false) }
+    var showRepairDialog by remember { mutableStateOf(false) }
+    var showResetAutoRatingDialog by remember { mutableStateOf(false) }
     var showLauncherDialog by remember { mutableStateOf(false) }
     var showThresholdManager by remember { mutableStateOf(false) }
+    var showLocalAliases by remember(isDecoyMode) { mutableStateOf(false) }
     var launcherKey by remember { mutableStateOf(LauncherIconManager.currentKey(context)) }
     var showCustomShortcutDialog by remember { mutableStateOf(false) }
     var customName by remember { mutableStateOf("") }
@@ -329,14 +351,7 @@ internal fun SettingsScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        AntigravityMasthead(
-            overline = "ARCANATAG",
-            title = "设置",
-            editorialSubtitle = "本地加密图库 · 离线智能整理",
-            badgeText = "v$APP_VERSION_LABEL",
-            activeParticles = isActivePage,
-            parallaxPxProvider = { smoothParallax.cumulativePixels },
-        )
+        CompactPageHeader(title = "设置", activeParticles = isActivePage)
         LazyColumn(
             state = settingsListState,
             contentPadding = PaddingValues(
@@ -351,10 +366,17 @@ internal fun SettingsScreen(
                 .widthIn(max = 840.dp)
                 .fillMaxWidth()
                 .weight(1f)
-                .nestedScroll(smoothParallax.connection),
+                .nestedScroll(smoothParallax.connection)
+                .testTag("settings-page"),
         ) {
             item(key = "overview") {
-                VaultOverview(vaultStats, isActivePage = isActivePage)
+                VaultOverview(
+                    stats = vaultStats,
+                    isActivePage = isActivePage,
+                    retagging = taggingState.running && taggingState.retagging,
+                    retagProcessed = taggingState.processed,
+                    retagTotal = taggingState.total,
+                )
             }
 
             item(key = "appearance_player") {
@@ -375,25 +397,25 @@ internal fun SettingsScreen(
                 ) {
                     SettingsSwitchRow(
                         title = "深色模式",
-                        subtitle = if (settings.darkTheme) "当前为深色界面" else "当前为浅色界面",
+                        subtitle = null,
                         checked = settings.darkTheme,
                         onCheckedChange = onDarkThemeChange,
                     )
                     SettingsSwitchRow(
                         title = "触控粒子动效",
-                        subtitle = "点击与滑屏时的光点反馈",
+                        subtitle = null,
                         checked = settings.touchParticlesEnabled,
                         onCheckedChange = onTouchParticlesChange,
                     )
                     SettingsSwitchRow(
-                        title = "相册图片在首页自动堆叠",
-                        subtitle = "开启后，已归入相册/文件夹的多图将在首页自动折叠为堆叠卡片，点击展开",
+                        title = "首页折叠相册",
+                        subtitle = "同一相册的图片合成一叠",
                         checked = autoStackAlbumsInGallery,
                         onCheckedChange = onAutoStackAlbumsInGalleryChange,
                     )
                     SettingsSwitchRow(
-                        title = "网格卡片显示快捷喜欢按钮",
-                        subtitle = "默认关闭以杜绝滑屏误触；开启后点右上角爱心即可收藏",
+                        title = "网格快捷收藏",
+                        subtitle = "在卡片上显示收藏按钮",
                         checked = gridQuickFavorite,
                         onCheckedChange = onGridQuickFavoriteChange,
                     )
@@ -427,7 +449,7 @@ internal fun SettingsScreen(
                 ) {
                     SettingsSwitchRow(
                         title = "防截屏与后台模糊",
-                        subtitle = "禁止截屏录屏，多任务切换隐藏画面",
+                        subtitle = "禁止截屏和录屏，隐藏后台预览",
                         checked = settings.flagSecure,
                         onCheckedChange = onFlagSecureChange,
                     )
@@ -482,7 +504,6 @@ internal fun SettingsScreen(
 
             if (!isDecoyMode) {
                 item(key = "auto_tagging") {
-                    val taggingDefaults = settings.toTaggingOptions()
                     val modeShort = when (taggingDefaults.mode) {
                         TaggingMode.FAST -> "快速"
                         TaggingMode.HIGH -> "精细"
@@ -494,20 +515,21 @@ internal fun SettingsScreen(
                         TaggingProfile.ANIME -> "二次元"
                     }
                     val activeTagging = taggingRunning || taggingState.running
-                    val pct = (taggingState.fraction * 100f).roundToInt().coerceIn(0, 100)
+                    val pct = taggingState.displayFraction?.let { (it * 100f).toInt() }
+                    val percentLabel = pct?.let { "$it%" } ?: "估算中"
                     val statusShort = when {
                         activeTagging && taggingState.paused && taggingState.failedCount > 0 ->
-                            "已暂停 $pct% · 失败${taggingState.failedCount}"
-                        activeTagging && taggingState.paused -> "已暂停 $pct%"
-                        activeTagging && taggingState.failedCount > 0 -> "打标中 $pct% · 失败${taggingState.failedCount}"
-                        activeTagging -> "打标中 $pct%"
+                            "已暂停 · 失败 ${taggingState.failedCount}"
+                        activeTagging && taggingState.paused -> "已暂停"
+                        activeTagging && taggingState.failedCount > 0 -> "打标中 · $percentLabel · 失败 ${taggingState.failedCount}"
+                        activeTagging -> "打标中 · $percentLabel"
                         vaultStats.pendingCount > 0 -> "待处理 ${vaultStats.pendingCount}"
                         else -> "已就绪"
                     }
                     CollapsibleSettingsCard(
                         icon = Icons.Default.AutoAwesome,
                         title = "AI 自动打标",
-                        summary = "$modeShort · $profileShort · $statusShort",
+                        summary = "$modeShort · $profileShort · ${selectedDensity.densityLabel()} · $statusShort",
                     ) {
                     // ── 性能分级：自动 / 低 / 中 / 高 ────────────────────────────
                     val activeTier = remember(settings.performanceTier) {
@@ -559,33 +581,29 @@ internal fun SettingsScreen(
                         }
                         PrismaticActionButton(
                             text = when {
-                                activeTagging && taggingState.paused -> "打标已暂停 ($pct%)$failSuffix"
+                                activeTagging && taggingState.paused -> "打标已暂停$failSuffix"
                                 activeTagging -> if (taggingState.total > 0) {
-                                    "正在打标 ${taggingState.processed}/${taggingState.total} ($pct%)$failSuffix"
+                                    "正在打标 ${taggingState.processed}/${taggingState.total} ($percentLabel)$failSuffix"
                                 } else {
                                     "正在加载模型与识别…$failSuffix"
                                 }
                                 vaultStats.pendingCount > 0 -> "开始打标（${vaultStats.pendingCount} 项待处理）"
                                 else -> "检查并打标未识别作品"
                             },
-                            onClick = onTagPending,
+                            onClick = { onTagPending(selectedDensity) },
                             enabled = !activeTagging,
                             activeOrbit = isActivePage,
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().testTag("start-settings-tagging"),
                         )
                         if (vaultStats.failedCount > 0) {
-                            TextButton(onClick = onRetryFailedTagging, enabled = !activeTagging) {
+                            TextButton(onClick = { onRetryFailedTagging(selectedDensity) }, enabled = !activeTagging) {
                                 Text("重试 ${vaultStats.failedCount} 项打标失败作品")
                             }
                         }
                         if (activeTagging) {
                             Spacer(Modifier.height(10.dp))
                             AntigravityProgressBar(
-                                progress = if (taggingState.phase == "prepare" || (taggingState.total <= 0 && taggingState.fraction <= 0f && !taggingState.paused)) {
-                                    null
-                                } else {
-                                    taggingState.fraction
-                                },
+                                progress = taggingState.displayFraction,
                                 paused = taggingState.paused,
                                 height = 8.dp,
                             )
@@ -632,13 +650,13 @@ internal fun SettingsScreen(
                                 Text(
                                     text = when {
                                         isXiaomiDevice && ignoringBatteryOpt ->
-                                            "HyperOS / MIUI 无限制防冻结设置（系统白名单已开，仍需手动放行省电策略）"
+                                            "已解除系统限制，仍需放行小米省电策略"
                                         isXiaomiDevice ->
-                                            "HyperOS / MIUI 无限制防冻结设置（当前受省电限制，切后台将被冻结）"
+                                            "受小米省电限制，切后台可能暂停"
                                         ignoringBatteryOpt ->
-                                            "后台打标权限：已开启无限制"
+                                            "允许后台打标"
                                         else ->
-                                            "后台打标权限：当前受省电限制（锁屏可能中断）"
+                                            "受省电限制，锁屏可能中断"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = when {
@@ -649,7 +667,7 @@ internal fun SettingsScreen(
                                 )
                                 if (isXiaomiDevice) {
                                     Text(
-                                        text = "请设置「省电策略 → 无限制」，并在最近任务界面下拉锁定 ArcanaTag 卡片。",
+                                        text = "选择「省电策略 → 无限制」，再锁定最近任务里的应用卡片。",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.padding(top = 2.dp),
@@ -661,9 +679,9 @@ internal fun SettingsScreen(
                             ) {
                                 Text(
                                     when {
-                                        isXiaomiDevice -> "去设无限制"
+                                        isXiaomiDevice -> "去设置"
                                         ignoringBatteryOpt -> "省电设置"
-                                        else -> "去设置无限制"
+                                        else -> "去设置"
                                     },
                                 )
                             }
@@ -681,14 +699,14 @@ internal fun SettingsScreen(
                                 TaggingMode.HIGH to "精细",
                             ),
                             selected = taggingDefaults.mode,
-                            onSelect = { onTaggingDefaultsChange(taggingDefaults.copy(mode = it)) },
+                            onSelect = { choice -> onTaggingDefaultsChange { it.copy(mode = choice) } },
                             modifier = Modifier.fillMaxWidth(),
                         )
                         SettingsHint(
                             when (taggingDefaults.mode) {
-                                TaggingMode.FAST -> "只看全图一次，最快最省电"
-                                TaggingMode.CASCADE -> "平时快速，长图或把握不足时补看细节"
-                                TaggingMode.HIGH -> "逐张放大局部识别，细节更准"
+                                TaggingMode.FAST -> "仅识别全图，速度最快"
+                                TaggingMode.CASCADE -> "长图或识别不确定时补看细节"
+                                TaggingMode.HIGH -> "多看局部，细节更准"
                             },
                         )
 
@@ -705,69 +723,57 @@ internal fun SettingsScreen(
                                 TaggingProfile.ANIME to "二次元",
                             ),
                             selected = taggingDefaults.profile,
-                            onSelect = { onTaggingDefaultsChange(taggingDefaults.copy(profile = it)) },
+                            onSelect = { choice -> onTaggingDefaultsChange { it.copy(profile = choice) } },
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        SettingsHint(
-                            when (taggingDefaults.profile) {
-                                TaggingProfile.AUTO -> "自动判断画风"
-                                TaggingProfile.FURRY -> "强化物种与毛色识别"
-                                TaggingProfile.ANIME -> "标准二次元词表"
+                        if (taggingDefaults.profile == TaggingProfile.FURRY) {
+                            SettingsHint("优先识别物种和毛色")
+                        }
+
+                        TagDensitySelector(
+                            selected = selectedDensity,
+                            onSelect = { choice ->
+                                if (choice != selectedDensity) {
+                                    pendingDensity = choice
+                                    onTaggingDefaultsChange { it.copy(sensitivity = choice) }
+                                }
                             },
                         )
 
-                        Text(
-                            "标签数量",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 12.dp, bottom = 6.dp),
-                        )
-                        AntigravitySegmentedTrack(
-                            options = listOf(
-                                TaggingSensitivity.STRICT to "精简",
-                                TaggingSensitivity.BALANCED to "均衡",
-                                TaggingSensitivity.RECALL to "丰富",
-                            ),
-                            selected = taggingDefaults.sensitivity,
-                            onSelect = {
-                                onTaggingDefaultsChange(
-                                    taggingDefaults.copy(
-                                        sensitivity = it,
-                                        maxTags = it.maxTags,
-                                    ),
-                                )
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
                         AnimatedTagCountSlider(
-                            value = taggingDefaults.clampedMaxTags,
-                            onValueChange = { count ->
-                                onTaggingDefaultsChange(taggingDefaults.copy(maxTags = count))
-                            },
-                            modifier = Modifier.padding(top = 10.dp, bottom = 4.dp),
+                            value = taggingDefaults.automaticTagLimit,
+                            onValueChange = { choice -> onTaggingDefaultsChange { it.copy(automaticTagLimit = choice) } },
+                            modifier = Modifier.padding(top = 10.dp),
                         )
-
                         SettingsSwitchRow(
                             title = "兽人细节增强",
-                            subtitle = "额外识别物种、毛色与局部特征",
+                            subtitle = "兽人图库专用（实验）；普通插画库建议保持关闭",
                             checked = taggingDefaults.enableFurryJtp,
-                            onCheckedChange = {
-                                onTaggingDefaultsChange(taggingDefaults.copy(enableFurryJtp = it))
+                            onCheckedChange = { choice ->
+                                onTaggingDefaultsChange { it.copy(enableFurryJtp = choice) }
                             },
                         )
                         SettingsSwitchRow(
                             title = "识别动漫角色名",
-                            subtitle = "关闭可防原创或兽设被误认",
+                            subtitle = "关闭可减少对原创角色的误认",
                             checked = taggingDefaults.includeCharacterTags,
-                            onCheckedChange = {
-                                onTaggingDefaultsChange(taggingDefaults.copy(includeCharacterTags = it))
+                            onCheckedChange = { choice ->
+                                onTaggingDefaultsChange { it.copy(includeCharacterTags = choice) }
                             },
                         )
 
                         ExpandableSection(
                             title = "高级与排错",
-                            subtitle = "单标签灵敏度、芯片加速、全库重打",
+                            subtitle = "阈值、加速、重打标签",
                         ) {
+                            if (!isDecoyMode && tagCatalog != null) {
+                                SettingsNavRow(
+                                    icon = Icons.Default.Tune,
+                                    title = "本地搜索别名",
+                                    subtitle = "添加、撤销或导出常用叫法",
+                                    onClick = { showLocalAliases = true },
+                                )
+                            }
                             SettingsNavRow(
                                 icon = Icons.Default.Tune,
                                 title = "单标签灵敏度",
@@ -777,6 +783,35 @@ internal fun SettingsScreen(
                                     "已微调 ${settings.tagThresholds.size} 个标签"
                                 },
                                 onClick = { showThresholdManager = true },
+                            )
+                            Text(
+                                "R18 判定灵敏度", style = MaterialTheme.typography.labelLarge,
+                                modifier = Modifier.padding(vertical = 6.dp),
+                            )
+                            AntigravitySegmentedTrack(
+                                options = listOf(0.65f to "减少误判", 0.50f to "均衡", 0.40f to "减少漏判"),
+                                selected = com.pictag.app.data.BinaryRating.threshold(settings.tagThresholds),
+                                onSelect = { threshold ->
+                                    onSetTagThreshold(com.pictag.app.data.BinaryRating.SETTING, threshold.takeUnless { it == 0.5f })
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Text(
+                                "按真人、插画、漫画和 3D 等画面类型分流复核，视频会检查相邻帧。旧作品需重新打标，手动分级会保留。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 6.dp),
+                            )
+                            OutlinedButton(
+                                onClick = { showResetAutoRatingDialog = true },
+                                enabled = !taggingRunning,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text("重置自动分级") }
+                            Text(
+                                "清除全库自动 R18 判定并恢复为全年龄；手动分级、标签、屏蔽词、收藏和相册不受影响。之后可重新打标生成新结果。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 4.dp, bottom = 6.dp),
                             )
                             Text(
                                 "芯片加速",
@@ -791,8 +826,8 @@ internal fun SettingsScreen(
                                     TaggingAcceleration.QNN to "骁龙加速",
                                 ),
                                 selected = taggingDefaults.acceleration,
-                                onSelect = {
-                                    onTaggingDefaultsChange(taggingDefaults.copy(acceleration = it))
+                                onSelect = { choice ->
+                                    onTaggingDefaultsChange { it.copy(acceleration = choice) }
                                 },
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -800,17 +835,31 @@ internal fun SettingsScreen(
                                 title = "多线程提速",
                                 subtitle = "多核并行处理（推荐开启）",
                                 checked = taggingDefaults.optimizeGraph,
-                                onCheckedChange = {
-                                    onTaggingDefaultsChange(taggingDefaults.copy(optimizeGraph = it))
+                                onCheckedChange = { choice ->
+                                    onTaggingDefaultsChange { it.copy(optimizeGraph = choice) }
                                 },
                             )
-                            SettingsSwitchRow(
-                                title = "视频精简抽帧",
-                                subtitle = "每视频抽 6 帧；关闭抽 12 帧",
-                                checked = taggingDefaults.videoKeyframes,
-                                onCheckedChange = {
-                                    onTaggingDefaultsChange(taggingDefaults.copy(videoKeyframes = it))
-                                },
+                            Text(
+                                "视频抽帧",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                            Text(
+                                "固定按每秒 1 帧采样：极短素材至少 3 帧，长视频最多 240 个基础帧；长视频还会按场景变化补充少量帧。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(bottom = 6.dp),
+                            )
+                            Text(
+                                when {
+                                    taggingRunning -> "任务进行中，完成后会更新索引状态"
+                                    missingSearchCount == null -> "空闲时会自动检查并补全已打标项目的搜图索引"
+                                    missingSearchCount == 0 -> "已打标项目的搜图索引已完整"
+                                    else -> "还有 $missingSearchCount 项待补全，原有标签和分级会保留"
+                                }, style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 8.dp),
                             )
                             Row(
                                 modifier = Modifier
@@ -838,11 +887,21 @@ internal fun SettingsScreen(
                                     Text("诊断最近一项", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
+                            OutlinedButton(
+                                onClick = { showRepairDialog = true },
+                                enabled = !taggingRunning,
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                            ) { Text("仅修复分级、人物和物种") }
                             DangerZone(
-                                description = "清空全部图片的现有标签后重新识别；图片、收藏与相册不受影响。",
+                                description = "逐项更新自动标签，保留人工标签、屏蔽词和手动分级。",
                             ) {
                                 OutlinedButton(
-                                    onClick = { showResetDialog = true },
+                                    onClick = {
+                                        resetClearMode = false
+                                        resetClearManual = false
+                                        resetConfirmStep = false
+                                        showResetDialog = true
+                                    },
                                     enabled = !taggingRunning,
                                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f)),
                                     colors = ButtonDefaults.outlinedButtonColors(
@@ -950,7 +1009,7 @@ internal fun SettingsScreen(
                                         style = PicTagType.monoNumber.copy(fontSize = 11.sp),
                                     )
                                     AntigravityProgressBar(
-                                        progress = if (vaultArchiveState.fraction <= 0f) null else vaultArchiveState.fraction,
+                                        progress = vaultArchiveState.displayFraction,
                                         height = 6.dp,
                                     )
                                 }
@@ -1067,7 +1126,7 @@ internal fun SettingsScreen(
                                     style = PicTagType.monoNumber.copy(fontSize = 11.sp),
                                 )
                                 AntigravityProgressBar(
-                                    progress = if (maintenanceState.fraction <= 0.005f) null else maintenanceState.fraction,
+                                    progress = maintenanceState.displayFraction,
                                     height = 6.dp,
                                 )
                             }
@@ -1082,8 +1141,8 @@ internal fun SettingsScreen(
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             SettingsActionCard(
                                 icon = Icons.Default.ContentCopy,
-                                title = "重复与近似整理",
-                                subtitle = "精确重复（字节 / 规范化像素）可清理；视觉近似仅供对比与建夹",
+                                title = "精确查重",
+                                subtitle = "查看字节或规范化像素一致的作品",
                                 onClick = onOpenDuplicateScan,
                             )
                             SettingsActionCard(
@@ -1647,6 +1706,7 @@ internal fun SettingsScreen(
                         )
                     }
                     // 离线 AI 模型清单：只列「名称 · 作用 · 许可」，不放任何内部评测备注。
+                    TranslationPackSettings()
                     val modelRows = remember { OfflineModelCatalog.rows }
                     val externalStatus by produceState(
                         initialValue = OfflineModelCatalog.externalStatus(context),
@@ -2200,6 +2260,10 @@ internal fun SettingsScreen(
         )
     }
 
+    if (showLocalAliases && tagCatalog != null && !isDecoyMode) {
+        LocalAliasesDialog(tagCatalog) { showLocalAliases = false }
+    }
+
     if (showThresholdManager && tagCatalog != null) {
         TagThresholdManagerDialog(
             tagCatalog = tagCatalog,
@@ -2210,25 +2274,156 @@ internal fun SettingsScreen(
         )
     }
 
-    if (showResetDialog) {
+    if (showResetAutoRatingDialog) {
         AlertDialog(
-            onDismissRequest = { showResetDialog = false },
-            title = { Text("重新自动打标全部") },
+            onDismissRequest = { showResetAutoRatingDialog = false },
+            title = { Text("重置自动分级？") },
             text = {
                 Text(
-                    "将先清空所有图片的现有标签并重新自动打标，图片、收藏与相册不受影响。",
+                    "将清除全库自动 R18 判定并恢复为全年龄；手动分级（人工锁定）会保留，标签、屏蔽词、收藏和相册不受影响。\n\n" +
+                        "重置后不会自动重新打标，需要时可再手动重新打标。",
                 )
             },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        showResetDialog = false
-                        onResetAndRetag()
+                        showResetAutoRatingDialog = false
+                        onResetAutoRating()
                     },
-                ) { Text("清空并重新打标") }
+                ) { Text("确认重置") }
             },
             dismissButton = {
-                TextButton(onClick = { showResetDialog = false }) { Text("取消") }
+                TextButton(onClick = { showResetAutoRatingDialog = false }) { Text("取消") }
+            },
+        )
+    }
+
+    if (showRepairDialog) {
+        AlertDialog(
+            onDismissRequest = { showRepairDialog = false },
+            title = { Text("修复已打标作品") },
+            text = {
+                Text("按当前设置复查已打标的图片、动图和视频，仅更新自动分级、人物和物种。保留其他标签、手动分级、屏蔽词和搜图索引。可暂停后继续，取消时保留已完成的修复。")
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !taggingRunning,
+                    onClick = {
+                        showRepairDialog = false
+                        onRepairSubjects(selectedDensity)
+                    },
+                ) { Text("开始修复") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRepairDialog = false }) { Text("取消") }
+            },
+        )
+    }
+
+    if (showResetDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showResetDialog = false
+                resetConfirmStep = false
+            },
+            title = { Text(if (resetConfirmStep) "确认清空并重新打标？" else "重新自动打标全部") },
+            text = {
+                if (resetConfirmStep) {
+                    Text(
+                        "将先清空全库的自动标签、自动分级与自动概念索引" +
+                            if (resetClearManual) {
+                                "，并永久删除你的手动标签、屏蔽词和手动分级。"
+                            } else {
+                                "；人工标签、屏蔽词和手动分级会保留。"
+                            } +
+                            "清空后重新识别失败的项目不会恢复旧标签，将标记为失败。\n\n" +
+                            "此操作不可恢复，建议先导出备份。",
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "默认模式：逐项重新识别图库内的图片和视频，每项识别成功后才替换自动标签，保留人工标签、屏蔽词和手动分级。",
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .toggleable(
+                                    value = resetClearMode,
+                                    role = Role.Checkbox,
+                                    onValueChange = { checked ->
+                                        resetClearMode = checked
+                                        if (!checked) resetClearManual = false
+                                    },
+                                ),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(checked = resetClearMode, onCheckedChange = null)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("清空后重打（先清空自动标签再识别）")
+                                Text(
+                                    "排队前清空自动标签、自动分级和自动概念索引；识别失败的项目不会恢复旧标签，将标记为失败。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        if (resetClearMode) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .toggleable(
+                                        value = resetClearManual,
+                                        role = Role.Checkbox,
+                                        onValueChange = { resetClearManual = it },
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(checked = resetClearManual, onCheckedChange = null)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("同时删除我的手动标签、屏蔽词和手动分级")
+                                    Text(
+                                        "默认不勾选。勾选后这些数据会被永久删除且不可恢复，建议先备份。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (resetConfirmStep) {
+                    TextButton(
+                        onClick = {
+                            showResetDialog = false
+                            resetConfirmStep = false
+                            onResetAndRetag(selectedDensity, true, resetClearManual)
+                        },
+                    ) { Text("确认清空并开始") }
+                } else {
+                    TextButton(
+                        onClick = {
+                            if (resetClearMode) {
+                                resetConfirmStep = true
+                            } else {
+                                showResetDialog = false
+                                onResetAndRetag(selectedDensity, false, false)
+                            }
+                        },
+                    ) { Text(if (resetClearMode) "下一步：确认清空" else "开始重新打标") }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        if (resetConfirmStep) {
+                            resetConfirmStep = false
+                        } else {
+                            showResetDialog = false
+                        }
+                    },
+                ) { Text(if (resetConfirmStep) "返回" else "取消") }
             },
         )
     }
@@ -2942,19 +3137,99 @@ private fun TagThresholdManagerDialog(
     }
 }
 
+private fun TaggingSensitivity.densityLabel(): String = when (this) {
+    TaggingSensitivity.STRICT -> "精简"
+    TaggingSensitivity.BALANCED -> "均衡"
+    TaggingSensitivity.RECALL -> "丰富"
+}
+
 @Composable
-private fun VaultOverview(stats: VaultStats, isActivePage: Boolean = true) {
+internal fun TagDensitySelector(
+    selected: TaggingSensitivity,
+    onSelect: (TaggingSensitivity) -> Unit,
+    forImport: Boolean = false,
+) {
+    Text(
+        "标签密度",
+        style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(top = 12.dp, bottom = 6.dp),
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth().selectableGroup(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        TaggingSensitivity.entries.forEach { density ->
+            val isSelected = selected == density
+            Row(
+                modifier = Modifier.weight(1f)
+                    .heightIn(min = 48.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (isSelected) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.surfaceContainer,
+                    )
+                    .testTag((if (forImport) "import-tag-density-" else "tag-density-") + density.name)
+                    .selectable(selected = isSelected, role = Role.RadioButton) { onSelect(density) },
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (isSelected) Icon(
+                    Icons.Default.Check,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier.size(17.dp),
+                )
+                Text(
+                    density.densityLabel(),
+                    style = PicTagType.condensedPill,
+                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                    color = if (isSelected) MaterialTheme.colorScheme.onPrimary
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+    val effect = when (selected) {
+        TaggingSensitivity.STRICT -> "仅保留更有把握的标签"
+        TaggingSensitivity.BALANCED -> "平衡标签数量与准确度"
+        TaggingSensitivity.RECALL -> "纳入更多可能匹配的标签"
+    }
+    SettingsHint(if (forImport) "$effect · 仅本次导入生效" else "$effect · 旧作品需重新打标，数量上限单独设置")
+}
+
+@Composable
+private fun VaultOverview(
+    stats: VaultStats,
+    isActivePage: Boolean,
+    retagging: Boolean = false,
+    retagProcessed: Int = 0,
+    retagTotal: Int = 0,
+) {
     val accents = LocalPicTagAccents.current
-    val coverageFraction = if (stats.totalCount > 0) {
+    val retagDenominator = if (retagTotal > 0) retagTotal else stats.totalCount
+    val coverageFraction = if (retagging) {
+        if (retagDenominator > 0) {
+            (retagProcessed.toFloat() / retagDenominator.toFloat()).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+    } else if (stats.totalCount > 0) {
         (stats.taggedCount.toFloat() / stats.totalCount.toFloat()).coerceIn(0f, 1f)
     } else {
         0f
     }
     val coveragePercent = (coverageFraction * 100f).toInt()
-    val failedCount = (stats.totalCount - stats.taggedCount - stats.pendingCount).coerceAtLeast(0)
+    val failedCount = stats.failedCount
+    val overviewLabel = if (retagging) "重新打标中" else "已打标"
+    val overviewValue = if (retagging) {
+        "$retagProcessed / $retagDenominator ($coveragePercent%)"
+    } else {
+        "${stats.taggedCount} / ${stats.totalCount} ($coveragePercent%)"
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        // Hero Antigravity Telemetry Bento Card (zero shadowElevation for locked 144Hz scroll)
+        // Keep the live bubble backdrop behind the library summary only while this tab is active.
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(PicTagTokens.radiusLarge),
@@ -3010,7 +3285,7 @@ private fun VaultOverview(stats: VaultStats, isActivePage: Boolean = true) {
                             ),
                         )
                         Text(
-                            text = if (stats.totalCount == 0) "图库为空，点击主页导入" else "项作品",
+                            text = if (stats.totalCount == 0) "项作品 · 可从首页导入" else "项作品",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(bottom = 8.dp),
@@ -3025,12 +3300,12 @@ private fun VaultOverview(stats: VaultStats, isActivePage: Boolean = true) {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            "已打标",
+                            overviewLabel,
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Text(
-                            "${stats.taggedCount} / ${stats.totalCount} ($coveragePercent%)",
+                            overviewValue,
                             style = PicTagType.monoNumber,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
@@ -3046,7 +3321,7 @@ private fun VaultOverview(stats: VaultStats, isActivePage: Boolean = true) {
                         if (coverageFraction > 0f) {
                             Box(
                                 modifier = Modifier
-                                    .fillMaxWidth(coverageFraction.coerceAtLeast(0.03f))
+                                    .fillMaxWidth(coverageFraction)
                                     .height(7.dp)
                                     .clip(CircleShape)
                                     .background(
@@ -3063,7 +3338,24 @@ private fun VaultOverview(stats: VaultStats, isActivePage: Boolean = true) {
                     }
 
                     if (failedCount > 0) {
-                        SettingsHint("另有 $failedCount 项识别异常，可在图库多选重打标")
+                        SettingsHint("$failedCount 项打标失败")
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "标签关联",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            "${stats.tagLinkCount} 条",
+                            style = PicTagType.monoNumber,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
             }
@@ -3117,7 +3409,7 @@ private fun VaultStatCell(
             Spacer(Modifier.height(4.dp))
             Text(
                 value.toString(),
-                style = MaterialTheme.typography.titleLarge.copy(fontFeatureSettings = "tnum"),
+                style = PicTagType.monoNumber.copy(fontSize = 18.sp, lineHeight = 24.sp),
                 fontWeight = FontWeight.Bold,
             )
         }
@@ -3140,12 +3432,12 @@ private fun CollapsibleSettingsCard(
     )
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         border = BorderStroke(
             0.75.dp,
             if (expanded) {
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.38f)
             } else {
                 MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.78f)
             },
@@ -3156,8 +3448,8 @@ private fun CollapsibleSettingsCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable(role = Role.Button) { expanded = !expanded }
-                    .heightIn(min = 68.dp)
-                    .padding(horizontal = PicTagTokens.lg, vertical = 12.dp),
+                    .heightIn(min = 56.dp)
+                    .padding(horizontal = PicTagTokens.lg, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -3285,7 +3577,7 @@ internal fun SettingsSwitchRow(
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 title,
-                style = MaterialTheme.typography.bodyLarge,
+                style = MaterialTheme.typography.bodyLarge.copy(fontFamily = PicTagType.MediumSans),
                 color = if (enabled) {
                     MaterialTheme.colorScheme.onSurface
                 } else {
@@ -3343,7 +3635,7 @@ internal fun SettingsNavRow(
                 .weight(1f)
                 .padding(start = 20.dp),
         ) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(title, style = MaterialTheme.typography.bodyLarge.copy(fontFamily = PicTagType.MediumSans))
             Text(
                 subtitle,
                 style = MaterialTheme.typography.bodySmall,
@@ -3558,4 +3850,94 @@ private fun openBatteryUnrestrictedSettings(context: Context, isXiaomi: Boolean)
             ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         )
     }
+}
+
+
+@Composable
+private fun LocalAliasesDialog(catalog: TagCatalog, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val dictionary = remember(catalog) { com.pictag.app.data.ConceptDictionary.load(context, catalog) }
+    var entries by remember { mutableStateOf(dictionary.aliases) }
+    var alias by remember { mutableStateOf("") }
+    var target by remember { mutableStateOf("") }
+    var feedback by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    fun update(key: String, value: String?) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { dictionary.updateAlias(context, key, value) }
+                entries = dictionary.aliases
+                alias = ""
+                target = ""
+                feedback = if (value == null) "已撤销" else "已保存"
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                feedback = failure.message ?: "保存失败"
+            } finally {
+                busy = false
+            }
+        }
+    }
+    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        PickerGuard.active = false
+        if (uri != null) scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val json = dictionary.exportAliases()
+                    checkNotNull(context.contentResolver.openOutputStream(uri)).bufferedWriter().use { it.write(json) }
+                }
+                feedback = "已导出"
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                feedback = "导出失败，请检查目标位置"
+            }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("本地搜索别名") },
+        text = {
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
+                item {
+                    OutlinedTextField(
+                        value = alias, onValueChange = { alias = it }, singleLine = true,
+                        label = { Text("常用叫法") }, modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = target, onValueChange = { target = it }, singleLine = true,
+                        label = { Text("内置标签名或英文 ID") }, modifier = Modifier.fillMaxWidth(),
+                    )
+                    TextButton(
+                        enabled = !busy && alias.isNotBlank() && target.isNotBlank(),
+                        onClick = { update(alias, target) },
+                    ) { Text("保存别名") }
+                    if (feedback.isNotBlank()) Text(feedback, style = MaterialTheme.typography.bodySmall)
+                }
+                val keys = entries.keys.sorted()
+                items(keys.size, key = { keys[it] }) { index ->
+                    val key = keys[index]
+                    val id = entries.getValue(key)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("$key → " + (catalog.byId[id]?.zh ?: id), modifier = Modifier.weight(1f))
+                        TextButton(enabled = !busy, onClick = { update(key, null) }) { Text("撤销") }
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(
+                enabled = !busy && entries.isNotEmpty(),
+                onClick = {
+                    PickerGuard.active = true
+                    export.launch("ArcanaTag-aliases.json")
+                },
+            ) { Text("导出 JSON") }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("完成") } },
+    )
 }

@@ -13,11 +13,13 @@ import threading
 import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import find_adb_path
+from .config import adb_candidates, find_adb_path
 from .media_utils import MEDIA_EXTS, VIDEO_EXTS
+import time
 
 PHONE_ROOTS: dict[str, list[str]] = {
     "ALL": ["/sdcard/DCIM", "/sdcard/Pictures", "/sdcard/Download", "/sdcard/Movies"],
@@ -52,6 +54,8 @@ class AdbDevice:
             return "请在手机弹窗点击「允许 USB 调试」"
         if self.state == "offline":
             return "设备离线，请重新插拔数据线"
+        if self.state == "no permissions":
+            return "ADB 无权访问设备，请检查 USB 驱动和设备授权"
         return f"状态: {self.state}"
 
 
@@ -65,11 +69,82 @@ class PhoneMediaEntry:
     kind: str  # image | video | ptvault
 
 
+class PhoneDirectoryMissing(RuntimeError):
+    pass
+
+
+@lru_cache(maxsize=12)
+def _probe_adb(executable: str, mtime: int, length: int) -> bool:
+    proc = subprocess.run([executable, "version"], capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=2.0, creationflags=_CREATE_NO_WINDOW)
+    return proc.returncode == 0 and "Android Debug Bridge" in proc.stdout
+
+
+_chosen_adb: Path | None = None
+
+
+def adb_path_options() -> dict[str, Any]:
+    rows = []
+    for source, path in adb_candidates():
+        try:
+            stat = path.stat()
+            valid = _probe_adb(str(path), stat.st_mtime_ns, stat.st_size)
+            message = "可用" if valid else "版本验证失败"
+        except FileNotFoundError:
+            valid, message = False, "未找到"
+        except subprocess.TimeoutExpired:
+            valid, message = False, "验证超时"
+        except OSError:
+            valid, message = False, "不可执行"
+        rows.append({"source": source, "path": str(path), "valid": valid, "message": message})
+    return {"paths": rows, "selected": str(_chosen_adb or "")}
+
+
+def select_adb_path(choice: str) -> None:
+    global _chosen_adb
+    if not choice:
+        _chosen_adb = None
+        return
+    valid = {row["path"] for row in adb_path_options()["paths"] if row["valid"]}
+    if choice not in valid:
+        raise ValueError("所选 ADB 已不可用，请刷新候选路径。")
+    _chosen_adb = Path(choice)
+
+
+def require_usb_device(serial: str) -> None:
+    selected = next((device for device in list_usb_devices(strict=True) if device.serial == serial), None)
+    if selected is None:
+        raise OSError("所选 USB 设备已断开，请重新选择。")
+    if not selected.ready:
+        raise OSError(selected.status_zh)
+
+
+def _adb_executable() -> str:
+    chosen = _chosen_adb
+    if chosen is not None:
+        try:
+            stat = chosen.stat()
+            if _probe_adb(str(chosen), stat.st_mtime_ns, stat.st_size):
+                return str(chosen)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        raise OSError("所选 ADB 已不可用，请切换为自动选择。")
+    located = find_adb_path()
+    if not located:
+        raise FileNotFoundError("未找到 ADB，请检查 Platform-Tools 或 ADB_PATH。")
+    candidates = dict.fromkeys([Path(located), *(path for _, path in adb_candidates())])
+    for executable in candidates:
+        try:
+            stat = executable.stat()
+            if _probe_adb(str(executable), stat.st_mtime_ns, stat.st_size):
+                return str(executable)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    raise OSError("ADB 路径已找到，版本验证失败，请检查 Platform-Tools。")
+
+
 def _run_adb(args: list[str], serial: str | None = None, timeout: float = 30.0) -> tuple[int, str, str]:
-    adb = find_adb_path()
-    if not adb:
-        raise FileNotFoundError("未找到 adb.exe，请检查 PicTagAndroid/tools/android-sdk/platform-tools")
-    cmd = [adb]
+    cmd = [_adb_executable()]
     if serial:
         cmd.extend(["-s", serial])
     cmd.extend(args)
@@ -85,23 +160,29 @@ def _run_adb(args: list[str], serial: str | None = None, timeout: float = 30.0) 
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def list_usb_devices() -> list[AdbDevice]:
+def list_usb_devices(*, strict: bool = False) -> list[AdbDevice]:
     """List Android devices connected over USB Debugging (no WiFi / network traffic)."""
-    adb = find_adb_path()
-    if not adb:
-        return []
-    rc, out, _ = _run_adb(["devices", "-l"], timeout=10.0)
-    if rc != 0:
+    try:
+        rc, out, err = _run_adb(["devices", "-l"], timeout=10.0)
+        if rc != 0:
+            raise OSError(f"ADB 无法列出设备（退出码 {rc}）。请检查 USB 驱动和 ADB 服务。")
+        _, header, rows = out.partition("List of devices attached")
+        if not header:
+            raise OSError("ADB 返回了无法识别的设备列表。")
+    except (OSError, subprocess.TimeoutExpired):
+        if strict:
+            raise
         return []
     devices: list[AdbDevice] = []
-    for raw in out.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("List of devices"):
-            continue
-        parts = line.split()
+    for raw in rows.splitlines():
+        parts = raw.split()
         if len(parts) < 2:
             continue
         serial, state = parts[0], parts[1]
+        if serial.startswith(("emulator-", "*")) or ":" in serial or "._adb-tls-" in serial:
+            continue
+        if parts[1:3] == ["no", "permissions"]:
+            state = "no permissions"
         kv: dict[str, str] = {}
         for tok in parts[2:]:
             if ":" in tok:
@@ -235,7 +316,7 @@ def collect_phone_dir_media(
     )
     rc, out, err = _run_adb(["shell", shell_cmd], serial=serial, timeout=30.0)
     if rc == 2 and not out.strip():
-        raise RuntimeError(f"手机目录不存在: {norm}")
+        raise PhoneDirectoryMissing(f"手机目录不存在: {norm}")
     if rc != 0 and not out.strip() and err.strip():
         raise RuntimeError(f"扫描手机文件夹失败: {err.strip()}")
 

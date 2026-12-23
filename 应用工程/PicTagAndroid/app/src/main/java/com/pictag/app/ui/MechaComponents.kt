@@ -1,5 +1,7 @@
 package com.pictag.app.ui
 
+import com.pictag.app.data.displayFraction
+
 import android.graphics.Matrix
 import android.graphics.SweepGradient
 import androidx.compose.animation.AnimatedVisibility
@@ -19,6 +21,14 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.foundation.progressSemantics
+import com.pictag.app.data.MAX_NUMBERED_TAG_LIMIT
+import com.pictag.app.data.asAutomaticTagLimit
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -48,6 +58,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Collections
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhotoLibrary
@@ -58,6 +69,8 @@ import androidx.compose.material.icons.outlined.Collections
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -98,6 +111,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -254,7 +268,7 @@ internal fun AntigravityParticleField(
         // 粒子是慢速漂浮的装饰，30fps 完全看不出差别，但主线程开销降到 1/4~1/5。
         var accumulated = 0f
         while (true) {
-            withFrameNanos { nowNanos ->
+            androidx.compose.animation.core.withInfiniteAnimationFrameNanos { nowNanos ->
                 if (lastNanos >= 0L) {
                     val dt = ((nowNanos - lastNanos) * 1e-9f).coerceIn(0f, 0.05f)
                     accumulated += dt
@@ -483,26 +497,18 @@ fun AntigravityTouchOrbitLayer(
             .fillMaxSize()
             .pointerInput(enabled) {
                 if (!enabled) return@pointerInput
-                val trailMinDistPx = 38.dp.toPx()
                 awaitEachGesture {
-                    val down = awaitFirstDown(
-                        requireUnconsumed = false,
-                        pass = PointerEventPass.Initial,
-                    )
-                    var lastSpawnPos = down.position
-                    var lastSpawnMs = down.uptimeMillis
-                    spawnOrbit(down.position.x, down.position.y, (down.uptimeMillis % 360L).toFloat())
-
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Final)
+                    val tapSlop = viewConfiguration.touchSlop
                     while (true) {
-                        val event = awaitPointerEvent(PointerEventPass.Initial)
-                        val active = event.changes.firstOrNull { it.id == down.id && it.pressed } ?: break
-                        val dx = active.position.x - lastSpawnPos.x
-                        val dy = active.position.y - lastSpawnPos.y
-                        val elapsedMs = active.uptimeMillis - lastSpawnMs
-                        if (elapsedMs >= 95L && hypot(dx, dy) >= trailMinDistPx) {
-                            lastSpawnPos = active.position
-                            lastSpawnMs = active.uptimeMillis
-                            spawnOrbit(active.position.x, active.position.y, (active.uptimeMillis % 360L).toFloat())
+                        val event = awaitPointerEvent(PointerEventPass.Final)
+                        val active = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (event.changes.size > 1 || (active.position - down.position).getDistance() > tapSlop) break
+                        if (!active.pressed) {
+                            if (active.uptimeMillis - down.uptimeMillis < viewConfiguration.longPressTimeoutMillis) {
+                                spawnOrbit(active.position.x, active.position.y, (active.uptimeMillis % 360L).toFloat())
+                            }
+                            break
                         }
                     }
                 }
@@ -587,11 +593,16 @@ internal fun Modifier.orbitingPrismaticBorder(
     LaunchedEffect(active) {
         if (!active) return@LaunchedEffect
         var lastNanos = -1L
+        var elapsed = 0f
         while (true) {
-            withFrameNanos { now ->
+            androidx.compose.animation.core.withInfiniteAnimationFrameNanos { now ->
                 if (lastNanos >= 0L) {
                     val dt = ((now - lastNanos) * 1e-9f).coerceIn(0f, 0.05f)
-                    angleDeg = (angleDeg + dt * speedDegPerSec) % 360f
+                    elapsed += dt
+                    if (elapsed >= PARTICLE_FRAME_BUDGET_SEC) {
+                        angleDeg = (angleDeg + elapsed * speedDegPerSec) % 360f
+                        elapsed = 0f
+                    }
                 }
                 lastNanos = now
             }
@@ -1234,17 +1245,26 @@ internal fun AnimatedTagCountSlider(
     modifier: Modifier = Modifier,
 ) {
     val accents = LocalPicTagAccents.current
-    val targetInt = value.coerceIn(1, 34)
+    val unlimited = MAX_NUMBERED_TAG_LIMIT + 1
+    val targetInt = value.asAutomaticTagLimit().takeIf { it > 0 } ?: unlimited
+    val commit by rememberUpdatedState(onValueChange)
     var isDragging by remember { mutableStateOf(false) }
     var dragFloat by remember { mutableFloatStateOf(targetInt.toFloat()) }
-    LaunchedEffect(targetInt, isDragging) {
-        if (!isDragging) {
-            dragFloat = targetInt.toFloat()
-        }
+    var selectedInt by remember { mutableIntStateOf(targetInt) }
+    var showPresets by remember { mutableStateOf(false) }
+    // DataStore echoes asynchronously. Keep the thumb at the user's committed value in the meantime.
+    LaunchedEffect(targetInt) { selectedInt = targetInt }
+
+    fun commitPosition(step: Int): Boolean {
+        val next = step.coerceIn(1, unlimited)
+        if (next == selectedInt) return false
+        selectedInt = next
+        commit(next.asAutomaticTagLimit())
+        return true
     }
 
     val animatedVal by animateFloatAsState(
-        targetValue = if (isDragging) dragFloat else targetInt.toFloat(),
+        targetValue = if (isDragging) dragFloat else selectedInt.toFloat(),
         animationSpec = spring(
             dampingRatio = if (isDragging) 0.88f else 0.76f,
             stiffness = if (isDragging) Spring.StiffnessHigh else Spring.StiffnessMediumLow,
@@ -1265,7 +1285,8 @@ internal fun AnimatedTagCountSlider(
         label = "tagCountHalo",
     )
 
-    val displayedCount = animatedVal.roundToInt().coerceIn(1, 34)
+    val position = if (isDragging) dragFloat.roundToInt() else selectedInt
+    val caption = if (position >= unlimited) "不设上限" else "$position 个"
     val surfaceColor = MaterialTheme.colorScheme.surfaceContainerHighest
     val primaryColor = MaterialTheme.colorScheme.primary
     val presetTickColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f)
@@ -1278,59 +1299,100 @@ internal fun AnimatedTagCountSlider(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                "每项最多标签",
-                style = MaterialTheme.typography.bodySmall,
+                "标签数量上限",
+                style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Surface(
-                shape = CircleShape,
-                color = primaryColor.copy(alpha = 0.14f),
-                border = BorderStroke(0.75.dp, primaryColor.copy(alpha = 0.35f)),
-            ) {
-                Text(
-                    "$displayedCount 个",
-                    style = PicTagType.monoNumber.copy(fontSize = 12.sp),
-                    fontWeight = FontWeight.Bold,
-                    color = primaryColor,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
-                )
+            Box {
+                Box(
+                    modifier = Modifier
+                        .testTag("automatic-tag-limit-presets")
+                        .heightIn(min = 48.dp)
+                        .clip(CircleShape)
+                        .clickable(role = Role.Button, onClickLabel = "选择标签数量上限") {
+                            showPresets = true
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = primaryColor.copy(alpha = 0.14f),
+                        border = BorderStroke(0.75.dp, primaryColor.copy(alpha = 0.35f)),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 10.dp, end = 7.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(caption, style = PicTagType.monoNumber, color = primaryColor)
+                            Icon(
+                                Icons.Default.ExpandMore,
+                                contentDescription = null,
+                                tint = primaryColor,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
+                    }
+                }
+                DropdownMenu(expanded = showPresets, onDismissRequest = { showPresets = false }) {
+                    listOf(8, 12, 18, 26, MAX_NUMBERED_TAG_LIMIT, unlimited).forEach { preset ->
+                        DropdownMenuItem(
+                            text = { Text(if (preset == unlimited) "不设上限" else "$preset 个") },
+                            modifier = Modifier.testTag("automatic-tag-limit-preset-$preset"),
+                            onClick = {
+                                commitPosition(preset)
+                                showPresets = false
+                            },
+                        )
+                    }
+                }
             }
         }
 
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(38.dp)
+                .height(48.dp)
+                .testTag("automatic-tag-limit")
+                .semantics {
+                    contentDescription = "标签数量上限"
+                    stateDescription = caption
+                    setProgress { next -> commitPosition(next.roundToInt()) }
+                }
+                .progressSemantics(position.toFloat(), 1f..unlimited.toFloat(), unlimited - 2)
                 .pointerInput(Unit) {
                     val padPx = 12.dp.toPx()
-                    fun xToVal(x: Float, width: Float): Float {
-                        val usable = (width - padPx * 2f).coerceAtLeast(1f)
-                        val frac = ((x - padPx) / usable).coerceIn(0f, 1f)
-                        return 1f + frac * 33f
+                    fun positionAt(x: Float): Float {
+                        val usable = (size.width - padPx * 2f).coerceAtLeast(1f)
+                        val fraction = ((x - padPx) / usable).coerceIn(0f, 1f)
+                        return 1f + fraction * MAX_NUMBERED_TAG_LIMIT
                     }
                     awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        isDragging = true
-                        var v = xToVal(down.position.x, size.width.toFloat())
-                        dragFloat = v
-                        var lastReported = v.roundToInt().coerceIn(1, 34)
-                        onValueChange(lastReported)
-                        down.consume()
-
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                            if (!change.pressed) break
-                            v = xToVal(change.position.x, size.width.toFloat())
-                            dragFloat = v
-                            val rounded = v.roundToInt().coerceIn(1, 34)
-                            if (rounded != lastReported) {
-                                lastReported = rounded
-                                onValueChange(rounded)
+                        val down = awaitFirstDown()
+                        try {
+                            while (true) {
+                                val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                                if (change.isConsumed) break
+                                if (!isDragging) {
+                                    // Let the Settings/Import list scroll vertically while this slider is under the finger.
+                                    val dx = kotlin.math.abs(change.position.x - down.position.x)
+                                    val dy = kotlin.math.abs(change.position.y - down.position.y)
+                                    if (dy > viewConfiguration.touchSlop && dy > dx) break
+                                    if (dx > viewConfiguration.touchSlop) isDragging = true
+                                }
+                                if (!change.pressed) {
+                                    change.consume()
+                                    commitPosition(positionAt(change.position.x).roundToInt())
+                                    break
+                                }
+                                if (isDragging) {
+                                    dragFloat = positionAt(change.position.x)
+                                    change.consume()
+                                }
                             }
-                            change.consume()
+                        } finally {
+                            isDragging = false
                         }
-                        isDragging = false
                     }
                 },
             contentAlignment = Alignment.Center,
@@ -1340,7 +1402,7 @@ internal fun AnimatedTagCountSlider(
                 val usable = (size.width - pad * 2f).coerceAtLeast(1f)
                 val cy = size.height / 2f
                 val trackH = 8.dp.toPx()
-                val frac = ((animatedVal - 1f) / 33f).coerceIn(0f, 1f)
+                val frac = ((animatedVal - 1f) / MAX_NUMBERED_TAG_LIMIT).coerceIn(0f, 1f)
                 val thumbX = pad + usable * frac
 
                 drawRoundRect(
@@ -1350,8 +1412,8 @@ internal fun AnimatedTagCountSlider(
                     cornerRadius = CornerRadius(trackH / 2f, trackH / 2f),
                 )
 
-                listOf(18, 26, 34).forEach { preset ->
-                    val pFrac = (preset - 1) / 33f
+                listOf(18, 26, MAX_NUMBERED_TAG_LIMIT).forEach { preset ->
+                    val pFrac = (preset - 1f) / MAX_NUMBERED_TAG_LIMIT
                     val tx = pad + usable * pFrac
                     drawCircle(
                         color = presetTickColor,
@@ -1405,12 +1467,7 @@ internal fun AnimatedTagCountSlider(
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
             )
             Text(
-                "18 精简 · 26 均衡 · 34 丰富",
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-            )
-            Text(
-                "34",
+                "不限",
                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
             )
@@ -1426,7 +1483,7 @@ internal fun AntigravityProgressBar(
     modifier: Modifier = Modifier,
 ) {
     val accents = LocalPicTagAccents.current
-    val indeterminate = progress == null || (progress <= 0f && !paused)
+    val indeterminate = progress == null && !paused
     val animatedFraction by animateFloatAsState(
         targetValue = (progress ?: 0f).coerceIn(0f, 1f),
         animationSpec = spring(
@@ -1522,8 +1579,11 @@ internal fun TaggingProgressHudCard(
     modifier: Modifier = Modifier,
 ) {
     val accents = LocalPicTagAccents.current
-    val pct = (state.fraction * 100f).roundToInt().coerceIn(0, 100)
+    val progress = state.displayFraction
+    val pct = progress?.let { (it * 100f).toInt() }
+    val stopping = state.phase == "cancelling"
     val phaseBadge = when {
+        stopping -> "正在停止"
         state.paused -> "已暂停"
         state.phase == "prepare" -> "准备模型"
         state.phase == "stage2" -> "语义搜图"
@@ -1608,27 +1668,25 @@ internal fun TaggingProgressHudCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Surface(
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                ) {
-                    Text(
-                        text = "$pct%",
-                        style = PicTagType.monoNumber.copy(fontSize = 11.sp),
-                        fontWeight = FontWeight.Bold,
-                        color = if (state.paused) Color(0xFFF59E0B) else MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                    )
+                if (pct != null) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    ) {
+                        Text(
+                            text = "$pct%",
+                            style = PicTagType.monoNumber.copy(fontSize = 11.sp),
+                            fontWeight = FontWeight.Bold,
+                            color = if (state.paused) Color(0xFFF59E0B) else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
                 }
             }
 
             AntigravityProgressBar(
-                progress = if (state.phase == "prepare" || (state.total <= 0 && state.fraction <= 0f && !state.paused)) {
-                    null
-                } else {
-                    state.fraction
-                },
-                paused = state.paused,
+                progress = progress,
+                paused = state.paused || stopping,
                 height = 9.dp,
             )
 
@@ -1659,6 +1717,7 @@ internal fun TaggingProgressHudCard(
 
                 Surface(
                     onClick = onTogglePause,
+                    enabled = !stopping,
                     shape = CircleShape,
                     color = MaterialTheme.colorScheme.secondaryContainer,
                 ) {
@@ -1683,6 +1742,7 @@ internal fun TaggingProgressHudCard(
 
                 Surface(
                     onClick = onStop,
+                    enabled = !stopping,
                     shape = CircleShape,
                     color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
                 ) {
@@ -1715,7 +1775,8 @@ internal fun TransferProgressHudCard(
     fallbackTitle: String,
     modifier: Modifier = Modifier,
 ) {
-    val pct = (state.fraction * 100f).roundToInt().coerceIn(0, 100)
+    val progress = state.displayFraction
+    val pct = progress?.let { (it * 100f).toInt() }
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = MechaCardShape,
@@ -1748,7 +1809,7 @@ internal fun TransferProgressHudCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                if (state.fraction > 0f) {
+                if (pct != null) {
                     Text(
                         text = "$pct%",
                         style = PicTagType.monoNumber.copy(fontSize = 11.sp),
@@ -1758,7 +1819,7 @@ internal fun TransferProgressHudCard(
                 }
             }
             AntigravityProgressBar(
-                progress = if (state.fraction <= 0f) null else state.fraction,
+                progress = progress,
                 height = 7.dp,
             )
         }

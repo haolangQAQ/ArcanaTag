@@ -97,9 +97,11 @@ class B2P8P0StabilityTest {
             repo.trimImageCaches(evictAll = false)
             repo.trimImageCaches(evictAll = true)
 
-            val appSrc = File("src/main/java/com/pictag/app/PicTagApplication.kt").readText()
-            assertTrue(appSrc.contains("container.trimImageCaches(evictAll = false)"))
-            assertTrue(appSrc.contains("container.trimImageCaches(evictAll = true)"))
+            @Suppress("DEPRECATION")
+            val runningLow = android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+            assertEquals(false, cacheTrimForMemoryLevel(runningLow))
+            assertEquals(true, cacheTrimForMemoryLevel(android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND))
+            assertEquals(null, cacheTrimForMemoryLevel(android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN))
         } finally {
             db.close()
         }

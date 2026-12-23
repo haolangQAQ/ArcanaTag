@@ -29,9 +29,11 @@ import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
@@ -61,6 +63,8 @@ import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
 import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -82,6 +86,7 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.LocalOffer
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Photo
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -91,6 +96,8 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -113,6 +120,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -128,7 +136,10 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -148,13 +159,14 @@ import com.pictag.app.data.Album
 import com.pictag.app.data.GalleryListPolicy
 import com.pictag.app.data.MediaFilterState
 import com.pictag.app.data.MediaItem
-import com.pictag.app.data.SemanticSearchHit
+import androidx.compose.runtime.collectAsState
 import com.pictag.app.data.TRASH_RETENTION_DAYS
 import com.pictag.app.data.TagCatalog
 import com.pictag.app.ui.theme.LocalPicTagAccents
 import com.pictag.app.ui.theme.PicTagTokens
 import com.pictag.app.ui.theme.PicTagType
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -226,7 +238,6 @@ internal fun GalleryScreen(
     val gridState = rememberLazyGridState()
     val staggeredState = rememberLazyStaggeredGridState()
     val listState = rememberLazyListState()
-    val smoothParallax = rememberSmoothScrollParallax()
     val scope = rememberCoroutineScope()
     var expandedStackAlbumId by remember { mutableStateOf<Long?>(null) }
     val stackPushSpring = remember {
@@ -242,6 +253,30 @@ internal fun GalleryScreen(
             }
         }
     }
+    val animateDecorations by remember(layout, isActivePage) {
+        derivedStateOf {
+            isActivePage && atTop && when (layout) {
+                "staggered" -> !staggeredState.isScrollInProgress
+                "list" -> !listState.isScrollInProgress
+                else -> !gridState.isScrollInProgress
+            }
+        }
+    }
+
+    LaunchedEffect(isActivePage, layout) {
+        if (!isActivePage) return@LaunchedEffect
+        try {
+            androidx.compose.runtime.snapshotFlow {
+                when (layout) {
+                    "staggered" -> staggeredState.isScrollInProgress
+                    "list" -> listState.isScrollInProgress
+                    else -> gridState.isScrollInProgress
+                }
+            }.collect { viewModel.setGalleryScrolling(it) }
+        } finally {
+            viewModel.setGalleryScrolling(false)
+        }
+    }
 
     LaunchedEffect(scrollToTopRequest) {
         if (scrollToTopRequest > 0) {
@@ -255,7 +290,6 @@ internal fun GalleryScreen(
         }
     }
 
-    val showImportFab = !isFavorites
     val selectedIds = remember { mutableStateListOf<Long>() }
     var selectionMode by remember { mutableStateOf(false) }
     val density = LocalDensity.current
@@ -269,8 +303,13 @@ internal fun GalleryScreen(
     var renameBatchTargets by remember { mutableStateOf<List<MediaItem>?>(null) }
     var pendingExportIds by remember { mutableStateOf<List<Long>>(emptyList()) }
     val context = LocalContext.current
-    val snapshotItems = pagedItems.itemSnapshotList.items
-    val selectedVisible = snapshotItems.filter { it.id in selectedIds }
+    val selectedIdLookup by remember { derivedStateOf { selectedIds.toHashSet() } }
+    val selectedVisible = if (selectionMode && selectedIds.isNotEmpty()) {
+        val items = pagedItems.itemSnapshotList.items
+        remember(items, selectedIdLookup) { items.filter { it.id in selectedIdLookup } }
+    } else {
+        emptyList()
+    }
     val allSelectedFavorite =
         selectedVisible.isNotEmpty() && selectedVisible.all { it.favorite }
     val allSelectedR18 =
@@ -362,43 +401,11 @@ internal fun GalleryScreen(
         }
     }
 
-    val semanticOutcome by produceState<com.pictag.app.data.SemanticSearchOutcome>(
-        initialValue = com.pictag.app.data.SemanticSearchOutcome(
-            emptyList(),
-            com.pictag.app.data.SemanticSearchMode.LEXICAL_ONLY_NO_QUERY,
-        ),
-        query,
-        filterState,
-        isFavorites,
-    ) {
-        val trimmed = query.trim()
-        if (trimmed.length < 2) {
-            value = com.pictag.app.data.SemanticSearchOutcome(
-                emptyList(),
-                com.pictag.app.data.SemanticSearchMode.LEXICAL_ONLY_NO_QUERY,
-            )
-            return@produceState
-        }
-        delay(180)
-        value = withContext(Dispatchers.IO) {
-            viewModel.semanticSearchOutcome(trimmed, filterState)
-        }
-    }
-    val semanticHits = semanticOutcome.hits
-    // WP5 8.1：语义模型不兼容时明确告知"当前使用标签搜索"，不把全 0 相似度包装成正常排序。
-    val semanticDegradedNotice = query.trim().length >= 2 &&
-        !semanticOutcome.semanticActive &&
-        semanticOutcome.mode != com.pictag.app.data.SemanticSearchMode.LEXICAL_ONLY_NO_QUERY
-    val semanticFallbackActive = query.trim().length >= 2 &&
-        pagedItems.itemCount == 0 &&
-        semanticHits.isNotEmpty()
-    val hitItemsList = remember(semanticHits) { semanticHits.map { it.item } }
-    val extraSemanticHits = remember(semanticHits, pagedItems.itemCount, snapshotItems) {
-        if (pagedItems.itemCount == 0) {
-            emptyList()
-        } else {
-            val visibleIds = snapshotItems.take(40).mapTo(HashSet()) { it.id }
-            semanticHits.filter { it.item.id !in visibleIds }
+    LaunchedEffect(filterState.query, layout) {
+        if (filterState.query.isNotBlank()) when (layout) {
+            "staggered" -> staggeredState.scrollToItem(0)
+            "list" -> listState.scrollToItem(0)
+            else -> gridState.scrollToItem(0)
         }
     }
     var hasLoadedOnce by remember(filterState) { mutableStateOf(false) }
@@ -409,7 +416,6 @@ internal fun GalleryScreen(
     }
     val isEmpty = (pagedItems.loadState.refresh is LoadState.NotLoading || hasLoadedOnce) &&
         pagedItems.itemCount == 0 &&
-        semanticHits.isEmpty() &&
         importProgress == null
     val hasMeaningfulFilter = selectedTags.isNotEmpty() ||
         excludedTags.isNotEmpty() ||
@@ -417,11 +423,11 @@ internal fun GalleryScreen(
         r18 != "all" ||
         mediaKind != "all"
     val noFilters = !hasMeaningfulFilter && query.isBlank()
-    val canSaveSmart = (hasMeaningfulFilter || (query.isNotBlank() && (totalCount > 0 || semanticHits.isNotEmpty()))) &&
+    val canSaveSmart = (hasMeaningfulFilter || (query.isNotBlank() && totalCount > 0)) &&
         onSaveSmartAlbum != null
 
     LaunchedEffect(selectionMode, filterState, layout) {
-        if (selectionMode || filterState.hasActiveCriteria || !filterState.collapseClusterStacks) {
+        if (selectionMode || !filterState.collapseClusterStacks) {
             expandedStackAlbumId = null
         }
     }
@@ -530,81 +536,39 @@ internal fun GalleryScreen(
                     }
                 }
             } else {
-                AntigravityMasthead(
-                    overline = if (isFavorites) {
-                        "02 // CURATED FAVORITES"
-                    } else {
-                        "01 // ZERO-G ENCRYPTED VAULT"
-                    },
-                    title = if (isFavorites) "收藏" else title.ifBlank { "ArcanaTag" },
-                    editorialSubtitle = if (isFavorites) {
-                        "Favorite Masterpieces · 心标珍藏馆"
-                    } else {
-                        "Private Offline Atelier · 端侧加密艺术馆"
-                    },
-                    badgeText = if (semanticFallbackActive) "${semanticHits.size} 匹配" else "$totalCount ITEMS",
+                CompactPageHeader(
+                    title = if (isFavorites) "收藏" else title.ifBlank { "图库" },
+                    subtitle = "$totalCount 项",
                     activeParticles = isActivePage,
-                    parallaxPxProvider = { smoothParallax.cumulativePixels },
+                    particleIntensity = 0.95f,
                 ) {
-                    if (!isFavorites && onOpenHistory != null) {
-                        // 「最近浏览」入口：带文字标签的胶囊，避免淹没在顶栏一排图标里点不到。
-                        Surface(
-                            onClick = onOpenHistory,
-                            shape = CircleShape,
-                            color = accents.glass,
-                            border = BorderStroke(0.9.dp, accentBorderBrush(0.75f)),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Icon(
-                                    Icons.Default.History,
-                                    contentDescription = "最近浏览",
-                                    modifier = Modifier.size(16.dp),
+                    var menuOpen by remember { mutableStateOf(false) }
+                    Box {
+                        IconButton(onClick = { menuOpen = true }) {
+                            Icon(Icons.Default.MoreVert, contentDescription = "图库操作")
+                        }
+                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            DropdownMenuItem(
+                                text = { Text("显示与排序") },
+                                onClick = { menuOpen = false; showDisplaySheet = true },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("多选") },
+                                onClick = { menuOpen = false; selectionMode = true },
+                            )
+                            if (!isFavorites && onOpenHistory != null) {
+                                DropdownMenuItem(
+                                    text = { Text("最近浏览") },
+                                    onClick = { menuOpen = false; onOpenHistory() },
                                 )
-                                Text(
-                                    "历史",
-                                    style = PicTagType.condensedPill,
-                                    maxLines = 1,
-                                    softWrap = false,
+                            }
+                            if (!isFavorites && onOpenDuplicateScan != null) {
+                                DropdownMenuItem(
+                                    text = { Text("精确查重") },
+                                    onClick = { menuOpen = false; onOpenDuplicateScan() },
                                 )
                             }
                         }
-                    }
-                    if (!isFavorites && onOpenDuplicateScan != null) {
-                        IconButton(
-                            onClick = onOpenDuplicateScan,
-                            modifier = Modifier.size(38.dp),
-                        ) {
-                            Icon(
-                                Icons.Default.AutoAwesome,
-                                contentDescription = "重复与相似图清理",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(19.dp),
-                            )
-                        }
-                    }
-                    IconButton(
-                        onClick = { selectionMode = true },
-                        modifier = Modifier.size(38.dp),
-                    ) {
-                        Icon(
-                            Icons.Default.Checklist,
-                            contentDescription = "多选",
-                            modifier = Modifier.size(19.dp),
-                        )
-                    }
-                    IconButton(
-                        onClick = { showDisplaySheet = true },
-                        modifier = Modifier.size(38.dp),
-                    ) {
-                        Icon(
-                            Icons.Default.Tune,
-                            contentDescription = "显示与排序",
-                            modifier = Modifier.size(19.dp),
-                        )
                     }
                 }
             }
@@ -619,7 +583,7 @@ internal fun GalleryScreen(
                 end = gridEdge,
                 bottom = when {
                     selectionMode -> actionBarHeight + 18.dp
-                    showImportFab -> bottomNavSpace + 76.dp
+                    !isFavorites -> bottomNavSpace + 76.dp
                     else -> bottomNavSpace
                 },
             )
@@ -667,150 +631,6 @@ internal fun GalleryScreen(
                         onCollapseStacksChange = onCollapseStacksChange,
                         modifier = Modifier,
                     )
-                    if (semanticDegradedNotice) {
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 10.dp),
-                            shape = RoundedCornerShape(PicTagTokens.radiusSmall),
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Icon(
-                                    Icons.Default.Info,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Text(
-                                    "当前使用标签搜索：图像与文本向量不在同一空间（语义模型不兼容），" +
-                                        "结果不代表语义相似度",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                    }
-                    if (semanticFallbackActive) {
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 10.dp),
-                            shape = RoundedCornerShape(PicTagTokens.radiusSmall),
-                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.30f)),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Icon(
-                                    Icons.Default.AutoAwesome,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Text(
-                                    if (semanticOutcome.semanticActive) {
-                                        "AI 已按中文语境与画面匹配以下 ${semanticHits.size} 项（无需精确标签名）"
-                                    } else {
-                                        "标签匹配到 ${semanticHits.size} 项（语义模型不兼容，未参与排序）"
-                                    },
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                )
-                            }
-                        }
-                    } else if (extraSemanticHits.isNotEmpty()) {
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 10.dp),
-                            shape = RoundedCornerShape(PicTagTokens.radiusMedium),
-                            color = MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.88f),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f)),
-                        ) {
-                            Column(modifier = Modifier.padding(vertical = 10.dp)) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Icon(
-                                        Icons.Default.AutoAwesome,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                    Text(
-                                        "AI 画面语境补充匹配 (${extraSemanticHits.size}) · 点击直达",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.primary,
-                                    )
-                                }
-                                Spacer(Modifier.height(8.dp))
-                                LazyRow(
-                                    contentPadding = PaddingValues(horizontal = 12.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    val extraItems = extraSemanticHits.map { it.item }
-                                    lazyRowItemsIndexed(extraSemanticHits, key = { _, h -> h.item.id }) { idx, hit ->
-                                        val pct = (hit.score * 100f).roundToInt().coerceIn(1, 99)
-                                        Surface(
-                                            onClick = { onOpenItems(extraItems, idx) },
-                                            shape = RoundedCornerShape(10.dp),
-                                            color = MaterialTheme.colorScheme.surfaceContainer,
-                                            modifier = Modifier.width(92.dp),
-                                        ) {
-                                            Column {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .aspectRatio(1f),
-                                                ) {
-                                                    MediaThumb(
-                                                        item = hit.item,
-                                                        viewModel = viewModel,
-                                                        modifier = Modifier.fillMaxSize(),
-                                                    )
-                                                    Surface(
-                                                        shape = CircleShape,
-                                                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.88f),
-                                                        modifier = Modifier
-                                                            .align(Alignment.TopEnd)
-                                                            .padding(4.dp),
-                                                    ) {
-                                                        Text(
-                                                            "$pct%",
-                                                            style = PicTagType.monoNumber.copy(fontSize = 9.sp),
-                                                            color = MaterialTheme.colorScheme.onPrimary,
-                                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                                                        )
-                                                    }
-                                                }
-                                                Text(
-                                                    hit.item.name,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
             }
 
@@ -821,15 +641,12 @@ internal fun GalleryScreen(
                         fadeOut(tween(90, easing = FastOutSlowInEasing))
                 },
                 label = "layout",
-                modifier = Modifier
-                    .fillMaxSize()
-                    .nestedScroll(smoothParallax.connection),
+                modifier = Modifier.fillMaxSize(),
             ) { mode ->
                 val itemKeyFn = pagedItems.itemKey { it.id }
                 val itemContentTypeFn = pagedItems.itemContentType { it.type }
                 val expandedMembersCount = expandedMatch?.third?.second?.size ?: 0
                 val scrollbarTotalCount = when {
-                    semanticFallbackActive -> semanticHits.size
                     expandedMatch != null -> pagedItems.itemCount + expandedMembersCount
                     else -> pagedItems.itemCount
                 }
@@ -914,29 +731,6 @@ internal fun GalleryScreen(
                                             noFilters = noFilters,
                                             onGoToGallery = onGoToGallery,
                                             onImport = onImport,
-                                        )
-                                    }
-                                } else if (semanticFallbackActive) {
-                                    items(
-                                        count = semanticHits.size,
-                                        key = { idx -> "sem_${semanticHits[idx].item.id}" },
-                                        contentType = { idx -> semanticHits[idx].item.type },
-                                    ) { index ->
-                                        val item = semanticHits[index].item
-                                        MediaCard(
-                                            item = item,
-                                            viewModel = viewModel,
-                                            selectionMode = selectionMode,
-                                            selected = item.id in selectedIds,
-                                            onClick = {
-                                                if (selectionMode) toggleSelection(item.id)
-                                                else onOpenItems(hitItemsList, index)
-                                            },
-                                            onLongClick = { startSelection(item.id) },
-                                            onToggleFavorite = { onToggleFavorite(item.id, item.favorite) },
-                                            compactTile = denseGrid,
-                                            masonryMode = true,
-                                            enableLongClick = true,
                                         )
                                     }
                                 } else if (expandedMatch != null) {
@@ -1162,7 +956,7 @@ internal fun GalleryScreen(
                                                 item = item,
                                                 viewModel = viewModel,
                                                 selectionMode = selectionMode,
-                                                selected = item.id in selectedIds,
+                                                selected = selectionMode && item.id in selectedIdLookup,
                                                 onClick = {
                                                     if (SystemClock.uptimeMillis() - lastLongPressSelectAtMs >= 240L) {
                                                         if (selectionMode) toggleSelection(item.id)
@@ -1282,29 +1076,6 @@ internal fun GalleryScreen(
                                             noFilters = noFilters,
                                             onGoToGallery = onGoToGallery,
                                             onImport = onImport,
-                                        )
-                                    }
-                                } else if (semanticFallbackActive) {
-                                    items(
-                                        count = semanticHits.size,
-                                        key = { idx -> "sem_g_${semanticHits[idx].item.id}" },
-                                        contentType = { idx -> semanticHits[idx].item.type },
-                                    ) { index ->
-                                        val item = semanticHits[index].item
-                                        MediaCard(
-                                            item = item,
-                                            viewModel = viewModel,
-                                            selectionMode = selectionMode,
-                                            selected = item.id in selectedIds,
-                                            onClick = {
-                                                if (selectionMode) toggleSelection(item.id)
-                                                else onOpenItems(hitItemsList, index)
-                                            },
-                                            onLongClick = { startSelection(item.id) },
-                                            onToggleFavorite = { onToggleFavorite(item.id, item.favorite) },
-                                            compactTile = denseGrid,
-                                            masonryMode = false,
-                                            enableLongClick = true,
                                         )
                                     }
                                 } else if (expandedMatch != null) {
@@ -1530,7 +1301,7 @@ internal fun GalleryScreen(
                                                 item = item,
                                                 viewModel = viewModel,
                                                 selectionMode = selectionMode,
-                                                selected = item.id in selectedIds,
+                                                selected = selectionMode && item.id in selectedIdLookup,
                                                 onClick = {
                                                     if (SystemClock.uptimeMillis() - lastLongPressSelectAtMs >= 240L) {
                                                         if (selectionMode) toggleSelection(item.id)
@@ -1577,26 +1348,6 @@ internal fun GalleryScreen(
                                             noFilters = noFilters,
                                             onGoToGallery = onGoToGallery,
                                             onImport = onImport,
-                                        )
-                                    }
-                                } else if (semanticFallbackActive) {
-                                    items(
-                                        count = semanticHits.size,
-                                        key = { idx -> "sem_l_${semanticHits[idx].item.id}" },
-                                        contentType = { idx -> semanticHits[idx].item.type },
-                                    ) { index ->
-                                        val item = semanticHits[index].item
-                                        MediaRow(
-                                            item = item,
-                                            viewModel = viewModel,
-                                            selectionMode = selectionMode,
-                                            selected = item.id in selectedIds,
-                                            onClick = {
-                                                if (selectionMode) toggleSelection(item.id)
-                                                else onOpenItems(hitItemsList, index)
-                                            },
-                                            onLongClick = { startSelection(item.id) },
-                                            onToggleFavorite = { onToggleFavorite(item.id, item.favorite) },
                                         )
                                     }
                                 } else if (expandedMatch != null) {
@@ -1733,7 +1484,7 @@ internal fun GalleryScreen(
                                                 item = item,
                                                 viewModel = viewModel,
                                                 selectionMode = selectionMode,
-                                                selected = item.id in selectedIds,
+                                                selected = selectionMode && item.id in selectedIdLookup,
                                                 onClick = {
                                                     when {
                                                         selectionMode -> toggleSelection(item.id)
@@ -1762,30 +1513,14 @@ internal fun GalleryScreen(
             }
         }
 
-        if (showImportFab) {
-            AnimatedVisibility(
+        if (!isFavorites) {
+            GalleryImportButton(
                 visible = !selectionMode,
-                enter = scaleIn(
-                    spring(
-                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                        stiffness = Spring.StiffnessMedium,
-                    ),
-                ) + fadeIn(),
-                exit = scaleOut(tween(PicTagTokens.motionFast)) + fadeOut(),
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 18.dp)
-                    .offset { IntOffset(0, -fabBottomProvider().roundToPx()) },
-            ) {
-                AntigravityLiftoffFab(
-                    icon = Icons.Default.Add,
-                    text = "导入",
-                    expanded = atTop,
-                    activeOrbit = isActivePage,
-                    onClick = onImport,
-                    modifier = Modifier.semantics { contentDescription = "导入图片或视频" },
-                )
-            }
+                expanded = atTop,
+                activeOrbit = animateDecorations,
+                fabBottomProvider = fabBottomProvider,
+                onImport = onImport,
+            )
         }
 
         if (selectionMode) {
@@ -2125,7 +1860,7 @@ internal fun GalleryScreen(
             title = { Text("重新自动打标选中项") },
             text = {
                 Text(
-                    "按当前设置重新识别选中作品。成功后更新 AI 标签，保留手动标签、已屏蔽标签和现有分级。",
+                    "按当前设置重新识别选中作品。成功后更新 AI 标签，保留手动标签、已屏蔽标签和人工分级。",
                 )
             },
             confirmButton = {
@@ -2140,6 +1875,39 @@ internal fun GalleryScreen(
             dismissButton = {
                 TextButton(onClick = { showRetagDialog = false }) { Text("取消") }
             },
+        )
+    }
+}
+
+@Composable
+internal fun BoxScope.GalleryImportButton(
+    visible: Boolean,
+    expanded: Boolean,
+    activeOrbit: Boolean,
+    fabBottomProvider: () -> Dp,
+    onImport: () -> Unit,
+) {
+    AnimatedVisibility(
+        visible = visible,
+        enter = scaleIn(
+            spring(
+                dampingRatio = Spring.DampingRatioMediumBouncy,
+                stiffness = Spring.StiffnessMedium,
+            ),
+        ) + fadeIn(),
+        exit = scaleOut(tween(PicTagTokens.motionFast)) + fadeOut(),
+        modifier = Modifier
+            .align(Alignment.BottomEnd)
+            .padding(end = 18.dp)
+            .offset { IntOffset(0, -fabBottomProvider().roundToPx()) },
+    ) {
+        AntigravityLiftoffFab(
+            icon = Icons.Default.Add,
+            text = "导入",
+            expanded = expanded,
+            activeOrbit = activeOrbit,
+            onClick = onImport,
+            modifier = Modifier.testTag("gallery_import_fab"),
         )
     }
 }
@@ -2170,9 +1938,10 @@ internal fun GalleryEmptyState(
             AntigravityParticleField(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(256.dp),
+                    .height(256.dp)
+                    .testTag("gallery_empty_particles"),
                 intensity = 1.0f,
-                active = false,
+                active = isActivePage,
                 interactive = true,
             )
             Column(
@@ -2198,38 +1967,151 @@ internal fun GalleryEmptyState(
                 }
                 Spacer(Modifier.height(14.dp))
                 Text(
-                    if (isFavorites) "FAVORITE ARCHIVE" else "EXPERIENCE LIFTOFF",
-                    style = PicTagType.monoKicker,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
                     when {
-                        isFavorites && noFilters -> "还没有心标收藏"
+                        isFavorites && noFilters -> "还没有收藏"
                         isFavorites -> "没有匹配的收藏"
-                        noFilters -> "零重力加密图库已就绪"
-                        else -> "没有命中筛选条件的作品"
+                        noFilters -> "图库为空"
+                        else -> "没有匹配的作品"
                     },
-                    style = MaterialTheme.typography.headlineSmall,
-                )
-                Text(
-                    if (isFavorites) {
-                        "点作品右下角的爱心，把钟爱的画面收进这片纯粹画室。"
-                    } else {
-                        "轻点屏幕触发反重力微胶囊环绕 · 导入作品经 AES-256 分块加密保存于本地。"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
                 )
                 if (noFilters) {
+                    Text(
+                        if (isFavorites) "点击作品的爱心即可收藏" else "点右下角的 ＋ 导入图片或视频",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(start = 18.dp, top = 6.dp, end = 18.dp, bottom = 8.dp),
+                    )
+                }
+                if (noFilters && isFavorites) {
                     PrismaticActionButton(
-                        text = if (isFavorites) "前往图库挑选" else "＋ 导入图片 / 视频",
-                        onClick = if (isFavorites) onGoToGallery else onImport,
+                        text = "前往图库",
+                        onClick = onGoToGallery,
                         activeOrbit = false,
                         modifier = Modifier.padding(top = 8.dp),
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun CompactPageHeader(
+    title: String,
+    subtitle: String? = null,
+    activeParticles: Boolean = false,
+    particleIntensity: Float = 0.72f,
+    actions: @Composable RowScope.() -> Unit = {},
+) {
+    Surface(color = MaterialTheme.colorScheme.surface) {
+        Box(Modifier.fillMaxWidth().statusBarsPadding()) {
+            AntigravityParticleField(
+                modifier = Modifier.matchParentSize(),
+                intensity = particleIntensity,
+                active = activeParticles,
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 64.dp)
+                    .padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f).padding(vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        title,
+                        style = MaterialTheme.typography.headlineSmall.copy(fontFamily = PicTagType.DisplaySans),
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    if (!subtitle.isNullOrBlank()) {
+                        Text(
+                            subtitle,
+                            style = PicTagType.monoNumber,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                actions()
+            }
+        }
+    }
+}
+
+@Composable
+private fun GalleryRatingTrack(
+    selected: String,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val accents = LocalPicTagAccents.current
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier = modifier.widthIn(max = 440.dp).fillMaxWidth(),
+        shape = CircleShape,
+        color = colors.surfaceContainerLow,
+        border = BorderStroke(0.75.dp, colors.outlineVariant.copy(alpha = 0.66f)),
+    ) {
+        Row(
+            modifier = Modifier.selectableGroup().padding(horizontal = 3.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            listOf(
+                Triple("all", "全分级", "全部分级"),
+                Triple("no", "常规", "常规"),
+                Triple("yes", "R18", "R18"),
+                Triple("review", "待复核", "待复核"),
+                Triple("confirmed", "隐藏待复", "隐藏待复核"),
+            ).forEach { (value, label, accessibleLabel) ->
+                val active = value == selected
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .clip(CircleShape)
+                        .selectable(selected = active, role = Role.RadioButton, onClick = { onSelect(value) })
+                        .semantics { contentDescription = accessibleLabel },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 1.dp),
+                        shape = CircleShape,
+                        color = if (active) colors.surfaceContainerHigh else androidx.compose.ui.graphics.Color.Transparent,
+                        border = if (active) BorderStroke(1.dp, accentBorderBrush(0.80f)) else null,
+                    ) {
+                        Box(
+                            modifier = Modifier.heightIn(min = 34.dp).then(
+                                if (active) Modifier.background(
+                                    Brush.horizontalGradient(
+                                        listOf(
+                                            accents.particleBlue.copy(alpha = 0.14f),
+                                            accents.particleViolet.copy(alpha = 0.11f),
+                                        ),
+                                    ),
+                                ) else Modifier,
+                            ).padding(horizontal = 2.dp, vertical = 3.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (active) colors.onSurface else colors.onSurfaceVariant,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -2304,61 +2186,6 @@ internal fun GalleryHeader(
     val totalTagRules = selectedTags.size + excludedTags.size
 
     Column(modifier = modifier.fillMaxWidth()) {
-        if (importProgress != null) {
-            val pct = (importProgress.coerceIn(0f, 1f) * 100f).roundToInt().coerceIn(0, 100)
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 8.dp),
-                shape = RoundedCornerShape(PicTagTokens.radiusMedium),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
-                border = BorderStroke(1.dp, prismaticBorderBrush(0.68f)),
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(7.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Icon(
-                            Icons.Default.AutoAwesome,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(15.dp),
-                        )
-                        Text(
-                            progressLabel.ifBlank { "正在导入加密图库…" },
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Surface(
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
-                        ) {
-                            Text(
-                                "$pct%",
-                                style = PicTagType.monoNumber.copy(fontSize = 11.sp),
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                            )
-                        }
-                    }
-                    AntigravityProgressBar(
-                        progress = if (importProgress <= 0f) null else importProgress,
-                        height = 7.dp,
-                    )
-                }
-            }
-        }
-
         // Search Command Capsule + Compact Tag Filter Trigger
         val commandActive = query.isNotEmpty() || totalTagRules > 0
         Surface(
@@ -2412,7 +2239,7 @@ internal fun GalleryHeader(
                 ) {
                     if (query.isEmpty()) {
                         Text(
-                            "搜标签、拼音，或直接中文描述画面…",
+                            "搜索标签、拼音、描述",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -2443,55 +2270,41 @@ internal fun GalleryHeader(
                         )
                     }
                 }
-                // Compact rounded-rectangle boolean tag trigger (no outer ring gap)
-                val tagBtnShape = RoundedCornerShape(10.dp)
-                val tagBtnBg = if (totalTagRules > 0) {
-                    accents.ctaContainer
+                val tagFilterActive = totalTagRules > 0
+                val tagBtnFg = if (tagFilterActive) {
+                    MaterialTheme.colorScheme.onPrimaryContainer
                 } else {
-                    MaterialTheme.colorScheme.surfaceContainer
-                }
-                val tagBtnFg = if (totalTagRules > 0) {
-                    accents.ctaContent
-                } else {
-                    MaterialTheme.colorScheme.onSurface
+                    MaterialTheme.colorScheme.onSurfaceVariant
                 }
                 Box(
                     modifier = Modifier
-                        .clip(tagBtnShape)
-                        .background(tagBtnBg, tagBtnShape)
-                        .border(
-                            width = 1.dp,
-                            color = if (totalTagRules > 0) {
-                                MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
-                            } else {
-                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.78f)
-                            },
-                            shape = tagBtnShape,
-                        )
-                        .clickable(
-                            role = androidx.compose.ui.semantics.Role.Button,
-                            onClick = onOpenTagFilter,
-                        )
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .clip(CircleShape)
+                        .clickable(role = Role.Button, onClick = onOpenTagFilter)
+                        .heightIn(min = 48.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    Surface(
+                        shape = CircleShape,
+                        color = if (tagFilterActive) MaterialTheme.colorScheme.primaryContainer else accents.glass,
+                        contentColor = tagBtnFg,
+                        border = BorderStroke(
+                            0.75.dp,
+                            if (tagFilterActive) accentBorderBrush(0.85f) else accentBorderBrush(0.40f),
+                        ),
                     ) {
-                        Icon(
-                            Icons.Default.LocalOffer,
-                            contentDescription = "打开布尔标签筛选",
-                            tint = tagBtnFg,
-                            modifier = Modifier.size(14.dp),
-                        )
-                        Text(
-                            text = if (totalTagRules == 0) "标签组合" else "组合 $totalTagRules",
-                            style = PicTagType.condensedPill,
-                            fontWeight = FontWeight.Bold,
-                            color = tagBtnFg,
-                            maxLines = 1,
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(Icons.Default.LocalOffer, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Text(
+                                text = if (tagFilterActive) "标签 · $totalTagRules" else "标签",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
             }
@@ -2537,7 +2350,9 @@ internal fun GalleryHeader(
             }
         }
 
-        // Segmented Filter Tracks + One-Tap Untagged / Sparse-Tag Quick Pills
+        var showMoreFilters by rememberSaveable { mutableStateOf(false) }
+        val advancedActive = r18 != "all" || tagCountMode != "all" ||
+            sortBy == "aesthetic" || sortBy == "shuffle"
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2557,173 +2372,188 @@ internal fun GalleryHeader(
                     modifier = Modifier.width(164.dp),
                 )
             }
-            AntigravitySegmentedTrack(
-                options = listOf(
-                    "all" to "全分级",
-                    "no" to "常规",
-                    "yes" to "R18",
-                ),
+            TextButton(
+                onClick = { showMoreFilters = !showMoreFilters },
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text(
+                    when {
+                        showMoreFilters -> "收起筛选"
+                        advancedActive -> "筛选已启用"
+                        else -> "更多筛选"
+                    },
+                )
+            }
+        }
+        if (showMoreFilters) {
+            GalleryRatingTrack(
                 selected = r18,
                 onSelect = onR18Change,
-                modifier = Modifier.width(168.dp),
+                modifier = Modifier.padding(bottom = 4.dp),
             )
-            // Quick补标视图: 无标签 / 少标签(<2)
-            listOf(
-                "untagged" to "无标签",
-                "sparse" to "少标签 <2",
-            ).forEach { (modeVal, label) ->
-                val active = tagCountMode == modeVal
-                Surface(
-                    onClick = {
-                        onTagCountModeChange(if (active) "all" else modeVal)
-                    },
-                    shape = CircleShape,
-                    color = if (active) {
-                        MaterialTheme.colorScheme.tertiaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainerLow
-                    },
-                    border = BorderStroke(
-                        0.75.dp,
-                        if (active) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.82f),
-                    ),
-                    modifier = Modifier.height(36.dp),
-                ) {
-                    Box(
-                        modifier = Modifier.padding(horizontal = 13.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            label,
-                            style = PicTagType.condensedPill,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                            color = if (active) {
-                                MaterialTheme.colorScheme.onTertiaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                        )
-                    }
-                }
-            }
-            if (!isFavorites && onSortChange != null) {
-                val aestheticSorting = sortBy == "aesthetic"
-                Surface(
-                    onClick = {
-                        if (aestheticSorting) onSortChange("time", false) else onSortChange("aesthetic", false)
-                    },
-                    shape = CircleShape,
-                    color = if (aestheticSorting) {
-                        accents.ctaContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainerLow
-                    },
-                    border = BorderStroke(
-                        0.75.dp,
-                        if (aestheticSorting) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.82f),
-                    ),
-                    modifier = Modifier.height(36.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 13.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        Icon(
-                            Icons.Default.AutoAwesome,
-                            contentDescription = "按画质排序",
-                            tint = if (aestheticSorting) accents.ctaContent else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(14.dp),
-                        )
-                        Text(
-                            "精选画质",
-                            style = PicTagType.condensedPill,
-                            fontWeight = if (aestheticSorting) FontWeight.Bold else FontWeight.Medium,
-                            color = if (aestheticSorting) accents.ctaContent else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-                val shuffling = sortBy == "shuffle"
-                Surface(
-                    onClick = {
-                        if (shuffling) onReshuffle() else onSortChange("shuffle", false)
-                    },
-                    shape = CircleShape,
-                    color = if (shuffling) {
-                        accents.ctaContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainerLow
-                    },
-                    border = BorderStroke(
-                        0.75.dp,
-                        if (shuffling) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.82f),
-                    ),
-                    modifier = Modifier.height(36.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 13.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        Icon(
-                            if (shuffling) Icons.Default.Refresh else Icons.Default.Shuffle,
-                            contentDescription = if (shuffling) "换一批随机排序" else "切换随机漫游",
-                            tint = if (shuffling) accents.ctaContent else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(14.dp),
-                        )
-                        Text(
-                            if (shuffling) "换一批" else "随机漫游",
-                            style = PicTagType.condensedPill,
-                            fontWeight = if (shuffling) FontWeight.Bold else FontWeight.Medium,
-                            color = if (shuffling) accents.ctaContent else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            }
-            if (showCollapseChip && onCollapseStacksChange != null) {
-                Surface(
-                    onClick = { onCollapseStacksChange(!collapseStacksEnabled) },
-                    shape = CircleShape,
-                    color = if (collapseStacksEnabled) {
-                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f)
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainerLow
-                    },
-                    border = BorderStroke(
-                        0.75.dp,
-                        if (collapseStacksEnabled) {
-                            MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
-                        } else {
-                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.82f)
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // 快捷补标条件
+                listOf(
+                    "untagged" to "无标签",
+                    "sparse" to "少标签 <2",
+                ).forEach { (modeVal, label) ->
+                    val active = tagCountMode == modeVal
+                    Surface(
+                        onClick = {
+                            onTagCountModeChange(if (active) "all" else modeVal)
                         },
-                    ),
-                    modifier = Modifier.height(36.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 13.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        shape = CircleShape,
+                        color = if (active) {
+                            MaterialTheme.colorScheme.tertiaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerLow
+                        },
+                        border = BorderStroke(
+                            0.75.dp,
+                            if (active) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.82f),
+                        ),
+                        modifier = Modifier.height(36.dp),
                     ) {
-                        Icon(
-                            Icons.Default.CollectionsBookmark,
-                            contentDescription = "切换首页套图堆叠",
-                            tint = if (collapseStacksEnabled) {
-                                MaterialTheme.colorScheme.primary
+                        Box(
+                            modifier = Modifier.padding(horizontal = 13.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                label,
+                                style = PicTagType.condensedPill,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                color = if (active) {
+                                    MaterialTheme.colorScheme.onTertiaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        }
+                    }
+                }
+                if (!isFavorites && onSortChange != null) {
+                    val aestheticSorting = sortBy == "aesthetic"
+                    Surface(
+                        onClick = {
+                            if (aestheticSorting) onSortChange("time", false) else onSortChange("aesthetic", false)
+                        },
+                        shape = CircleShape,
+                        color = if (aestheticSorting) {
+                            accents.ctaContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerLow
+                        },
+                        border = BorderStroke(
+                            0.75.dp,
+                            if (aestheticSorting) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.82f),
+                        ),
+                        modifier = Modifier.height(36.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(
+                                Icons.Default.AutoAwesome,
+                                contentDescription = "按画质排序",
+                                tint = if (aestheticSorting) accents.ctaContent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                "精选画质",
+                                style = PicTagType.condensedPill,
+                                fontWeight = if (aestheticSorting) FontWeight.Bold else FontWeight.Medium,
+                                color = if (aestheticSorting) accents.ctaContent else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    val shuffling = sortBy == "shuffle"
+                    Surface(
+                        onClick = {
+                            if (shuffling) onReshuffle() else onSortChange("shuffle", false)
+                        },
+                        shape = CircleShape,
+                        color = if (shuffling) {
+                            accents.ctaContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerLow
+                        },
+                        border = BorderStroke(
+                            0.75.dp,
+                            if (shuffling) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.82f),
+                        ),
+                        modifier = Modifier.height(36.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(
+                                if (shuffling) Icons.Default.Refresh else Icons.Default.Shuffle,
+                                contentDescription = if (shuffling) "换一批随机排序" else "切换随机漫游",
+                                tint = if (shuffling) accents.ctaContent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                if (shuffling) "换一批" else "随机漫游",
+                                style = PicTagType.condensedPill,
+                                fontWeight = if (shuffling) FontWeight.Bold else FontWeight.Medium,
+                                color = if (shuffling) accents.ctaContent else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+                if (showCollapseChip && onCollapseStacksChange != null) {
+                    Surface(
+                        onClick = { onCollapseStacksChange(!collapseStacksEnabled) },
+                        shape = CircleShape,
+                        color = if (collapseStacksEnabled) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerLow
+                        },
+                        border = BorderStroke(
+                            0.75.dp,
+                            if (collapseStacksEnabled) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
                             } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
+                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.82f)
                             },
-                            modifier = Modifier.size(14.dp),
-                        )
-                        Text(
-                            "堆叠显示",
-                            style = PicTagType.condensedPill,
-                            fontWeight = if (collapseStacksEnabled) FontWeight.Bold else FontWeight.Medium,
-                            color = if (collapseStacksEnabled) {
-                                MaterialTheme.colorScheme.onPrimaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                        )
+                        ),
+                        modifier = Modifier.height(36.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(
+                                Icons.Default.CollectionsBookmark,
+                                contentDescription = "切换首页套图堆叠",
+                                tint = if (collapseStacksEnabled) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                "堆叠显示",
+                                style = PicTagType.condensedPill,
+                                fontWeight = if (collapseStacksEnabled) FontWeight.Bold else FontWeight.Medium,
+                                color = if (collapseStacksEnabled) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        }
                     }
                 }
             }

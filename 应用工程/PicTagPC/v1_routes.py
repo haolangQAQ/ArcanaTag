@@ -1,5 +1,6 @@
-"""ArcanaTag PC v1.0.0 full desktop gallery, search, albums, dedup, series, translation, depth & lock routes."""
+"""ArcanaTag PC v1.1 full desktop gallery, search, albums, dedup, series, translation, depth & lock routes."""
 
+import asyncio
 import base64
 import mimetypes
 import random
@@ -15,13 +16,21 @@ from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-from .arcana_engine import ArcanaMagoTextEncoder, DepthEstimator
+from .arcana_engine import ArcanaMagoTextEncoder, ArcanaVisualEngine, DepthEstimator
 from .config import APP_NAME, APP_VERSION, GITHUB_MODELS_URL, GITHUB_REPO_URL, audit_environment
-from .dedup import backfill_missing_pixel_hashes, scan_exact_duplicates, scan_visual_near_duplicates
+from .dedup import (
+    backfill_missing_pixel_hashes,
+    has_direct_exact_evidence,
+    is_current_pixel_evidence,
+    scan_exact_duplicates,
+    scan_visual_near_duplicates,
+)
+from .media_utils import decode_scene_vectors, file_revision
 from .pinyin_search import matches_query, rank_tags
+from .concept_search import equivalent_values, normalize, parse_query, resolve_alias, tag_groups
 from .security import FULL_DISCLAIMER_TEXT, LockManager
 from .series import scan_series_clusters
-from .taxonomy_mapper import TaxonomyMapper
+from .taxonomy_mapper import get_runtime_mapper
 from .translator import (
     cache_stats,
     clear_cache,
@@ -39,8 +48,8 @@ from .translator import (
 _EXIT_HANDLER: Callable[[], None] | None = None
 _LOCK_MANAGER: LockManager | None = None
 _MAGO_ENCODER: ArcanaMagoTextEncoder | None = None
+_SEARCH_ENGINES = frozenset(engine for _, _, engine in ArcanaVisualEngine.TIER_CONFIGS.values())
 _DEPTH_ESTIMATOR: DepthEstimator | None = None
-_MAPPER: TaxonomyMapper | None = None
 _BACKFILL_STATUS: dict[str, Any] = {"running": False, "done": 0, "total": 0}
 
 
@@ -87,13 +96,12 @@ def _item_to_dict(it: Any, include_vecs: bool = False) -> dict[str, Any]:
 
 
 def attach_v1_routes(app: FastAPI, state: Any) -> None:
-    global _LOCK_MANAGER, _MAGO_ENCODER, _DEPTH_ESTIMATOR, _MAPPER
+    global _LOCK_MANAGER, _MAGO_ENCODER, _DEPTH_ESTIMATOR
     store = state.store
     sec_cfg = store.load_meta("security", {})
     _LOCK_MANAGER = LockManager(sec_cfg)
     _MAGO_ENCODER = ArcanaMagoTextEncoder()
     _DEPTH_ESTIMATOR = DepthEstimator()
-    _MAPPER = TaxonomyMapper()
 
     def _get_settings() -> dict[str, Any]:
         s = _default_settings()
@@ -113,7 +121,7 @@ def attach_v1_routes(app: FastAPI, state: Any) -> None:
         path = request.url.path
         if _LOCK_MANAGER is not None and _LOCK_MANAGER.session_mode == "locked":
             if path not in ("/", "/api/health", "/api/app/exit") and not any(
-                path.startswith(p) for p in ("/static/", "/api/disclaimer", "/api/lock")
+                path.startswith(p) for p in ("/static/", "/api/disclaimer", "/api/lock", "/api/startup/stage/")
             ):
                 return JSONResponse(status_code=423, content={"detail": "应用已锁定，请输入密码解锁", "locked": True})
         if _is_decoy():
@@ -121,9 +129,44 @@ def attach_v1_routes(app: FastAPI, state: Any) -> None:
                 return JSONResponse(status_code=200, content={"items": [], "count": 0, "done": 0, "pending": 0, "decoy": True})
             if path.startswith("/api/thumb/"):
                 return JSONResponse(status_code=404, content={"detail": "Not found"})
+        if path.startswith("/api/") and not path.startswith((
+            "/api/disclaimer", "/api/lock", "/api/health", "/api/startup/stage/", "/api/app/exit",
+        )) and not (path == "/api/settings" and request.method == "GET"):
+            if path != "/api/gallery/query" and not state.ready.is_set():
+                await asyncio.to_thread(state.ready.wait)
+            if state.restore_error:
+                return JSONResponse(status_code=503, content={"detail": "本地队列读取失败，请重新启动应用"})
         return await call_next(request)
 
     router = APIRouter(prefix="/api")
+
+    def _local_aliases() -> dict[str, str]:
+        return {} if _is_decoy() else store.load_meta("search_aliases", {})
+
+    @router.get("/tags/aliases")
+    def list_aliases() -> dict[str, Any]:
+        return {"version": 1, "aliases": _local_aliases()}
+
+    class AliasEdit(BaseModel):
+        alias: str
+        target: str | None = None
+
+    @router.post("/tags/aliases")
+    def edit_alias(request: AliasEdit) -> dict[str, Any]:
+        if _is_decoy():
+            raise HTTPException(status_code=403, detail="请先解锁图库")
+        with state.lock:
+            values = _local_aliases()
+            if request.target is None:
+                values.pop(normalize(request.alias), None)
+            else:
+                try:
+                    key, concept = resolve_alias(request.alias, request.target)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                values[key] = concept
+            store.save_meta("search_aliases", values)
+        return {"version": 1, "aliases": values}
 
     @router.get("/env")
     def api_env() -> dict[str, Any]:
@@ -260,13 +303,33 @@ def attach_v1_routes(app: FastAPI, state: Any) -> None:
         tag_status: str = "all"
         sort: str = "imported_desc"
         offset: int = 0
-        limit: int = 120
+        limit: int = 60
+        shuffle_seed: int = 0
 
     @router.post("/gallery/query")
     def api_gallery_query(req: GalleryQueryReq) -> dict[str, Any]:
         if _is_decoy():
             return {"items": [], "total": 0, "semantic_active": False, "decoy": True}
 
+        if not state.ready.is_set():
+            default_view = (
+                req.view == "all" and req.sort == "imported_desc" and req.media_type == "all" and
+                req.r18_filter == "all" and req.tag_status == "all" and
+                not any((req.search, req.semantic_query, req.include_tags, req.any_tags, req.exclude_tags))
+            )
+            if default_view:
+                offset, limit = max(0, req.offset), min(200, max(1, req.limit))
+                page, total = state.default_page(offset, limit)
+                items = [dict(it.to_api(), match_kind="exact", tag_groups=tag_groups(it.tags, it.concepts)) for it in page]
+                return {
+                    "items": items, "total": total, "offset": offset, "limit": limit,
+                    "next_offset": offset + len(items) if offset + len(items) < total else None,
+                    "matches": {"exact": total, "narrower": 0, "semantic": 0},
+                    "missing_embeddings": 0, "semantic_active": False,
+                }
+            state.ready.wait()
+            if state.restore_error:
+                raise HTTPException(status_code=503, detail="本地队列读取失败，请重新启动应用")
         with state.lock:
             all_items = list(state.queue.values())
 
@@ -291,7 +354,15 @@ def attach_v1_routes(app: FastAPI, state: Any) -> None:
                 if sa.get("favorites_only"):
                     fav_only = True
 
+        aliases = _local_aliases() if req.search or req.semantic_query or inc or any_t or exc else {}
+        query = parse_query(req.search or req.semantic_query, aliases)
+        required = [term for term in query if not term.negative]
+        forbidden = [term for term in query if term.negative]
+        inc_terms = [equivalent_values(tag, aliases) for tag in inc]
+        any_terms = set().union(*(equivalent_values(tag, aliases) for tag in any_t))
+        exclude_terms = set().union(*(equivalent_values(tag, aliases) for tag in exc))
         filtered: list[Any] = []
+        tiers: dict[str, int] = {}
         for it in all_items:
             is_trashed = bool(it.trashed_at)
             if req.view == "trash":
@@ -319,9 +390,18 @@ def attach_v1_routes(app: FastAPI, state: Any) -> None:
                 continue
             if r18_filter == "r18" and not it.is_r18:
                 continue
+            review = it.rating_review and it.manual_r18 is None
+            if (r18_filter == "review" and not review) or (r18_filter == "confirmed" and review):
+                continue
 
             tags = [str(t) for t in (it.tags or [])]
-            tag_set = set(tags)
+            if not query and not inc_terms and not any_terms and not exclude_terms and req.tag_status == "all":
+                filtered.append(it)
+                tiers[it.item_id] = 0
+                continue
+            indexed = {row["name"] for row in it.concepts if not row["id"].startswith("legacy:")}
+            tag_set = {normalize(tag) for tag in tags if tag not in indexed}
+            tag_set.update(normalize(row["id"]) for row in it.concepts if row["name"] in tags)
             if req.tag_status == "untagged" and len(tags) > 0:
                 continue
             if req.tag_status == "few_tags" and len(tags) >= 2:
@@ -329,59 +409,107 @@ def attach_v1_routes(app: FastAPI, state: Any) -> None:
             if req.tag_status == "tagged" and len(tags) == 0:
                 continue
 
-            if inc and not inc.issubset(tag_set):
+            if any(not (allowed & tag_set) for allowed in inc_terms):
                 continue
-            if any_t and not (any_t & tag_set):
+            if any_terms and not (any_terms & tag_set):
                 continue
-            if exc and (exc & tag_set):
+            if exclude_terms & tag_set:
                 continue
 
-            if req.search.strip():
-                q = req.search.strip()
-                if not (matches_query(it.display_name, q) or any(matches_query(t, q) for t in tags)):
-                    continue
+            def lexically_matches(term):
+                if term.values:
+                    return bool(term.values & tag_set)
+                return any(matches_query(value, term.text) for value in [it.display_name, *tags])
 
+            if any(lexically_matches(term) or bool(term.narrower & tag_set) for term in forbidden):
+                continue
+            exact = [lexically_matches(term) for term in required]
+            if all(exact):
+                tiers[it.item_id] = 0
+            elif all(hit or bool(term.narrower & tag_set) for hit, term in zip(exact, required)):
+                tiers[it.item_id] = 1
             filtered.append(it)
 
-        sem_active = False
         sem_scores: dict[str, float] = {}
-        if req.semantic_query.strip() and _MAGO_ENCODER is not None:
-            qvec = _MAGO_ENCODER.encode_query(req.semantic_query.strip())
+        match_times: dict[str, int] = {}
+        semantic_available = False
+        missing_embeddings = 0
+        if req.semantic_query.strip() and _MAGO_ENCODER is not None and required:
+            try:
+                qvec = _MAGO_ENCODER.encode_query(" ".join(term.text for term in required))
+            except (OSError, ValueError, RuntimeError):
+                qvec = None
             if qvec is not None:
-                sem_active = True
-                scored: list[tuple[float, Any]] = []
+                qvec = np.asarray(qvec, dtype=np.float32)
+                norm = np.linalg.norm(qvec)
+                if qvec.shape != (768,) or not np.isfinite(norm) or norm <= 1e-8:
+                    qvec = None
+                else:
+                    qvec = qvec / norm
+            if qvec is not None:
                 for it in filtered:
                     ev = _decode_f16_vec(it.siglip_vec)
-                    if ev and len(ev) == len(qvec):
-                        sim = float(np.dot(np.asarray(ev, dtype=np.float32), qvec))
-                        sem_scores[it.item_id] = round(sim, 4)
-                        scored.append((sim, it))
-                scored.sort(key=lambda x: -x[0])
-                filtered = [x[1] for x in scored]
+                    if it.engine_id not in _SEARCH_ENGINES or not ev or len(ev) != len(qvec):
+                        missing_embeddings += 1
+                        continue
+                    vector = np.asarray(ev, dtype=np.float32)
+                    length = np.linalg.norm(vector)
+                    if not np.isfinite(length) or length <= 1e-8:
+                        missing_embeddings += 1
+                        continue
+                    semantic_available = True
+                    score = float(np.dot(vector / length, qvec))
+                    scenes = decode_scene_vectors(it.scene_vectors, it.duration_ms)
+                    if scenes:
+                        time_ms, scene_score = max(
+                            ((ms, float(np.dot(scene, qvec))) for ms, scene in scenes),
+                            key=lambda entry: entry[1],
+                        )
+                        if scene_score >= score - 0.0001:
+                            match_times[it.item_id] = time_ms
+                        score = max(score, scene_score)
+                    if np.isfinite(score) and score >= 0.07:
+                        sem_scores[it.item_id] = round(score, 4)
+                        tiers.setdefault(it.item_id, 2)
 
-        if not sem_active:
-            if req.sort == "random":
-                random.shuffle(filtered)
-            elif req.sort == "aesthetic_desc":
-                filtered.sort(key=lambda x: float(x.aesthetic_score or 0.0), reverse=True)
-            elif req.sort == "size_desc":
-                filtered.sort(key=lambda x: int(x.size_bytes or 0), reverse=True)
-            elif req.sort == "name_asc":
-                filtered.sort(key=lambda x: str(x.display_name or "").lower())
-            elif req.sort == "tagged_desc":
-                filtered.sort(key=lambda x: float(x.tagged_at or 0.0), reverse=True)
-            else:
-                filtered.sort(key=lambda x: float(x.imported_at or 0.0), reverse=True)
+        filtered = [item for item in filtered if item.item_id in tiers]
+        filtered.sort(key=lambda item: item.item_id)
+        if req.sort == "random":
+            random.Random(req.shuffle_seed).shuffle(filtered)
+        elif req.sort == "aesthetic_desc":
+            filtered.sort(key=lambda item: item.aesthetic_score or 0.0, reverse=True)
+        elif req.sort == "size_desc":
+            filtered.sort(key=lambda item: item.size_bytes or 0, reverse=True)
+        elif req.sort == "name_asc":
+            filtered.sort(key=lambda item: str(item.display_name or "").lower())
+        elif req.sort == "tagged_desc":
+            filtered.sort(key=lambda item: item.tagged_at or 0.0, reverse=True)
+        else:
+            filtered.sort(key=lambda item: item.imported_at or 0.0, reverse=True)
+        filtered.sort(key=lambda item: (
+            tiers[item.item_id], -sem_scores.get(item.item_id, 0.0) if tiers[item.item_id] == 2 else 0.0,
+        ))
 
         total = len(filtered)
-        page = filtered[req.offset : req.offset + req.limit]
-        lite_items = []
-        for it in page:
-            d = _item_to_dict(it, include_vecs=False)
-            if it.item_id in sem_scores:
-                d["semantic_score"] = sem_scores[it.item_id]
-            lite_items.append(d)
-        return {"items": lite_items, "total": total, "semantic_active": sem_active}
+        offset = max(0, req.offset)
+        limit = min(200, max(1, req.limit))
+        items = []
+        labels = ("exact", "narrower", "semantic")
+        for item in filtered[offset:offset + limit]:
+            data = item.to_api()
+            data["tag_groups"] = tag_groups(item.tags, item.concepts)
+            data["match_kind"] = labels[tiers[item.item_id]]
+            if item.item_id in sem_scores:
+                data["semantic_score"] = sem_scores[item.item_id]
+                if item.item_id in match_times:
+                    data["semantic_match_ms"] = match_times[item.item_id]
+            items.append(data)
+        counts = {label: sum(value == index for value in tiers.values()) for index, label in enumerate(labels)}
+        return {
+            "items": items, "total": total, "offset": offset, "limit": limit,
+            "next_offset": offset + len(items) if offset + len(items) < total else None,
+            "matches": counts, "missing_embeddings": missing_embeddings, "semantic_active": semantic_available,
+        }
 
     @router.get("/tags/suggest")
     def api_tags_suggest(q: str = "", limit: int = 30) -> dict[str, Any]:
@@ -396,8 +524,9 @@ def attach_v1_routes(app: FastAPI, state: Any) -> None:
                     continue
                 for t in it.tags or []:
                     counts[t] = counts.get(t, 0) + 1
-        assert _MAPPER is not None
-        ranked = rank_tags(q, _MAPPER, corpus_counts=counts, favorite_tags=favs, limit=limit)
+        mapper = get_runtime_mapper()
+        target = mapper.by_id.get(_local_aliases().get(normalize(q), ""))
+        ranked = rank_tags(target.zh if target else q, mapper, corpus_counts=counts, favorite_tags=favs, limit=limit)
         return {"tags": ranked}
 
     # ---- Item & Batch Operations & Trash ----
@@ -406,6 +535,7 @@ def attach_v1_routes(app: FastAPI, state: Any) -> None:
         suppress_tag: str | None = None
         favorite: bool | None = None
         is_r18: bool | None = None
+        reset_rating: bool = False
         album_ids: list[str] | None = None
 
     @router.post("/items/{item_id}/update")
@@ -415,28 +545,19 @@ def attach_v1_routes(app: FastAPI, state: Any) -> None:
             if not it:
                 raise HTTPException(status_code=404, detail="找不到该媒体项")
             if req.tags is not None:
-                it.tags = list(dict.fromkeys([t.strip() for t in req.tags if t.strip()]))
-                it.manual_tags = list(it.tags)
-            if req.suppress_tag:
-                st = req.suppress_tag.strip()
-                it.tags = [t for t in (it.tags or []) if t != st]
-                it.manual_tags = list(it.tags)
-                if st not in it.suppressed_tags:
-                    it.suppressed_tags.append(st)
-                s = _get_settings()
-                sup = set(s.get("suppressed_tags") or [])
-                sup.add(st)
-                s["suppressed_tags"] = sorted(sup)
-                _save_settings(s)
+                it = it.edit_tags(req.tags)
+            if req.suppress_tag and req.suppress_tag.strip():
+                removed = req.suppress_tag.strip()
+                it = it.edit_tags([tag for tag in it.tags if tag != removed], removed=removed)
             if req.favorite is not None:
                 it.favorite = bool(req.favorite)
-            if req.is_r18 is not None:
-                it.is_r18 = bool(req.is_r18)
-                it.manual_r18 = bool(req.is_r18)
+            if req.reset_rating or req.is_r18 is not None:
+                it = it.edit_rating(None if req.reset_rating else req.is_r18)
             if req.album_ids is not None:
                 it.album_ids = list(dict.fromkeys(req.album_ids))
-            store.save(entries=(it.to_storage(),))
+            state.save_item_locked(it)
             res_item = _item_to_dict(it)
+            res_item["tag_groups"] = tag_groups(it.tags, it.concepts)
         return {"ok": True, "item": res_item}
 
     class BatchReq(BaseModel):
@@ -461,14 +582,12 @@ def attach_v1_routes(app: FastAPI, state: Any) -> None:
                     for t in req.tags:
                         if t.strip() and t.strip() not in cur:
                             cur.append(t.strip())
-                    it.tags = cur
-                    it.manual_tags = list(cur)
+                    it = it.edit_tags(cur)
                 elif req.action == "remove_tags":
                     rem = set(req.tags)
-                    it.tags = [t for t in (it.tags or []) if t not in rem]
-                    it.manual_tags = list(it.tags)
+                    it = it.edit_tags([tag for tag in it.tags if tag not in rem])
                 elif req.action == "set_r18":
-                    it.is_r18 = bool(req.value)
+                    it = it.edit_rating(bool(req.value))
                 elif req.action == "set_favorite":
                     it.favorite = bool(req.value)
                 elif req.action == "add_to_album" and req.album_id:
@@ -482,6 +601,7 @@ def attach_v1_routes(app: FastAPI, state: Any) -> None:
                     state.queue.pop(iid, None)
                     removed.append(iid)
                     continue
+                state.queue[iid] = it
                 updated.append(it.to_storage())
             if updated or removed:
                 store.save(entries=tuple(updated), removed=tuple(removed))
@@ -580,7 +700,8 @@ def attach_v1_routes(app: FastAPI, state: Any) -> None:
             1 for it in items
             if not it.get("trashed_at")
             and (it.get("media_type") or "image") == "image"
-            and not it.get("pixel_hash")
+            and not it.get("is_animated_gif")
+            and not is_current_pixel_evidence(it)
         )
         return {
             "exact_groups": exact,
@@ -589,35 +710,100 @@ def attach_v1_routes(app: FastAPI, state: Any) -> None:
             "backfill": _BACKFILL_STATUS,
         }
 
+    class ExactCleanupReq(BaseModel):
+        keep_id: str
+        remove_ids: list[str]
+        kind: str
+
+    @router.post("/dedup/cleanup")
+    def api_dedup_cleanup(req: ExactCleanupReq) -> dict[str, Any]:
+        if _is_decoy():
+            raise HTTPException(status_code=403, detail="当前模式无法清理")
+        if req.kind not in {"BYTE_IDENTICAL", "NORMALIZED_PIXEL_IDENTICAL"}:
+            raise HTTPException(status_code=400, detail="精确清理需要直接证据")
+        ids = list(dict.fromkeys(req.remove_ids))
+        with state.lock:
+            keep = state.queue.get(req.keep_id)
+            targets = {iid: state.queue.get(iid) for iid in ids}
+            keep_snapshot = _item_to_dict(keep) if keep else None
+            snapshots = {iid: _item_to_dict(item) for iid, item in targets.items() if item}
+        proven = [
+            iid for iid, item in snapshots.items()
+            if keep_snapshot and has_direct_exact_evidence(keep_snapshot, item, req.kind)
+        ]
+        if not proven:
+            return {"moved": 0, "skipped": len(ids)}
+
+        def still_current(snapshot: dict[str, Any]) -> bool:
+            item = state.queue.get(snapshot["item_id"])
+            return (
+                item is not None and not item.trashed_at
+                and str(item.file_path) == snapshot["source_path"]
+                and item.content_hash == snapshot["content_hash"]
+                and item.pixel_hash == snapshot["pixel_hash"]
+                and item.pixel_hash_version == snapshot["pixel_hash_version"]
+                and item.source_revision == snapshot["source_revision"]
+            )
+
+        with state.lock:
+            if _is_decoy() or not still_current(keep_snapshot):
+                return {"moved": 0, "skipped": len(ids)}
+            moved = [state.queue[iid] for iid in proven if still_current(snapshots[iid])]
+            now = time.time()
+            # Persist first, so a failed write leaves in-memory state intact.
+            store.save(entries=tuple({**item.to_storage(), "trashed_at": now} for item in moved))
+            for item in moved:
+                item.trashed_at = now
+        return {"moved": len(moved), "skipped": len(ids) - len(moved)}
+
     @router.post("/dedup/backfill")
     def api_dedup_backfill() -> dict[str, Any]:
-        if _BACKFILL_STATUS["running"]:
-            return {"ok": True, "already_running": True, "backfill": _BACKFILL_STATUS}
-
-        def _worker():
+        if _is_decoy():
+            raise HTTPException(status_code=403, detail="当前模式无法回填")
+        with state.lock:
+            if _BACKFILL_STATUS["running"]:
+                return {"ok": True, "already_running": True, "backfill": dict(_BACKFILL_STATUS)}
             _BACKFILL_STATUS.update({"running": True, "done": 0, "total": 0})
+
+        def worker():
             try:
                 with state.lock:
-                    q_items = list(state.queue.values())
-                    dicts = [_item_to_dict(it) for it in q_items]
+                    snapshots = [_item_to_dict(it) for it in state.queue.values()]
+                old_hashes = {item["item_id"]: item["content_hash"] for item in snapshots}
 
-                def _cb(done: int, total: int):
-                    _BACKFILL_STATUS["done"] = done
-                    _BACKFILL_STATUS["total"] = total
+                def progress(done: int, total: int):
+                    _BACKFILL_STATUS.update({"done": done, "total": total})
 
-                backfill_missing_pixel_hashes(dicts, on_progress=_cb)
-                updated = []
+                backfill_missing_pixel_hashes(snapshots, on_progress=progress)
                 with state.lock:
-                    for it, d in zip(q_items, dicts):
-                        if d.get("pixel_hash") and d["pixel_hash"] != it.pixel_hash:
-                            it.pixel_hash = d["pixel_hash"]
-                            updated.append(it.to_storage())
-                    if updated:
-                        store.save(entries=tuple(updated))
+                    updates = []
+                    for item in snapshots:
+                        row = state.queue.get(item["item_id"])
+                        if (not row or row.trashed_at or str(row.file_path) != item["source_path"]
+                                or row.content_hash != old_hashes[row.item_id]
+                                or not is_current_pixel_evidence(item)):
+                            continue
+                        fields = {
+                            name: item[name] for name in (
+                                "content_hash", "pixel_hash", "pixel_hash_algorithm",
+                                "pixel_hash_version", "pixel_hash_content_hash", "source_revision",
+                            )
+                        }
+                        fields["block_hash"] = base64.b64decode(item["block_hash_b64"])
+                        if any(getattr(row, name) != value for name, value in fields.items()):
+                            updates.append((row, fields))
+                    store.save(entries=tuple(
+                        {**row.to_storage(), **fields, "block_hash": base64.b64encode(fields["block_hash"]).decode("ascii")}
+                        for row, fields in updates
+                    ))
+                    for row, fields in updates:
+                        for name, value in fields.items():
+                            setattr(row, name, value)
             finally:
-                _BACKFILL_STATUS["running"] = False
+                with state.lock:
+                    _BACKFILL_STATUS["running"] = False
 
-        threading.Thread(target=_worker, daemon=True).start()
+        threading.Thread(target=worker, daemon=True).start()
         return {"ok": True, "started": True}
 
     @router.get("/series/scan")

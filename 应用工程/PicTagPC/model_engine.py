@@ -42,6 +42,7 @@ from .media_utils import (
 )
 from .taxonomy_mapper import (
     TaxonomyMapper,
+    get_runtime_mapper,
     apply_nude_detections,
     fuse_danbooru_scores,
     merge_multi_crop_scores,
@@ -65,13 +66,13 @@ class EngineConfig:
     long_image_crops: bool = True
     profile: str = "AUTO"          # AUTO | FURRY | ANIME
     sensitivity: str = "BALANCED"  # CONCISE | BALANCED | RICH
-    max_tags: int = 24
+    max_tags: int = 0
     include_character_tags: bool = False
     vlm_endpoint: str = ""
     llama_server_path: str = ""
     tier: str = "auto"             # auto | mondo | matto | matto_lite | matto_fortuna
     enable_fortuna: bool = False
-    enable_marqo_nsfw: bool = True
+    enable_marqo_nsfw: bool = True  # Older saved profiles use this key for the content rating toggle.
     suppressed_tags: set[str] | None = None
     extra_model_dirs: list[str] | None = None
 
@@ -106,16 +107,25 @@ class TaggedItemResult:
     ocr_text: str = ""
     block_hash: bytes = b""
     siglip_vec: bytes = b""
+    scene_vectors: bytes = b""
     dinov2_vec: bytes = b""
     vlm_used: bool = False
     models_used: list[str] = field(default_factory=list)
     raw_top_scores: list[tuple[str, float]] = field(default_factory=list)
     pixel_hash: str = ""
+    pixel_hash_algorithm: str = ""
+    pixel_hash_version: int = 0
+    pixel_hash_content_hash: str = ""
+    source_revision: str = ""
     emb_sem: list[float] | None = None
     emb_vis: list[float] | None = None
     char_emb: list[float] | None = None
     engine_id: str = ""
     nsfw_score: float = 0.0
+    rating_review: bool = False
+    sampled_ms: list[int] = field(default_factory=list)
+    concepts: list[dict] = field(default_factory=list)
+    timed_tags: list[dict] = field(default_factory=list)
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
@@ -370,8 +380,12 @@ def _cleanup_gpu() -> None:
 class PicTagEngine:
     """Runs 3-stage VRAM-safe multi-model inference on a batch of media files."""
 
+    @property
+    def mapper(self) -> TaxonomyMapper:
+        return self._mapper if self._mapper is not None else get_runtime_mapper()
+
     def __init__(self, mapper: TaxonomyMapper | None = None) -> None:
-        self.mapper = mapper or TaxonomyMapper()
+        self._mapper = mapper
         self.peak_vram_mb = 0
         self._last_vram_ts = 0.0
         self._last_vram_mb = 0
@@ -477,7 +491,7 @@ class PicTagEngine:
         on_item: Callable[[Path, TaggedItemResult | None, str], None] | None,
     ) -> list[TaggedItemResult]:
         from .arcana_engine import ArcanaVisualEngine
-        from .media_utils import compute_normalized_pixel_hash
+        from .media_utils import PIXEL_HASH_ALGORITHM, PIXEL_HASH_VERSION, file_revision, read_exact_evidence
 
         engine = ArcanaVisualEngine(mapper=self.mapper, extra_dirs=cfg.extra_model_dirs)
         total = len(paths)
@@ -489,14 +503,18 @@ class PicTagEngine:
             self._check_cancel(cancel_event)
             self._report(on_progress, "Arcana 视觉打标", idx, total, p.name)
             try:
+                before = file_revision(p)
                 dec = decode_media(p)
-                chash = sha256_file(p)
+                chash, px_hash, revision = read_exact_evidence(
+                    p, pixel=dec.media_type == "image" and not dec.is_animated_gif,
+                )
+                if revision != before:
+                    raise OSError("Source changed while opening media")
                 phash = compute_perceptual_hash(dec.rep_image)
-                px_hash = compute_normalized_pixel_hash(dec.rep_image)
                 thumb = make_thumbnail_jpeg(dec.rep_image)
                 b_sig = compute_block_signature(dec.rep_image)
 
-                views = list(dec.frames[:4])
+                views = list(dec.frames)
                 if cfg.long_image_crops and dec.media_type == "image" and not dec.is_animated_gif:
                     crops = extract_detail_crops(dec.rep_image)
                     if crops:
@@ -515,8 +533,11 @@ class PicTagEngine:
                     profile=cfg.profile,
                     sensitivity=cfg.sensitivity,
                     max_tags=cfg.max_tags,
+                    sampled_ms=dec.sampled_ms,
+                    duration_ms=dec.duration_ms or 0,
+                    source_path=p,
                 )
-                tags = inf["tags"][: cfg.max_tags]
+                tags = inf["tags"]
                 item_res = TaggedItemResult(
                     file_path=p,
                     display_name=p.name,
@@ -542,11 +563,20 @@ class PicTagEngine:
                     dinov2_vec=encode_float16_vector(np.asarray(inf["emb_vis"], dtype=np.float32)),
                     models_used=[inf["engine_id"]],
                     pixel_hash=px_hash,
+                    pixel_hash_algorithm=PIXEL_HASH_ALGORITHM if px_hash else "",
+                    pixel_hash_version=PIXEL_HASH_VERSION if px_hash else 0,
+                    pixel_hash_content_hash=chash if px_hash else "",
+                    source_revision=revision,
                     emb_sem=inf["emb_sem"],
                     emb_vis=inf["emb_vis"],
                     char_emb=inf["char_emb"],
                     engine_id=inf["engine_id"],
                     nsfw_score=float(inf["nsfw_score"]),
+                    rating_review=bool(inf.get("rating_review", False)),
+                    sampled_ms=inf.get("sampled_ms", dec.sampled_ms),
+                    concepts=inf.get("concepts", []),
+                    timed_tags=inf.get("timed_tags", []),
+                    scene_vectors=inf.get("scene_vectors", b""),
                 )
                 results.append(item_res)
                 if on_item is not None:
@@ -1413,6 +1443,8 @@ class PicTagEngine:
                 vlm_used=vlm_used,
                 models_used=models_used_all[i],
                 raw_top_scores=res.raw_top_scores,
+                concepts=res.concepts,
+                sampled_ms=dec.sampled_ms,
             )
             results.append(item_result)
             if on_item is not None:

@@ -114,7 +114,7 @@ internal fun ImageCropOverlay(
         }
     }
 
-    val faceBoxCoords = LocalAiFeatureSummaries.current[item.id]?.faceBoxNorm
+    val faceBoxCoords = LocalAiFeatureSummaries.current.value[item.id]?.faceBoxNorm
         ?.split(',')
         ?.mapNotNull { it.toFloatOrNull() }
         ?.takeIf { it.size == 4 && it[2] > it[0] && it[3] > it[1] }

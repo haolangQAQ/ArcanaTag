@@ -104,14 +104,15 @@ object MangaGgufTranslator {
      * 两侧都不可用返回 null（调用方回落到 ONNX）。
      */
     fun resolveVariant(context: Context, preferHighQuality: Boolean = false): File? {
-        val light = modelFile(context, false).takeIf { isValid(it, MIN_LIGHT_BYTES) }
+        val light = TranslationPack.active(context)
+            ?: modelFile(context, false).takeIf { isValid(it, MIN_LIGHT_BYTES) }
         val hq = modelFile(context, true).takeIf { isValid(it, MIN_HQ_BYTES) }
         return if (preferHighQuality) hq ?: light else light ?: hq
     }
 
     /** 已安装的档位（文件存在且大小合理，或 APK 内置 0.6B）。 */
     fun installedVariants(context: Context): List<String> = buildList {
-        if (isValid(modelFile(context, false), MIN_LIGHT_BYTES) || hasBundledLightAsset(context)) {
+        if (TranslationPack.active(context) != null || isValid(modelFile(context, false), MIN_LIGHT_BYTES) || hasBundledLightAsset(context)) {
             add(FILE_LIGHT)
         }
         if (isValid(modelFile(context, true), MIN_HQ_BYTES)) add(FILE_HQ)
@@ -502,6 +503,30 @@ object MangaGgufTranslator {
         return out.trim()
     }
 
+    /** Never point the live translator at a staged file until native load and generation succeed. */
+    internal suspend fun checkAndInstall(staged: File, target: File) = mutex.withLock {
+        val sample = "おはようございます。"
+        try {
+            val output = Llama.complete(
+                model = ensureModelLocked(staged), prompt = buildDirectRetryPrompt(sample),
+                systemPrompt = SYSTEM_PROMPT_DIRECT, maxTokens = 48,
+            )
+            val text = cleanOutput(output.text)
+            check(text.any { it in '一'..'鿿' } && !isUntranslatedJapanese(sample, text) && !isRefusalOutput(text)) {
+                "试译未通过，已保留原模型"
+            }
+        } finally {
+            val current = model
+            if (current != null) runCatching { Llama.releaseModel(current) }
+            model = null
+            loadedFile = null
+        }
+        currentCoroutineContext().ensureActive()
+        java.nio.file.Files.move(staged.toPath(), target.toPath(),
+            java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        Unit
+    }
+
     private suspend fun ensureModelLocked(file: File): LlamaModel {
         releaseJob?.cancel()
         val current = model
@@ -558,6 +583,6 @@ object MangaGgufTranslator {
             } else {
                 "已就绪（待首次调用）"
             }
-            State.MISSING -> "未安装（请推送 GGUF）"
+            State.MISSING -> "未安装（可在关于页导入 GGUF）"
         }
 }

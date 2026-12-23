@@ -29,6 +29,11 @@ object TaggingGates {
      * @param gateProbs student_pro 的 gate 输出（[0]=NSFW 门控）
      * @param scores    已融合的标签分数
      */
+    /**
+     * LEGACY: the NudeNet model was removed from assets; production tagging no longer calls this gate.
+     * Kept for old unit fixtures only.
+     */
+    @Deprecated("Legacy NudeNet gate; model removed and production has no caller.")
     fun shouldRunNudeNet(gateProbs: FloatArray, scores: Map<String, Float>): Boolean {
         if (gateProbs.getOrNull(0)?.let { it >= NUde_GATE_MIN } == true) return true
         return NUDE_HINT_TAGS.any { (scores[it] ?: 0f) >= NUDE_TAG_MIN }
@@ -44,13 +49,9 @@ object TaggingGates {
         return TEXT_HINT_TAGS.any { (scores[it] ?: 0f) >= TEXT_TAG_MIN }
     }
 
-    /**
-     * 批量打标是否要跑多视野裁剪（TTA）。
-     * 批量默认关闭：一图多跑 2~4 遍 student_pro 是批量打标最大的耗时来源；
-     * 只在单图手动「精标」（HIGH 模式）时保留。
-     */
-    fun shouldRunMultiCrop(mode: TaggingMode, manualPrecise: Boolean): Boolean =
-        manualPrecise && mode == TaggingMode.HIGH
+    /** 精细档对每张静图取局部，智能档再由全图分数决定，快速档只跑全图。 */
+    fun shouldRunMultiCrop(mode: TaggingMode, @Suppress("UNUSED_PARAMETER") manualPrecise: Boolean): Boolean =
+        mode != TaggingMode.FAST
 
     /**
      * 单张图处理失败时，是否应该**就地隔离并继续下一张**。

@@ -145,17 +145,14 @@ class P3SpeedAndP0PolicyTest {
     // ── 4. 多视野裁剪 ──────────────────────────────────────────────────
 
     @Test
-    fun `multi crop disabled for batch tagging`() {
-        assertFalse(
-            "批量（非手动精标）即使 HIGH 也不跑 TTA",
-            TaggingGates.shouldRunMultiCrop(TaggingMode.HIGH, manualPrecise = false),
-        )
-        assertFalse(TaggingGates.shouldRunMultiCrop(TaggingMode.CASCADE, manualPrecise = false))
+    fun `batch high and cascade enable detail passes while fast stays single view`() {
+        assertTrue(TaggingGates.shouldRunMultiCrop(TaggingMode.HIGH, manualPrecise = false))
+        assertTrue(TaggingGates.shouldRunMultiCrop(TaggingMode.CASCADE, manualPrecise = false))
         assertFalse(TaggingGates.shouldRunMultiCrop(TaggingMode.FAST, manualPrecise = false))
     }
 
     @Test
-    fun `multi crop enabled only for manual precise`() {
+    fun `manual precision respects the selected mode`() {
         assertTrue(
             "单图手动精标才启用 TTA",
             TaggingGates.shouldRunMultiCrop(TaggingMode.HIGH, manualPrecise = true),

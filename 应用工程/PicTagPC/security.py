@@ -10,7 +10,7 @@ from typing import Any
 
 PBKDF2_ITERATIONS = 120_000
 
-FULL_DISCLAIMER_TEXT = """ArcanaTag 桌面端 v1.0.0 使用协议与免责声明
+FULL_DISCLAIMER_TEXT = """ArcanaTag 桌面端 v1.1 使用协议与免责声明
 
 1. 本地离线与隐私承诺
 ArcanaTag 是一款纯本地优先的个人图库整理与 AI 辅助打标工具。您的图片、视频、动图、标签库、相册、查重哈希与缓存数据均保存在本地设备，绝不会自动上传至任何作者服务器，也坚决不会使用您的图库素材训练任何 AI 模型。

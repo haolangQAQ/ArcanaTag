@@ -16,6 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.pictag.app.TransferUiState
+import com.pictag.app.data.displayFraction
 
 /** 导入进度卡片，提供暂停/继续/取消。 */
 @Composable
@@ -47,10 +48,15 @@ internal fun ImportProgressHudCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            LinearProgressIndicator(
-                progress = { state.fraction.coerceIn(0f, 1f) },
-                modifier = Modifier.fillMaxWidth(),
-            )
+            val progress = state.displayFraction
+            if (progress != null) {
+                LinearProgressIndicator(
+                    progress = { progress },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else if (!state.paused) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,

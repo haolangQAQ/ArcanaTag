@@ -2,6 +2,11 @@ package com.pictag.app.data
 
 import androidx.compose.runtime.Immutable
 
+internal const val MAX_NUMBERED_TAG_LIMIT = 34
+
+/** Zero selects the rightmost, unlimited position. Old jobs had no explicit limit. */
+internal fun Int.asAutomaticTagLimit(): Int = takeIf { it in 1..MAX_NUMBERED_TAG_LIMIT } ?: 0
+
 enum class TaggingMode {
     FAST,
     HIGH,
@@ -14,10 +19,28 @@ enum class TaggingProfile {
     ANIME,
 }
 
-enum class TaggingSensitivity(val thresholdDelta: Float, val maxTags: Int) {
-    STRICT(thresholdDelta = 0.06f, maxTags = 18),
-    BALANCED(thresholdDelta = 0.0f, maxTags = 26),
-    RECALL(thresholdDelta = -0.05f, maxTags = 34),
+enum class TaggingSensitivity(val thresholdDelta: Float) {
+    STRICT(0.06f),
+    BALANCED(0.0f),
+    RECALL(-0.05f);
+
+    /** Zero means that the legacy quantity setting has no effect on new jobs. */
+    val maxTags: Int get() = 0
+
+    internal fun resolveAutomaticLimit(explicit: Int?, legacy: Int?): Int {
+        if (explicit != null) return explicit.asAutomaticTagLimit()
+        val oldPreset = when (this) {
+            STRICT -> 18
+            BALANCED -> 26
+            RECALL -> 34
+        }
+        return legacy?.takeIf { it in 1 until MAX_NUMBERED_TAG_LIMIT && it != oldPreset } ?: 0
+    }
+
+    companion object {
+        internal fun fromStored(name: String?): TaggingSensitivity =
+            entries.firstOrNull { it.name == name } ?: BALANCED
+    }
 }
 
 enum class TaggingAcceleration {
@@ -88,7 +111,12 @@ data class TaggingOptions(
     val sensitivity: TaggingSensitivity = TaggingSensitivity.BALANCED,
     val maxTags: Int = sensitivity.maxTags,
     val includeCharacterTags: Boolean = false,
-    val enableFurryJtp: Boolean = true,
+    /**
+     * hotfix.14: the bundled e621 helper head (logits_j) fires on blank input, so the
+     * "furry detail" pass is now opt-in for furry libraries. It also needs WD support
+     * or a confirmed furry subject before any jtp score can add a label.
+     */
+    val enableFurryJtp: Boolean = false,
     val thresholdOverrides: Map<String, Float> = emptyMap(),
     /** 设备内存档位（GB）：>=16 全量双模型融合；8/12 默认按路由触发。 */
     val memoryTierGb: Int = 8,
@@ -107,16 +135,70 @@ data class TaggingOptions(
      * 输入尺寸、模型资产都由它决定，预处理不能再写死 448。
      */
     val visualEngineId: String = "",
+    val automaticTagLimit: Int = 0,
+    /** Explicit maintenance job only. Never persist as a tagging default for imports. */
+    val repairSubjectsOnly: Boolean = false,
+    /**
+     * hotfix.15: explicit "clear then retag" mode. Before the retag job is queued, automatic
+     * tags / auto grading / auto concept rows are cleared inside the job-creation transaction.
+     */
+    val clearBeforeRetag: Boolean = false,
+    /** Only with [clearBeforeRetag]: also delete manual tags, suppressed tags and manual rating. */
+    val clearManualTags: Boolean = false,
 ) {
+    /** Legacy display compatibility only. Recognition uses per-concept thresholds. */
     val clampedMaxTags: Int
         get() = maxTags.coerceIn(1, 34)
 
     val useHighAccuracy: Boolean
         get() = mode == TaggingMode.HIGH || mode == TaggingMode.CASCADE
 
+    @Deprecated("Use VideoSampling.frameTimesUs; kept as a compatibility layer for old callers/tests.")
     val videoFrameCount: Int
-        get() = if (videoKeyframes) 6 else 12
+        get() = if (videoKeyframes) 8 else 12
+
+    /** Only reduce short-video sampling in the existing FAST keyframe mode. */
+    @Deprecated("Use VideoSampling.frameTimesUs; kept as a compatibility layer for old callers/tests.")
+    internal fun videoFrameBudget(durationMs: Long): Int = when {
+        mode != TaggingMode.FAST || !videoKeyframes -> videoFrameCount
+        durationMs in 1L until 15_000L -> 5
+        durationMs in 15_000L until 90_000L -> 6
+        else -> videoFrameCount
+    }
 }
+
+/**
+ * Time-based frame sampling policy (hotfix.15): 1 frame per second, with a floor of 3
+ * frames for very short clips and a hard ceiling so long videos do not explode inference
+ * cost. Replaces the duration-independent 5/6/8/12 fixed counts on the tagging paths.
+ */
+object VideoSampling {
+    const val FPS = 1.0
+    const val MIN_FRAMES = 3
+    const val MAX_FRAMES = 240
+
+    fun frameTimesUs(durationMs: Long): List<Long> {
+        if (durationMs <= 0L) return listOf(0L)
+        val durationUs = durationMs * 1000L
+        val last = durationUs - 1L
+        val wanted = kotlin.math.ceil(durationMs / 1000.0 * FPS).toInt()
+        if (wanted in MIN_FRAMES..MAX_FRAMES) {
+            return (0 until wanted).map { (it * 1_000_000L).coerceAtMost(last) }.distinct()
+        }
+        val n = wanted.coerceIn(MIN_FRAMES, MAX_FRAMES)
+        return (0 until n).map { (it.toDouble() / (n - 1) * last).toLong() }.distinct()
+    }
+}
+
+/** At most two additional probes in the widest untested intervals of a short-video plan. */
+internal fun fastVideoSupplementalTimesUs(primary: List<Long>, maxProbes: Int = 2): List<Long> =
+    primary.zipWithNext().mapNotNull { (start, end) ->
+        val gap = end - start
+        if (gap > 1L) gap to start + gap / 2L else null
+    }.sortedByDescending { it.first }
+        .take(maxProbes.coerceIn(0, 2))
+        .map { it.second }
+        .sorted()
 
 data class PendingImport(
     val uris: List<android.net.Uri>,
@@ -203,7 +285,7 @@ enum class PerformanceTier(val key: String, val label: String, val tierGb: Int) 
         AUTO -> "根据设备内存与温控自动匹配最佳模型"
         LOW -> "使用 Arcana-Matto Lite，极致轻量省电，适合快速批量打标"
         MID -> "使用 Arcana-Matto，精度与速度均衡（推荐）"
-        HIGH -> "使用 Arcana-Matto + Arcana-Fortuna，启用完整视觉特征解析"
+        HIGH -> "使用 Arcana-Matto 与 WD 联合打标（Arcana-Fortuna 侧挂计算当前已暂停）"
     }
 
     /** 该档位在设置页展示的模型名（不暴露内部版本号）。 */
@@ -211,7 +293,7 @@ enum class PerformanceTier(val key: String, val label: String, val tierGb: Int) 
         AUTO -> "自动匹配"
         LOW -> "Arcana-Matto Lite"
         MID -> "Arcana-Matto"
-        HIGH -> "Arcana-Matto + Arcana-Fortuna"
+        HIGH -> "Arcana-Matto + WD"
     }
 
     /**
@@ -265,8 +347,7 @@ fun AppSettings.resolveMemoryTierGb(
 }
 
 fun AppSettings.toTaggingOptions(memoryTierGb: Int = 8): TaggingOptions {
-    val resolvedSensitivity = runCatching { TaggingSensitivity.valueOf(taggingSensitivity) }
-        .getOrDefault(TaggingSensitivity.BALANCED)
+    val resolvedSensitivity = TaggingSensitivity.fromStored(taggingSensitivity)
     return TaggingOptions(
         mode = runCatching { TaggingMode.valueOf(taggingMode) }
             .getOrDefault(TaggingMode.FAST),
@@ -279,7 +360,7 @@ fun AppSettings.toTaggingOptions(memoryTierGb: Int = 8): TaggingOptions {
         profile = runCatching { TaggingProfile.valueOf(taggingProfile) }
             .getOrDefault(TaggingProfile.AUTO),
         sensitivity = resolvedSensitivity,
-        maxTags = if (taggingMaxTags in 1..34) taggingMaxTags else resolvedSensitivity.maxTags,
+        automaticTagLimit = taggingMaxTags.asAutomaticTagLimit(),
         includeCharacterTags = taggingIncludeCharacters,
         enableFurryJtp = enableFurryJtp,
         thresholdOverrides = tagThresholds,

@@ -22,6 +22,10 @@ data class MediaFilterState(
     val collapseClusterStacks: Boolean = false,
     /** 自动堆叠的相册 id（来自 DataStore 总开关 + 单夹显式关闭）。 */
     val autoStackAlbumIds: Set<Long> = emptySet(),
+    // Ephemeral. UI and SQL use the same cover assignment, including overlapping albums.
+    internal val stackCoverIds: Set<Long>? = null,
+    internal val queryTerms: List<ConceptTerm> = emptyList(),
+    internal val tagTerms: Map<String, ConceptTerm> = emptyMap(),
 ) {
     val hasActiveCriteria: Boolean
         get() = favoritesOnly ||
@@ -60,6 +64,8 @@ data class MediaFilterState(
         when (r18) {
             "yes" -> parts += "仅 R18"
             "no" -> parts += "常规"
+            "confirmed" -> parts += "隐藏待复核"
+            "review" -> parts += "分级待复核"
         }
         when (tagCountMode) {
             "untagged" -> parts += "无标签"
@@ -155,6 +161,30 @@ object MediaQueryBuilder {
         )
     }
 
+    private const val gridColumns = "m.id, m.displayName, m.mimeType, m.mediaType, m.encryptedThumbName, " +
+            "m.sizeBytes, m.width, m.height, m.durationMs, m.takenAt, m.importedAt, m.isR18, m.favorite, m.tagStatus, " +
+            "m.tagsUpdatedAt, " +
+            "(SELECT tag FROM media_tag WHERE mediaId = m.id ORDER BY rowid LIMIT 1) AS tagOne, " +
+            "(SELECT tag FROM media_tag WHERE mediaId = m.id ORDER BY rowid LIMIT 1 OFFSET 1) AS tagTwo, " +
+            "(SELECT COUNT(*) FROM media_tag WHERE mediaId = m.id) AS tagCount"
+
+    fun rankedRows(ids: List<Long>): SupportSQLiteQuery {
+        require(ids.size in 1..500)
+        val slots = ids.joinToString(",") { "?" }
+        return SimpleSQLiteQuery(
+            "SELECT $gridColumns FROM media m WHERE m.trashedAt = 0 AND m.id IN ($slots)", ids.toTypedArray(),
+        )
+    }
+
+    fun buildGridQuery(filter: MediaFilterState): SupportSQLiteQuery {
+        val args = ArrayList<Any>()
+        val where = buildWhere(filter, args)
+        return SimpleSQLiteQuery(
+            "SELECT $gridColumns FROM ${fromClause(filter)} WHERE $where ORDER BY ${buildOrderBy(filter)}",
+            args.toTypedArray(),
+        )
+    }
+
     fun buildPreviewQuery(filter: MediaFilterState, limit: Int = 4): SupportSQLiteQuery {
         val args = ArrayList<Any>()
         val where = buildWhere(filter, args)
@@ -196,6 +226,8 @@ object MediaQueryBuilder {
         when (filter.r18) {
             "yes" -> clauses += "m.isR18 = 1"
             "no" -> clauses += "m.isR18 = 0"
+            "confirmed" -> clauses += "(m.ratingReview = 0 OR m.manualR18 IS NOT NULL)"
+            "review" -> clauses += "m.ratingReview = 1 AND m.manualR18 IS NULL"
         }
         when (filter.tagCountMode) {
             "untagged" -> {
@@ -206,16 +238,61 @@ object MediaQueryBuilder {
             }
         }
 
-        val incTags = filter.selectedTags.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        // The encrypted database and older SQLite builds need not ship the JSON extension.
+        // Keep normal IN queries indexed and bind large alias groups as one delimited set.
+        val allTerms = filter.queryTerms + (filter.selectedTags + filter.excludedTags).mapNotNull(filter.tagTerms::get)
+        val compact = allTerms.sumOf { it.ids.size + it.values.size } +
+            filter.selectedTags.size + filter.excludedTags.size + filter.queryTerms.size * 2 > 950
+        fun membership(column: String, values: Set<String>): String {
+            if (compact && values.size > 1) {
+                val encoded = values.map { value ->
+                    value.toByteArray(Charsets.UTF_8).joinToString("") { "%02X".format(it.toInt() and 255) }
+                }
+                args += encoded.joinToString("|", "|", "|")
+                return "instr(?, '|' || hex($column) || '|') > 0"
+            }
+            args.addAll(values)
+            return "$column IN (" + values.joinToString(",") { "?" } + ")"
+        }
+        fun termCondition(term: ConceptTerm): String {
+            val conditions = ArrayList<String>()
+            if (term.ids.isNotEmpty()) {
+                val idMatch = membership("mc.conceptId", term.ids)
+                conditions += "EXISTS (SELECT 1 FROM media_concept mc WHERE mc.mediaId = m.id AND $idMatch " +
+                    "AND EXISTS (SELECT 1 FROM media_tag active WHERE active.mediaId = mc.mediaId AND active.tag = mc.displayName))"
+            }
+            if (term.values.isNotEmpty()) {
+                val nameMatch = membership("mtq.tag", term.values)
+                conditions += "EXISTS (SELECT 1 FROM media_tag mtq WHERE mtq.mediaId = m.id AND $nameMatch " +
+                    "AND NOT EXISTS (SELECT 1 FROM media_concept known WHERE known.mediaId = mtq.mediaId AND known.displayName = mtq.tag AND known.conceptId NOT LIKE 'legacy:%'))"
+            } else {
+                val pattern = "%${escapeLike(term.label)}%"
+                args += pattern
+                args += pattern
+                conditions += "(m.displayName LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM media_tag mtq WHERE mtq.mediaId = m.id AND mtq.tag LIKE ? ESCAPE '\\'))"
+            }
+            val result = conditions.joinToString(" OR ", "(", ")")
+            return if (term.negative) "NOT $result" else result
+        }
+        val selected = filter.selectedTags.map(String::trim).filter(String::isNotEmpty).distinct()
+        val excluded = filter.excludedTags.map(String::trim).filter(String::isNotEmpty).distinct()
+        val knownSelected = selected.mapNotNull(filter.tagTerms::get).distinct()
+        val knownExcluded = excluded.mapNotNull(filter.tagTerms::get).distinct()
+        val orTerms = ArrayList<String>()
+        for (term in knownSelected) {
+            if (filter.tagMatchMode == "or") orTerms += termCondition(term)
+            else clauses += termCondition(term)
+        }
+        val incTags = selected.filterNot { it in filter.tagTerms }
         if (incTags.isNotEmpty()) {
-            if (filter.tagMatchMode == "or" && incTags.size > 1) {
+            if (filter.tagMatchMode == "or") {
                 // OR：任意分块命中即可。
                 val parts = incTags.chunked(TAG_CHUNK).map { chunk ->
                     val placeholders = chunk.joinToString(",") { "?" }
                     args.addAll(chunk)
                     "EXISTS (SELECT 1 FROM media_tag mt WHERE mt.mediaId = m.id AND mt.tag IN ($placeholders))"
                 }
-                clauses += "(" + parts.joinToString(" OR ") + ")"
+                orTerms += parts
             } else {
                 // AND：每个标签一条 EXISTS，逐条命中；标签数由 MAX_TAG_FILTERS 约束。
                 incTags.forEach { tag ->
@@ -225,7 +302,9 @@ object MediaQueryBuilder {
             }
         }
 
-        val excTags = filter.excludedTags.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (orTerms.isNotEmpty()) clauses += orTerms.joinToString(" OR ", "(", ")")
+        for (term in knownExcluded) clauses += termCondition(term.copy(negative = true))
+        val excTags = excluded.filterNot { it in filter.tagTerms }
         if (excTags.isNotEmpty()) {
             // NOT：每个分块都必须不命中。
             excTags.chunked(TAG_CHUNK).forEach { chunk ->
@@ -236,14 +315,28 @@ object MediaQueryBuilder {
             }
         }
 
-        val trimmed = filter.query.trim()
-        if (trimmed.isNotEmpty()) {
-            val pattern = "%${escapeLike(trimmed)}%"
-            clauses += "(m.displayName LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM media_tag mtq WHERE mtq.mediaId = m.id AND mtq.tag LIKE ? ESCAPE '\\'))"
-            args += pattern
-            args += pattern
+        if (filter.queryTerms.isNotEmpty()) {
+            clauses += filter.queryTerms.map(::termCondition)
+        } else {
+            val trimmed = filter.query.trim()
+            if (trimmed.isNotEmpty()) {
+                val pattern = "%${escapeLike(trimmed)}%"
+                clauses += "(m.displayName LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM media_tag mtq WHERE mtq.mediaId = m.id AND mtq.tag LIKE ? ESCAPE '\\'))"
+                args += pattern
+                args += pattern
+            }
         }
-        if (filter.collapseClusterStacks) {
+        if (filter.collapseClusterStacks && filter.stackCoverIds != null && filter.query.isBlank() &&
+            filter.queryTerms.isEmpty() && filter.selectedTags.isEmpty() && filter.excludedTags.isEmpty()
+        ) {
+            // Only typed database IDs are inlined, so 1000+ folders do not exhaust SQLite bind slots.
+            val albums = filter.autoStackAlbumIds.filter { it > 0 }
+            val covers = filter.stackCoverIds.filter { it > 0 }
+            if (albums.isNotEmpty() && covers.isNotEmpty()) {
+                clauses += "(m.id IN (${covers.joinToString()}) OR m.id NOT IN " +
+                    "(SELECT mediaId FROM album_media WHERE albumId IN (${albums.joinToString()})))"
+            }
+        } else if (filter.collapseClusterStacks && !filter.hasActiveCriteria && filter.queryTerms.isEmpty()) {
             val autoIds = filter.autoStackAlbumIds.filter { it > 0 }.distinct()
             val autoClause = if (autoIds.isEmpty()) {
                 ""

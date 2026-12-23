@@ -35,9 +35,20 @@ object AiFeatureCodec {
      * 维度相同只是必要条件之一；维度不同则必然不兼容，任何余弦都无意义。
      * 调用方必须据此显式降级（标签搜索），不能把全 0 相似度包装成正常语义排序。
      */
+    fun validVector(bytes: ByteArray, dimensions: Int): Boolean {
+        if (bytes.size != dimensions * 2) return false
+        var nonzero = false
+        for (idx in 1 until bytes.size step 2) {
+            val high = bytes[idx].toInt() and 0x7f
+            if ((high and 0x7c) == 0x7c) return false
+            if (high != 0 || bytes[idx - 1].toInt() != 0) nonzero = true
+        }
+        return nonzero
+    }
+
     fun semanticSpaceCompatible(imageVec: ByteArray?, textQuery: FloatArray?): Boolean {
         if (imageVec == null || textQuery == null) return false
-        if (imageVec.size / 2 != textQuery.size) return false
+        if (imageVec.size != textQuery.size * 2) return false
         return textQuery.size == IMAGE_SEMANTIC_DIM
     }
 
@@ -78,21 +89,21 @@ object AiFeatureCodec {
 
     /** Computes dot/cosine similarity directly against a L2-normalized Float32 query without allocation. */
     fun cosineFloat16VsFloat(packed: ByteArray, queryNormalized: FloatArray): Float {
-        // v1.2.9：图向量改为主模型 emb_sem(768)，与语义塔文本向量(512)维度不再一致。
-        // 维度不匹配时直接返回 0，由上层优雅降级到标签匹配，严禁越界或错位点积。
-        if (packed.size / 2 != queryNormalized.size) return 0f
-        val dim = packed.size / 2
-        if (dim == 0) return 0f
-        var dot = 0f
-        var idx = 0
-        for (i in 0 until dim) {
-            val lo = packed[idx].toInt() and 0xFF
-            val hi = packed[idx + 1].toInt() and 0xFF
-            val half = ((hi shl 8) or lo).toShort()
-            dot += halfToFloat(half) * queryNormalized[i]
-            idx += 2
+        if (packed.size != queryNormalized.size * 2 || packed.isEmpty()) return 0f
+        var dot = 0.0
+        var normA = 0.0
+        var normB = 0.0
+        for (i in queryNormalized.indices) {
+            val lo = packed[2 * i].toInt() and 0xFF
+            val hi = packed[2 * i + 1].toInt() and 0xFF
+            val a = halfToFloat(((hi shl 8) or lo).toShort()).toDouble()
+            val b = queryNormalized[i].toDouble()
+            dot += a * b
+            normA += a * a
+            normB += b * b
         }
-        return dot
+        val scale = kotlin.math.sqrt(normA * normB)
+        return if (scale > 0.0 && scale.isFinite()) (dot / scale).coerceIn(-1.0, 1.0).toFloat() else 0f
     }
 
     fun cosineFloat16Pair(a: ByteArray, b: ByteArray): Float {
@@ -381,6 +392,12 @@ object AiFeatureCodec {
         val dHashA = readLongLE(a, 66)
         val dHashB = readLongLE(b, 66)
         return java.lang.Long.bitCount(dHashA xor dHashB) <= 1
+    }
+
+    fun nearDuplicateStructureMatches(a: ByteArray?, b: ByteArray?): Boolean {
+        if (a == null || b == null || a.size < 74 || b.size < 74) return false
+        val gradientDistance = java.lang.Long.bitCount(readLongLE(a, 66) xor readLongLE(b, 66))
+        return gradientDistance <= 10 && maskedBlockSimilarity(a, b) >= 0.87f
     }
 
     /**

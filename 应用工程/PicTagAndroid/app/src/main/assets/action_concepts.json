@@ -1,0 +1,162 @@
+{
+  "version": 1,
+  "status": "candidates",
+  "entries": [
+    {
+      "id": "nipple_play",
+      "name": "玩乳头",
+      "parents": [
+        "nipples"
+      ]
+    },
+    {
+      "id": "nipple_tweak",
+      "name": "捏乳头",
+      "parents": [
+        "nipple_play"
+      ]
+    },
+    {
+      "id": "nipple_pull",
+      "name": "拉扯乳头",
+      "parents": [
+        "nipple_play"
+      ]
+    },
+    {
+      "id": "licking_nipple",
+      "name": "舔乳头",
+      "parents": [
+        "nipple_play"
+      ]
+    },
+    {
+      "id": "bondage",
+      "name": "捆绑",
+      "parents": []
+    },
+    {
+      "id": "shibari",
+      "name": "绳缚",
+      "parents": [
+        "bondage",
+        "rope"
+      ]
+    },
+    {
+      "id": "breast_bondage",
+      "name": "胸部绳缚",
+      "parents": [
+        "bondage",
+        "breasts"
+      ]
+    },
+    {
+      "id": "ribbon_bondage",
+      "name": "丝带捆绑",
+      "parents": [
+        "bondage"
+      ]
+    },
+    {
+      "id": "gagged",
+      "name": "堵嘴",
+      "parents": [
+        "gag"
+      ]
+    },
+    {
+      "id": "leash_pull",
+      "name": "拉牵引绳",
+      "parents": [
+        "leash"
+      ]
+    },
+    {
+      "id": "petplay",
+      "name": "宠物扮演",
+      "parents": []
+    },
+    {
+      "id": "exhibitionism",
+      "name": "露出",
+      "parents": []
+    },
+    {
+      "id": "spanking",
+      "name": "打屁股",
+      "parents": []
+    },
+    {
+      "id": "tickling",
+      "name": "挠痒痒",
+      "parents": []
+    },
+    {
+      "id": "foot_tickling",
+      "name": "挠脚心",
+      "parents": [
+        "tickling",
+        "feet"
+      ]
+    },
+    {
+      "id": "tickling_armpits",
+      "name": "挠腋下",
+      "parents": [
+        "tickling",
+        "armpits"
+      ]
+    },
+    {
+      "id": "kiss",
+      "name": "接吻",
+      "parents": []
+    },
+    {
+      "id": "french_kiss",
+      "name": "舌吻",
+      "parents": [
+        "kiss"
+      ]
+    },
+    {
+      "id": "kissing_neck",
+      "name": "亲脖子",
+      "parents": [
+        "kiss"
+      ]
+    },
+    {
+      "id": "kissing_cheek",
+      "name": "亲脸颊",
+      "parents": [
+        "kiss"
+      ]
+    },
+    {
+      "id": "hug",
+      "name": "拥抱",
+      "parents": []
+    },
+    {
+      "id": "mutual_hug",
+      "name": "相拥",
+      "parents": [
+        "hug"
+      ]
+    },
+    {
+      "id": "hug_from_behind",
+      "name": "从背后抱",
+      "parents": [
+        "hug"
+      ]
+    },
+    {
+      "id": "holding_hands",
+      "name": "牵手",
+      "parents": []
+    }
+  ]
+}

@@ -42,8 +42,8 @@ class B2BusinessRulesTest {
     // ── 条漫硬规则 ────────────────────────────────────────────────────────
 
     @Test
-    fun singleTallImageIsWebtoonEvenWithoutGroup() {
-        // 单张 800×2400（2.2 以上）必须直接进条漫，不再要求凑够 2 张
+    fun singleTallImageIsNotAnOrganizableSeries() {
+        // Aspect ratio identifies a strip but cannot create a group by itself.
         val tall = media(1, 800, 2400)
         assertTrue(SeriesClusterDetector.isWebtoonAspect(tall))
 
@@ -53,11 +53,7 @@ class B2BusinessRulesTest {
             ignoredSignatures = emptySet(),
             aiFeatures = emptyMap(),
         )
-        assertTrue("单张长条漫必须产出候选", detected.isNotEmpty())
-        assertEquals(
-            com.pictag.app.data.SeriesClusterKind.VERTICAL_MANGA,
-            detected.first().kind,
-        )
+        assertTrue(detected.isEmpty())
     }
 
     @Test

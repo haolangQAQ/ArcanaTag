@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+import functools
+from collections import Counter
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterable
 
@@ -154,6 +156,43 @@ class TagRule:
     tag_type: str = "general"
 
 
+TOTAL_COUNTS = {
+    "no_humans": 0, "solo": 1, "e621_duo": 2, "e621_trio": 3, "multiple": None, "e621_group": None,
+}
+SUBSET_COUNTS = {
+    "1boy": 1, "1girl": 1, "2boys": 2, "2girls": 2, "3boys": 3, "3girls": 3,
+    "multiple_boys": 2, "multiple_girls": 2, "4boys": 4, "4girls": 4,
+}
+
+
+def resolve_counts(scores: dict[str, float], preferred: str | None = None) -> set[str]:
+    """Return conflicting automatic count IDs. User edits are applied separately."""
+    counts = [key for key in scores if key in TOTAL_COUNTS]
+    if not counts:
+        return set()
+    winner = preferred if preferred in counts else max(counts, key=scores.get)
+    rejected = set(counts) - {winner}
+    total = TOTAL_COUNTS[winner]
+    if total is not None:
+        subsets = [key for key in scores if key in SUBSET_COUNTS]
+        rejected.update(key for key in subsets if SUBSET_COUNTS[key] > total)
+        if total == 1 and subsets:
+            rejected.update(set(subsets) - {max(subsets, key=scores.get)})
+    return rejected
+
+
+def dominant_count(samples: list[dict], duration_ms: int) -> str | None:
+    hits = sorted((hit for hit in samples if hit["id"] in TOTAL_COUNTS), key=lambda hit: hit["ms"])
+    coverage: dict[str, int] = {}
+    left = 0
+    for index, hit in enumerate(hits):
+        right = (hit["ms"] + hits[index + 1]["ms"]) // 2 if index + 1 < len(hits) else duration_ms
+        key = hit["id"]
+        coverage[key] = coverage.get(key, 0) + max(1, right - left)
+        left = right
+    return max(coverage, key=coverage.get, default=None)
+
+
 @dataclass
 class MapResult:
     tags: list[str]
@@ -163,6 +202,7 @@ class MapResult:
     furry_context: bool
     low_confidence: bool
     raw_top_scores: list[tuple[str, float]] = field(default_factory=list)
+    concepts: list[dict] = field(default_factory=list)
 
 
 def apply_nude_detections(scores: dict[str, float], nude: dict[str, float]) -> None:
@@ -244,7 +284,13 @@ class TaxonomyMapper:
     """Maps raw Danbooru + JTP-3 model probabilities into PicTag's pure-Chinese tags."""
 
     def __init__(self, taxonomy_path: Path = TAXONOMY_PATH) -> None:
+        if not taxonomy_path.is_file():
+            raise FileNotFoundError(f"缺少 Android 运行时词表: {taxonomy_path}")
         raw = json.loads(taxonomy_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, list) or not all(
+            isinstance(row, dict) and "id" in row and "zh" in row for row in raw
+        ):
+            raise ValueError(f"运行时词表格式错误，预期为标签定义数组: {taxonomy_path}")
         defs: list[TagRule] = []
         for obj in raw:
             is_char = bool(obj.get("character", False))
@@ -266,6 +312,10 @@ class TaxonomyMapper:
                     tag_type=str(obj.get("tag_type") or default_type),
                 )
             )
+        duplicates = Counter(rule.zh for rule in defs)
+        labels = {"blindfold": "遮眼布", "eyepatch": "单眼眼罩"}
+        defs = [replace(rule, zh=labels.get(rule.id, f"{rule.zh} · {rule.id}"))
+                if duplicates[rule.zh] > 1 else rule for rule in defs]
         self.defs: list[TagRule] = defs
         self.by_id: dict[str, TagRule] = {d.id: d for d in defs}
         self.needed_danbooru: set[str] = {"explicit", *FURRY_PRIMARY_HINTS, *FURRY_SECONDARY_HINTS}
@@ -352,8 +402,7 @@ class TaxonomyMapper:
         else:
             furry_context = self._is_furry_context(scores, jtp)
 
-        delta, preset_max = SENSITIVITY_PRESETS.get(sensitivity.upper(), (0.0, 24))
-        limit = max(1, min(34, int(max_tags if max_tags is not None else preset_max)))
+        delta, _ = SENSITIVITY_PRESETS.get(sensitivity.upper(), (0.0, 24))
 
         matched: list[tuple[TagRule, float]] = []
         borderline: list[tuple[TagRule, float]] = []
@@ -424,17 +473,17 @@ class TaxonomyMapper:
         if file_name:
             combined.extend(self.filename_tags(file_name))
         combined.extend(matched)
+        conflicts = resolve_counts({rule.id: score for rule, score in combined})
+        combined = [(rule, score) for rule, score in combined if rule.id not in conflicts]
 
         merged: dict[str, float] = {}
         for d, conf in combined:
             merged[d.zh] = max(merged.get(d.zh, 0.0), float(conf))
-        if "白丝" in merged and "高弹运动裤" in merged:
-            merged.pop("白丝", None)
 
         for vlm_zh in self.normalize_vlm_tags(extra_vlm_tags):
             merged[vlm_zh] = max(merged.get(vlm_zh, 0.0), 0.72)
 
-        final_items = list(merged.items())[:limit]
+        final_items = list(merged.items())
         final_tags = [k for k, _ in final_items]
         final_conf = {k: round(v, 4) for k, v in final_items}
 
@@ -444,8 +493,6 @@ class TaxonomyMapper:
             if d.zh not in seen_border:
                 seen_border.add(d.zh)
                 border_zh.append((d.zh, round(conf, 4)))
-            if len(border_zh) >= 8:
-                break
 
         explicit_dan = float(scores.get("explicit", 0.0))
         explicit_jtp = float(jtp.get("explicit", 0.0))
@@ -474,4 +521,21 @@ class TaxonomyMapper:
             furry_context=furry_context,
             low_confidence=low_confidence,
             raw_top_scores=top_raw,
+            concepts=[
+                {"id": rule.id, "name": rule.zh, "score": round(float(score), 4), "source": "auto"}
+                for rule, score in combined if rule.zh in merged
+            ],
         )
+
+
+@functools.lru_cache(maxsize=1)
+def _load_runtime_mapper(revision: tuple[int, int]) -> TaxonomyMapper:
+    return TaxonomyMapper()
+
+
+def get_runtime_mapper() -> TaxonomyMapper:
+    try:
+        stamp = TAXONOMY_PATH.stat()
+    except FileNotFoundError as error:
+        raise FileNotFoundError("缺少 Android 应用资源中的运行时词表 taxonomy.json") from error
+    return _load_runtime_mapper((stamp.st_size, stamp.st_mtime_ns))

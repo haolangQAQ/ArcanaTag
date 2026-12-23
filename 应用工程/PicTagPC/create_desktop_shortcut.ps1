@@ -17,7 +17,7 @@ $s = $ws.CreateShortcut($lnk)
 $s.TargetPath = $exe
 $s.WorkingDirectory = $root
 $s.IconLocation = "$exe,0"
-$s.Description = "ArcanaTag 桌面端 v1.0.0 · 离线 AI 图库与手机同步"
+$s.Description = "ArcanaTag 桌面端 v1.1 · 离线 AI 图库与手机同步"
 $s.WindowStyle = 1
 $s.Save()
 

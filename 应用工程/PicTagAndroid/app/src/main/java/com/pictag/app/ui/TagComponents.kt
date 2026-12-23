@@ -73,6 +73,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pictag.app.data.TagCatalog
+import com.pictag.app.data.TagCategory
 import com.pictag.app.ui.theme.LocalPicTagAccents
 import com.pictag.app.ui.theme.PicTagTokens
 import kotlinx.coroutines.Dispatchers
@@ -85,6 +86,17 @@ internal enum class TagVisualKind {
     CHARACTER,
     COPYRIGHT,
     SPECIES,
+    ;
+
+    companion object {
+        /** 与 e621 数值类别一一映射：GENERAL↔0、COPYRIGHT↔3、CHARACTER↔4、SPECIES↔5。 */
+        fun fromCategory(category: TagCategory): TagVisualKind = when (category) {
+            TagCategory.GENERAL -> GENERAL
+            TagCategory.COPYRIGHT -> COPYRIGHT
+            TagCategory.CHARACTER -> CHARACTER
+            TagCategory.SPECIES -> SPECIES
+        }
+    }
 }
 
 internal data class TagPillPalette(
@@ -109,21 +121,18 @@ internal fun resolveTagVisualKind(
         .replace(TRAILING_COUNT_RE, "")
         .trim()
     if (clean.isEmpty()) return TagVisualKind.GENERAL
-    val catalogType = tagCatalog?.byZh?.get(clean)?.let { rule ->
-        if (rule.isCharacter) "character" else rule.tagType
+    val rule = tagCatalog?.byZh?.get(clean)
+    if (rule != null) {
+        // e621 数值类别是权威口径；旧字符串口径只在 catalog 未命中时按标签后缀回退。
+        return TagVisualKind.fromCategory(TagCategory.fromCode(rule.tagCategory))
     }
-    return when (catalogType) {
-        "character" -> TagVisualKind.CHARACTER
-        "copyright" -> TagVisualKind.COPYRIGHT
-        "species" -> TagVisualKind.SPECIES
-        else -> when {
-            clean.endsWith("里的角色）") || clean.endsWith("（角色）") -> TagVisualKind.CHARACTER
-            clean.endsWith("（作品名）") -> TagVisualKind.COPYRIGHT
-            clean.endsWith("（宝可梦）") ||
-                clean.endsWith("（数码宝贝）") ||
-                clean.endsWith("（幻兽帕鲁）") -> TagVisualKind.SPECIES
-            else -> TagVisualKind.GENERAL
-        }
+    return when {
+        clean.endsWith("里的角色）") || clean.endsWith("（角色）") -> TagVisualKind.CHARACTER
+        clean.endsWith("（作品名）") -> TagVisualKind.COPYRIGHT
+        clean.endsWith("（宝可梦）") ||
+            clean.endsWith("（数码宝贝）") ||
+            clean.endsWith("（幻兽帕鲁）") -> TagVisualKind.SPECIES
+        else -> TagVisualKind.GENERAL
     }
 }
 
@@ -219,7 +228,7 @@ internal fun DrawerTagFilter(
         delay(70)
         value = withContext(Dispatchers.Default) {
             if (tagCatalog != null) {
-                tagCatalog.search(query, limit = 24).map { it.zh }
+                tagCatalog.search(query, limit = 24).map(tagCatalog::labelFor)
             } else {
                 tagGroups.asSequence()
                     .flatMap { it.second.asSequence() }
@@ -870,7 +879,7 @@ internal fun TagEditorContent(
         delay(70)
         value = withContext(Dispatchers.Default) {
             if (tagCatalog != null) {
-                tagCatalog.search(query, limit = 24).map { it.zh }
+                tagCatalog.search(query, limit = 24).map(tagCatalog::labelFor)
             } else {
                 tagGroups.asSequence()
                     .flatMap { it.second.asSequence() }

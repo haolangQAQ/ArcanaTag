@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
 import android.graphics.Rect
 import android.media.ExifInterface
+import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
@@ -86,7 +87,7 @@ object PixelHash {
     private const val BAND_BUDGET_BYTES = 8 * 1024 * 1024
 
     /** 行带最大高度，避免窄图一次吃掉过多行。 */
-    private const val MAX_BAND_ROWS = 512
+    private const val MAX_BAND_ROWS = 2048
 
     sealed class Result {
         data class Ok(val hash: String, val width: Int, val height: Int) : Result()
@@ -95,7 +96,8 @@ object PixelHash {
     }
 
     /** 计算本地文件（已解密）的像素哈希。 */
-    fun compute(file: File): Result {
+    fun compute(file: File, checkCancelled: () -> Unit = {}): Result {
+        checkCancelled()
         if (!file.exists() || !file.canRead()) {
             return Result.Failed(PixelHashError.UNREADABLE)
         }
@@ -112,6 +114,7 @@ object PixelHash {
         return computeInternal(
             orientation = orientation,
             openStream = { FileInputStream(file) },
+            checkCancelled = checkCancelled,
         )
     }
 
@@ -121,9 +124,15 @@ object PixelHash {
      * [openStream] 每次调用都必须返回一个**新的**输入流，内部会多次打开
      * （EXIF、边界、分块解码）。
      */
-    fun computeFromStream(opener: () -> InputStream?): Result {
-        val first = runCatching { opener() }.getOrNull()
-            ?: return Result.Failed(PixelHashError.UNREADABLE)
+    fun computeFromStream(checkCancelled: () -> Unit = {}, opener: () -> InputStream?): Result {
+        checkCancelled()
+        val first = try {
+            opener() ?: return Result.Failed(PixelHashError.UNREADABLE)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return Result.Failed(PixelHashError.UNREADABLE)
+        }
         val gif = runCatching { first.use { GifHeaderParser.inspectStream(it) } }.getOrNull()
         if (gif != null && gif.isGif && gif.frameCount > 1) {
             return Result.Unsupported(PixelHashError.ANIMATED)
@@ -134,29 +143,30 @@ object PixelHash {
                 ExifInterface.ORIENTATION_NORMAL,
             ) ?: ExifInterface.ORIENTATION_NORMAL
         }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-        return computeInternal(orientation = orientation, openStream = opener)
+        return computeInternal(orientation = orientation, openStream = opener, checkCancelled = checkCancelled)
     }
 
     private fun computeInternal(
         orientation: Int,
         openStream: () -> InputStream?,
+        checkCancelled: () -> Unit = {},
     ): Result {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        val opened = runCatching { openStream() }.getOrNull()
-            ?: return Result.Failed(PixelHashError.UNREADABLE)
-        runCatching { opened.use { BitmapFactory.decodeStream(it, null, bounds) } }
-        val srcWidth = bounds.outWidth
-        val srcHeight = bounds.outHeight
-        if (srcWidth <= 0 || srcHeight <= 0) {
+        checkCancelled()
+        val decoder = try {
+            val input = openStream() ?: return Result.Failed(PixelHashError.UNREADABLE)
+            input.use { BitmapRegionDecoder.newInstance(it, false) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: OutOfMemoryError) {
+            return Result.Failed(PixelHashError.OUT_OF_MEMORY)
+        } catch (_: Exception) {
             return Result.Failed(PixelHashError.DECODE_FAILED)
-        }
-
-        val decoder = runCatching {
-            openStream()?.use { BitmapRegionDecoder.newInstance(it, false) }
-        }.getOrNull() ?: return Result.Failed(PixelHashError.DECODE_FAILED)
+        } ?: return Result.Failed(PixelHashError.DECODE_FAILED)
 
         return try {
-            hashDecoded(decoder, srcWidth, srcHeight, orientation)
+            hashDecoded(decoder, decoder.width, decoder.height, orientation, checkCancelled)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: OutOfMemoryError) {
             Result.Failed(PixelHashError.OUT_OF_MEMORY)
         } catch (e: InterruptedException) {
@@ -173,6 +183,7 @@ object PixelHash {
         srcWidth: Int,
         srcHeight: Int,
         orientation: Int,
+        checkCancelled: () -> Unit,
     ): Result {
         val swapped = orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
             orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
@@ -190,138 +201,65 @@ object PixelHash {
         digest.update(intBytes(outWidth))
         digest.update(intBytes(outHeight))
 
-        // 行带高度按源图宽度控制内存：band 字节 ≈ bandRows * 宽度 * 4。
-        val bytesPerRow = maxOf(srcWidth, srcHeight).toLong() * 4L
-        val bandRows = (BAND_BUDGET_BYTES / bytesPerRow.coerceAtLeast(4L))
+        val bandRows = (BAND_BUDGET_BYTES / (outWidth.toLong() * 4))
             .toInt()
             .coerceIn(1, MAX_BAND_ROWS)
+        var raw = IntArray(outWidth * minOf(bandRows, outHeight))
+        val encodedRow = ByteArray(outWidth * 4)
+        val reverseY = if (swapped) {
+            orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+                orientation == ExifInterface.ORIENTATION_TRANSVERSE
+        } else {
+            orientation == ExifInterface.ORIENTATION_FLIP_VERTICAL ||
+                orientation == ExifInterface.ORIENTATION_ROTATE_180
+        }
+        val reverseX = if (swapped) {
+            orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+                orientation == ExifInterface.ORIENTATION_TRANSVERSE
+        } else {
+            orientation == ExifInterface.ORIENTATION_FLIP_HORIZONTAL ||
+                orientation == ExifInterface.ORIENTATION_ROTATE_180
+        }
 
         var y = 0
         while (y < outHeight) {
-            if (Thread.currentThread().isInterrupted) {
-                return Result.Failed(PixelHashError.INTERRUPTED)
-            }
+            checkCancelled()
+            if (Thread.currentThread().isInterrupted) return Result.Failed(PixelHashError.INTERRUPTED)
             val rows = minOf(bandRows, outHeight - y)
-            val band = when (orientation) {
-                ExifInterface.ORIENTATION_FLIP_HORIZONTAL,
-                ExifInterface.ORIENTATION_ROTATE_180,
-                ExifInterface.ORIENTATION_FLIP_VERTICAL,
-                -> decodeHorizontalBand(decoder, srcWidth, srcHeight, orientation, y, rows)
-                ExifInterface.ORIENTATION_TRANSPOSE,
-                ExifInterface.ORIENTATION_ROTATE_90,
-                ExifInterface.ORIENTATION_TRANSVERSE,
-                ExifInterface.ORIENTATION_ROTATE_270,
-                -> decodeVerticalBand(decoder, srcWidth, srcHeight, orientation, y, rows)
-                else -> decodeHorizontalBand(decoder, srcWidth, srcHeight, orientation, y, rows)
-            } ?: return Result.Failed(PixelHashError.DECODE_FAILED)
-
-            val buffer = ByteArray(outWidth * 4)
-            for (row in 0 until rows) {
-                var idx = 0
-                val pixels = band[row]
-                for (x in 0 until outWidth) {
-                    val px = pixels[x]
-                    buffer[idx++] = ((px ushr 24) and 0xFF).toByte()
-                    buffer[idx++] = ((px ushr 16) and 0xFF).toByte()
-                    buffer[idx++] = ((px ushr 8) and 0xFF).toByte()
-                    buffer[idx++] = (px and 0xFF).toByte()
+            if (raw.size != rows * outWidth) raw = IntArray(rows * outWidth)
+            val start = if (reverseY) outHeight - y - rows else y
+            val rect = if (swapped) Rect(start, 0, start + rows, srcHeight) else Rect(0, start, srcWidth, start + rows)
+            val bitmap = decoder.decodeRegion(rect, BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inSampleSize = 1
+            }) ?: return Result.Failed(PixelHashError.DECODE_FAILED)
+            try {
+                if (bitmap.width != rect.width() || bitmap.height != rect.height()) {
+                    return Result.Failed(PixelHashError.DECODE_FAILED)
                 }
-                digest.update(buffer)
+                bitmap.getPixels(raw, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+            } finally {
+                bitmap.recycle()
+            }
+
+            for (row in 0 until rows) {
+                val bandY = if (reverseY) rows - 1 - row else row
+                var byteIndex = 0
+                for (x in 0 until outWidth) {
+                    val sourceX = if (reverseX) outWidth - 1 - x else x
+                    val offset = if (swapped) sourceX * rows + bandY else bandY * outWidth + sourceX
+                    val pixel = raw[offset]
+                    encodedRow[byteIndex++] = (pixel ushr 24).toByte()
+                    encodedRow[byteIndex++] = (pixel ushr 16).toByte()
+                    encodedRow[byteIndex++] = (pixel ushr 8).toByte()
+                    encodedRow[byteIndex++] = pixel.toByte()
+                }
+                digest.update(encodedRow)
             }
             y += rows
         }
         val hash = digest.digest().joinToString("") { "%02x".format(Locale.US, it) }
         return Result.Ok(hash = hash, width = outWidth, height = outHeight)
-    }
-
-    /**
-     * 方向 1/2/3/4：输出行与源行一一对应，按行带解码。
-     * 返回的行数组已按输出顺序（自上而下）排列，且已应用 x 方向映射。
-     */
-    private fun decodeHorizontalBand(
-        decoder: BitmapRegionDecoder,
-        srcWidth: Int,
-        srcHeight: Int,
-        orientation: Int,
-        outRowStart: Int,
-        rows: Int,
-    ): Array<IntArray>? {
-        val reverseRows = orientation == ExifInterface.ORIENTATION_ROTATE_180 ||
-            orientation == ExifInterface.ORIENTATION_FLIP_VERTICAL
-        val reverseCols = orientation == ExifInterface.ORIENTATION_FLIP_HORIZONTAL ||
-            orientation == ExifInterface.ORIENTATION_ROTATE_180
-
-        val srcStart = if (reverseRows) srcHeight - outRowStart - rows else outRowStart
-        val rect = Rect(0, srcStart.coerceAtLeast(0), srcWidth, (srcStart + rows).coerceAtMost(srcHeight))
-        if (rect.isEmpty) return null
-        val bitmap = runCatching {
-            decoder.decodeRegion(rect, BitmapFactory.Options().apply {
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-                inSampleSize = 1
-            })
-        }.getOrNull() ?: return null
-
-        return try {
-            val h = bitmap.height
-            val w = bitmap.width
-            if (w != srcWidth || h != rows) return null
-            val raw = IntArray(w * h)
-            bitmap.getPixels(raw, 0, w, 0, 0, w, h)
-            Array(rows) { outRow ->
-                val srcRow = if (reverseRows) h - 1 - outRow else outRow
-                val base = srcRow * w
-                IntArray(w) { x ->
-                    raw[base + if (reverseCols) w - 1 - x else x]
-                }
-            }
-        } finally {
-            runCatching { bitmap.recycle() }
-        }
-    }
-
-    /**
-     * 方向 5/6/7/8：输出行对应源列，按「源列带」解码后再转置。
-     */
-    private fun decodeVerticalBand(
-        decoder: BitmapRegionDecoder,
-        srcWidth: Int,
-        srcHeight: Int,
-        orientation: Int,
-        outRowStart: Int,
-        rows: Int,
-    ): Array<IntArray>? {
-        // 输出行 → 源列：6/5 为 sx = y；8/7 为 sx = srcWidth-1-y。
-        val reverseCols = orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
-            orientation == ExifInterface.ORIENTATION_TRANSVERSE
-        val srcStart = if (reverseCols) srcWidth - outRowStart - rows else outRowStart
-        val rect = Rect(srcStart.coerceAtLeast(0), 0, (srcStart + rows).coerceAtMost(srcWidth), srcHeight)
-        if (rect.isEmpty) return null
-        val bitmap = runCatching {
-            decoder.decodeRegion(rect, BitmapFactory.Options().apply {
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-                inSampleSize = 1
-            })
-        }.getOrNull() ?: return null
-
-        return try {
-            val w = bitmap.width
-            val h = bitmap.height
-            if (h != srcHeight || w != rows) return null
-            val raw = IntArray(w * h)
-            bitmap.getPixels(raw, 0, w, 0, 0, w, h)
-            // 输出宽 = srcHeight；输出行 outRow 的第 x 列取源像素。
-            val reverseRows = orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
-                orientation == ExifInterface.ORIENTATION_TRANSVERSE
-            Array(rows) { outRow ->
-                val srcCol = if (reverseCols) w - 1 - outRow else outRow
-                IntArray(srcHeight) { x ->
-                    val srcRow = if (reverseRows) srcHeight - 1 - x else x
-                    raw[srcRow * w + srcCol]
-                }
-            }
-        } finally {
-            runCatching { bitmap.recycle() }
-        }
     }
 
     private fun intBytes(value: Int): ByteArray = byteArrayOf(

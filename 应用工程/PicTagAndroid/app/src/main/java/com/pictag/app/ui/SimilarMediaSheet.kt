@@ -14,11 +14,9 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -27,18 +25,14 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CollectionsBookmark
-import androidx.compose.material.icons.filled.Compare
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -60,24 +54,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pictag.app.GalleryViewModel
 import com.pictag.app.data.Album
 import com.pictag.app.data.MediaItem
-import com.pictag.app.data.SeriesClusterDetector
 import com.pictag.app.data.SimilarRecommendation
 import com.pictag.app.data.toUi
 import com.pictag.app.ui.theme.PicTagType
 import kotlin.math.roundToInt
 
-/**
- * Single-image 「找相似」 bottom sheet with two AI views:
- * - Tab 0: Same Character / Art Style (`SigLIP2` + `WD/JTP3` sparse IDF)
- * - Tab 1: Same Composition / Alt-Art Diff (`C2` bubble-masked `4x4` + pHash)
- */
+/** 单图找相似只展示角色／画风和视觉近似；构图差分在相册整理。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SimilarMediaSheet(
@@ -92,8 +80,7 @@ internal fun SimilarMediaSheet(
     var loading by remember { mutableStateOf(true) }
     val similarGridState = rememberLazyGridState()
     var styleHits by remember { mutableStateOf<List<SimilarRecommendation>>(emptyList()) }
-    var compHits by remember { mutableStateOf<List<SimilarRecommendation>>(emptyList()) }
-    var exactHits by remember { mutableStateOf<List<SimilarRecommendation>>(emptyList()) }
+    var visualHits by remember { mutableStateOf<List<SimilarRecommendation>>(emptyList()) }
     var multiSelectMode by remember { mutableStateOf(false) }
     val checkedIds = remember { mutableStateMapOf<Long, Boolean>() }
     var showCreateAlbumInput by remember { mutableStateOf(false) }
@@ -101,33 +88,14 @@ internal fun SimilarMediaSheet(
 
     LaunchedEffect(target.id) {
         loading = true
-        // 视觉近似先算出来，差分桶必须排除它们（两者都不是"完全相同"证据）。
-        fun aspectOf(e: com.pictag.app.data.MediaEntity): Float =
-            if (e.width > 0 && e.height > 0) e.width.toFloat() / e.height else 0f
-        val exact = viewModel.findSimilarMedia(target.entity, maxDistance = 2)
-            .filter {
-                SeriesClusterDetector.P1Similarity.isExactDuplicate(
-                    aspectA = aspectOf(target.entity),
-                    aspectB = aspectOf(it.entity),
-                    phashDistance = it.distance,
-                )
-            }
-        val exactIds = exact.mapTo(HashSet()) { it.entity.id }
-        exactHits = exact.map {
-            SimilarRecommendation(it.entity, it.similarityPercent / 100f, "视觉近似 · pHash 接近")
-        }
         styleHits = viewModel.findSimilarByStyleOrCharacter(target.id, limit = 30)
-        compHits = viewModel.findSimilarByComposition(target.id, limit = 30)
-            .filter { it.entity.id !in exactIds }
-            .map { it.copy(reason = "差分参考 · 同构图局部变化") }
+        visualHits = viewModel.findSimilarMedia(target.entity, maxDistance = 2).map {
+            SimilarRecommendation(it.entity, it.similarityPercent / 100f, "已复核局部结构")
+        }
         loading = false
     }
 
-    val activeHits = when (selectedTab) {
-        0 -> styleHits
-        1 -> compHits
-        else -> exactHits
-    }
+    val activeHits = if (selectedTab == 0) styleHits else visualHits
     val activeSelectedIds = remember(checkedIds.size, checkedIds.toMap(), activeHits) {
         activeHits.map { it.entity.id }.filter { checkedIds[it] == true }
     }
@@ -143,8 +111,7 @@ internal fun SimilarMediaSheet(
             val movedIds = (listOf(target.id) + activeSelectedIds).toSet()
             when (selectedTab) {
                 0 -> styleHits = styleHits.filterNot { it.entity.id in movedIds }
-                1 -> compHits = compHits.filterNot { it.entity.id in movedIds }
-                else -> exactHits = exactHits.filterNot { it.entity.id in movedIds }
+                else -> visualHits = visualHits.filterNot { it.entity.id in movedIds }
             }
             checkedIds.clear()
         }
@@ -193,19 +160,17 @@ internal fun SimilarMediaSheet(
                 Tab(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
-                    text = { Text("同角色 / 画风 (${styleHits.size})") },
+                    text = {
+                        Text("同角色/画风", style = PicTagType.condensedPill, maxLines = 1)
+                    },
                     icon = { Icon(Icons.Filled.Palette, contentDescription = null, modifier = Modifier.size(16.dp)) },
                 )
                 Tab(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    text = { Text("差分参考 · 同构图局部变化 (${compHits.size})") },
-                    icon = { Icon(Icons.Filled.Compare, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                )
-                Tab(
-                    selected = selectedTab == 2,
-                    onClick = { selectedTab = 2 },
-                    text = { Text("视觉近似 (${exactHits.size})") },
+                    text = {
+                        Text("视觉近似", style = PicTagType.condensedPill, maxLines = 1)
+                    },
                     icon = { Icon(Icons.Filled.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp)) },
                 )
             }
@@ -222,7 +187,7 @@ internal fun SimilarMediaSheet(
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         CircularProgressIndicator()
                         Spacer(Modifier.height(10.dp))
-                        Text("正在离线比对画面风格、人物设定与局部构图…", style = MaterialTheme.typography.bodySmall)
+                        Text("正在比对图库…", style = MaterialTheme.typography.bodySmall)
                     }
                 }
             } else if (activeHits.isEmpty()) {
@@ -233,11 +198,8 @@ internal fun SimilarMediaSheet(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        when (selectedTab) {
-                            0 -> "暂未在图库中找到同风格或同角色作品（可先对图库完成全部模型识别后再试）"
-                            1 -> "暂未检测到同构图局部变化差分（换表情/换装/加字等）"
-                            else -> "暂未发现视觉近似图（pHash 接近，仅供参考，不可据此删除）"
-                        },
+                        if (selectedTab == 0) "未找到同角色或画风。完成打标后可再试。"
+                        else "没有通过局部结构检查的近似图",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -313,21 +275,14 @@ internal fun SimilarMediaSheet(
                                         )
                                     }
                                 }
-                                Column(modifier = Modifier.padding(6.dp)) {
-                                    Text(
-                                        item.name,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        style = MaterialTheme.typography.labelSmall,
-                                    )
-                                    Text(
-                                        hit.reason,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
-                                        color = MaterialTheme.colorScheme.primary,
-                                    )
-                                }
+                                Text(
+                                    item.name,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                                )
                             }
                         }
                     }

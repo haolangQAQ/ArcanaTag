@@ -93,6 +93,10 @@ class DatabaseMigrationTest {
                 AppDatabase.MIGRATION_12_13,
                 AppDatabase.MIGRATION_13_14,
                 AppDatabase.MIGRATION_14_15,
+                AppDatabase.MIGRATION_15_16,
+                AppDatabase.MIGRATION_16_17,
+                AppDatabase.MIGRATION_17_18,
+                AppDatabase.MIGRATION_18_19,
             )
             .allowMainThreadQueries()
             .build()
@@ -622,6 +626,40 @@ class DatabaseMigrationTest {
      * 3. 新写入的 `taggedAt` 能被排序 SQL 正确使用。
      */
     @Test
+    fun upgrades15Through17PreserveUserChoicesAndPendingWork() = runBlocking {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        for (version in 15..17) {
+            val file = "upgrade-$version-18.db"
+            createDatabaseAtVersion(context, file, version) { db ->
+                db.execSQL(
+                    """INSERT INTO media (id,displayName,mimeType,mediaType,encryptedName,sizeBytes,width,height,
+                        takenAt,importedAt,isR18,favorite,tagsJson,tagStatus,suppressedTagsJson,taggedAt)
+                        VALUES (1,'item.png','image/png','image','1.bin',123,10,10,10,11,1,1,'["旧名"]','done','["屏蔽"]',12)""",
+                )
+                db.execSQL("INSERT INTO media_tag(mediaId,tag,confidence,source) VALUES(1,'旧名',1.0,'manual')")
+                if (version >= 16) {
+                    db.execSQL("INSERT INTO tag_job VALUES('job','import',X'01',0,0,1,1,'open',50)")
+                    db.execSQL("INSERT INTO tag_job_item VALUES('job',1,'v','pending',NULL,1,5000,50)")
+                }
+            }
+            val db = openMigrated(context, file)
+            try {
+                val item = checkNotNull(db.mediaDao().get(1L))
+                assertTrue(item.favorite && item.isR18 && item.manualR18 == null && item.modelR18 == null)
+                assertEquals(listOf("屏蔽"), item.suppressedTagList())
+                assertEquals("manual", db.mediaDao().getMediaTags(1L).single().source)
+                if (version >= 16) {
+                    assertTrue(db.tagJobDao().openJobs().single().paused)
+                    assertEquals(5000L, db.tagJobDao().items("job").single().retryAt)
+                }
+            } finally {
+                db.close()
+                context.deleteDatabase(file)
+            }
+        }
+    }
+
+    @Test
     fun migrate14To15AddsTaggedAtAndKeepsUserData() = runBlocking {
         val context: Context = ApplicationProvider.getApplicationContext()
         val dbName = "pictag-migration-14-15-test.db"
@@ -701,6 +739,52 @@ class DatabaseMigrationTest {
 
             val schema15 = loadSchema(15)
             assertEquals(15, schema15.getInt("version"))
+        } finally {
+            roomDb.close()
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    @Test
+    fun migrate18To19AddsRatingStaleAndResetAutoRatingKeepsManualAndTags() = runBlocking {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val dbName = "pictag-migration-18-19-test.db"
+        createDatabaseAtVersion(context, dbName, 18) { db ->
+            db.execSQL(
+                """
+                INSERT INTO media(
+                    id, displayName, mimeType, mediaType, encryptedName, encryptedThumbName,
+                    sizeBytes, width, height, durationMs, takenAt, importedAt,
+                    isR18, favorite, tagsJson, tagStatus, contentHash, tagsUpdatedAt, trashedAt,
+                    needsReview, lowConfidenceTagsJson, perceptualHash, collectionsUpdatedAt,
+                    suppressedTagsJson, sourceUri, manualR18, modelR18, ratingEditedAt, ratingReview
+                ) VALUES(
+                    1, 'old_r18.jpg', 'image/jpeg', 'image', 'e.bin', NULL,
+                    2048, 800, 1200, NULL, 1000, 2000,
+                    1, 0, '["保留标签"]', 'done', 'hash-1', 7777, 0,
+                    0, '[]', NULL, 0, '[]', NULL, NULL, 1, 0, 0
+                )
+                """.trimIndent(),
+            )
+            db.execSQL("INSERT INTO media_tag(mediaId, tag, confidence, source) VALUES(1, '保留标签', 1.0, 'manual')")
+        }
+
+        val roomDb = openMigrated(context, dbName)
+        try {
+            val dao = roomDb.mediaDao()
+            val before = dao.get(1L)!!
+            assertFalse("迁移默认不是陈旧状态", before.ratingStale)
+            assertTrue(before.isR18)
+            assertEquals(19, loadSchema(19).getInt("version"))
+
+            dao.resetAutoRating(9000L)
+            val after = dao.get(1L)!!
+            assertFalse("重置自动分级后恢复全年龄", after.isR18)
+            assertNull(after.modelR18)
+            assertFalse(after.ratingReview)
+            assertFalse(after.ratingStale)
+            assertEquals("done", after.tagStatus)
+            assertEquals(listOf("保留标签"), after.tagList())
         } finally {
             roomDb.close()
             context.deleteDatabase(dbName)

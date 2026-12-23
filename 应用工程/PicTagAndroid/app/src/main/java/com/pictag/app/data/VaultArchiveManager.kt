@@ -78,6 +78,26 @@ object VaultArchiveManager {
     /** 归档密码最低长度（安全评审口径）。 */
     const val MIN_PASSWORD_LENGTH = 8
 
+    private fun exportFeatures(features: MediaAiFeatureEntity): ByteArray? {
+        val engine = when (features.visualEngineId) {
+            AiEngineRegistry.ID_MATTO_V1 -> "arcana-matto-v1-448"
+            AiEngineRegistry.ID_MATTO_V21 -> "arcana-matto-lite-384"
+            else -> return null
+        }
+        val data = JSONObject().put("engineId", engine)
+        val encoder = java.util.Base64.getEncoder()
+        features.siglipVec?.takeIf { AiFeatureCodec.validVector(it, 768) }?.let {
+            data.put("siglipVecB64", encoder.encodeToString(it))
+        }
+        features.dinov2Vec?.takeIf { AiFeatureCodec.validVector(it, 1024) }?.let {
+            data.put("dinov2VecB64", encoder.encodeToString(it))
+        }
+        features.sceneVectors?.takeIf { SceneVectors.decode(it) != null }?.let {
+            data.put("sceneVectorsB64", encoder.encodeToString(it))
+        }
+        return if (data.length() == 1) null else data.toString().toByteArray(Charsets.UTF_8)
+    }
+
     suspend fun exportArchive(
         output: OutputStream,
         password: String,
@@ -143,6 +163,7 @@ object VaultArchiveManager {
             val itemsArr = JSONArray()
             // 一次性批量读取标签，避免每个媒体一次查询（N+1）。
             val tagsByMedia = mediaDao.allMediaTags().groupBy { it.mediaId }
+            val conceptsByMedia = mediaDao.allConcepts().groupBy { it.mediaId }
             allMedia.forEach { e ->
                 val thumbExists = e.encryptedThumbName?.let { File(thumbDir, it).exists() } == true
                 val automaticTags = tagsByMedia[e.id].orEmpty()
@@ -161,6 +182,14 @@ object VaultArchiveManager {
                         put("takenAt", e.takenAt)
                         put("importedAt", e.importedAt)
                         put("isR18", e.isR18)
+                        e.manualR18?.let { put("manualR18", it) }
+                        e.modelR18?.let { put("modelR18", it) }
+                        put("ratingEditedAt", e.ratingEditedAt)
+                        put("conceptVersion", 1)
+                        put("concepts", conceptsByMedia[e.id].orEmpty().toConceptJson())
+                        if (e.ratingReview) put("ratingReview", true)
+                        put("sampledMs", JSONArray(e.sampledMsJson))
+                        put("timedTags", JSONArray(e.timedTagsJson))
                         put("favorite", e.favorite)
                         put("tags", JSONArray(e.tagList()))
                         put("manualTags", JSONArray(e.tagList().filterNot { it in automaticTags }))
@@ -192,6 +221,7 @@ object VaultArchiveManager {
             // Media & thumbnails are already JPEG/PNG/MP4 compressed; level 0 streams fast without CRC pre-scan.
             zipOut.setLevel(Deflater.NO_COMPRESSION)
             val nonClosingZip = NonClosingOutputStream(zipOut)
+            var batchFeatures = emptyMap<Long, MediaAiFeatureEntity>()
             allMedia.forEachIndexed { idx, e ->
                 context.ensureActive()
                 onProgress(idx, total, "加密打包 ${idx + 1}/${allMedia.size}：${e.displayName}")
@@ -226,6 +256,16 @@ object VaultArchiveManager {
                     throw IOException("无法备份「${e.displayName}」：${error.message ?: "读取媒体失败"}", error)
                 }
 
+                // Stream optional feature records separately to bound manifest memory on large libraries.
+                if (idx % 128 == 0) {
+                    val ids = allMedia.subList(idx, minOf(idx + 128, allMedia.size)).map { it.id }
+                    batchFeatures = mediaDao.archiveFeatures(ids).associateBy { it.mediaId }
+                }
+                batchFeatures[e.id]?.let(::exportFeatures)?.let { payload ->
+                    zipOut.putNextEntry(ZipEntry("features/$keyName.json"))
+                    zipOut.write(payload)
+                    zipOut.closeEntry()
+                }
                 val thumbName = e.encryptedThumbName
                 if (thumbName != null) {
                     val thumbFile = File(thumbDir, thumbName)
@@ -267,7 +307,10 @@ object VaultArchiveManager {
         var dbCommitted = false
 
         data class ParsedPcAiFeatures(
+            val engine: String,
+            val dinoVec: ByteArray?,
             val siglipVec: ByteArray?,
+            val sceneVectors: ByteArray?,
             val blockHash: ByteArray?,
             val faceCenterX: Float?,
             val faceCenterY: Float?,
@@ -276,6 +319,39 @@ object VaultArchiveManager {
             val aestheticScore: Float,
             val textRatio: Float,
         )
+
+        fun parseFeatures(ai: JSONObject, durationMs: Long): ParsedPcAiFeatures {
+            val engine = when (ai.optString("engineId")) {
+                "arcana-matto-v1-448", "arcana-matto-v1-448+fortuna" -> AiEngineRegistry.ID_MATTO_V1
+                "arcana-matto-lite-384" -> AiEngineRegistry.ID_MATTO_V21
+                else -> ""
+            }
+            fun vector(key: String, dim: Int): ByteArray? {
+                if (engine.isEmpty()) return null
+                return runCatching { java.util.Base64.getDecoder().decode(ai.optString(key)) }
+                    .getOrNull()?.takeIf { AiFeatureCodec.validVector(it, dim) }
+            }
+            val blkB64 = ai.optString("blockHashB64", "").trim()
+            fun optFloatOrNull(keyName: String): Float? =
+                if (ai.has(keyName) && !ai.isNull(keyName)) ai.optDouble(keyName).toFloat() else null
+            val scenes = if (engine.isBlank()) null else runCatching {
+                val bytes = java.util.Base64.getDecoder().decode(ai.optString("sceneVectorsB64"))
+                bytes.takeIf { SceneVectors.decode(it, durationMs) != null }
+            }.getOrNull()
+            return ParsedPcAiFeatures(
+                sceneVectors = scenes,
+                engine = engine,
+                siglipVec = vector("siglipVecB64", 768),
+                dinoVec = vector("dinov2VecB64", 1024),
+                blockHash = if (blkB64.isNotEmpty()) runCatching { java.util.Base64.getDecoder().decode(blkB64) }.getOrNull() else null,
+                faceCenterX = optFloatOrNull("faceCenterX"),
+                faceCenterY = optFloatOrNull("faceCenterY"),
+                faceBoxNorm = ai.optString("faceBoxNorm", "").takeIf { it.isNotBlank() },
+                faceCount = ai.optInt("faceCount", 0),
+                aestheticScore = ai.optDouble("aestheticScore", 0.0).toFloat(),
+                textRatio = ai.optDouble("textRatio", 0.0).toFloat(),
+            )
+        }
 
         data class PendingMeta(
             val displayName: String,
@@ -287,6 +363,13 @@ object VaultArchiveManager {
             val takenAt: Long,
             val importedAt: Long,
             val isR18: Boolean,
+            val manualR18: Boolean?,
+            val modelR18: Boolean?,
+            val ratingEditedAt: Long,
+            val concepts: List<MediaConceptRow>,
+            val ratingReview: Boolean,
+            val sampledMsJson: String,
+            val timedTagsJson: String,
             val favorite: Boolean,
             val tags: List<String>,
             val manualTags: Set<String>,
@@ -338,22 +421,7 @@ object VaultArchiveManager {
                                             .distinct()
                                     }
                                     val pcAiObj = o.optJSONObject("pcAiFeatures")
-                                    val parsedAi = pcAiObj?.let { ai ->
-                                        val sigB64 = ai.optString("siglipVecB64", "").trim()
-                                        val blkB64 = ai.optString("blockHashB64", "").trim()
-                                        fun optFloatOrNull(keyName: String): Float? =
-                                            if (ai.has(keyName) && !ai.isNull(keyName)) ai.optDouble(keyName).toFloat() else null
-                                        ParsedPcAiFeatures(
-                                            siglipVec = if (sigB64.isNotEmpty()) runCatching { java.util.Base64.getDecoder().decode(sigB64) }.getOrNull() else null,
-                                            blockHash = if (blkB64.isNotEmpty()) runCatching { java.util.Base64.getDecoder().decode(blkB64) }.getOrNull() else null,
-                                            faceCenterX = optFloatOrNull("faceCenterX"),
-                                            faceCenterY = optFloatOrNull("faceCenterY"),
-                                            faceBoxNorm = ai.optString("faceBoxNorm", "").takeIf { it.isNotBlank() },
-                                            faceCount = ai.optInt("faceCount", 0),
-                                            aestheticScore = ai.optDouble("aestheticScore", 0.0).toFloat(),
-                                            textRatio = ai.optDouble("textRatio", 0.0).toFloat(),
-                                        )
-                                    }
+                                    val parsedAi = pcAiObj?.let { parseFeatures(it, o.optLong("durationMs", 0L)) }
                                     metaByKey[key] = PendingMeta(
                                         displayName = o.optString("displayName", "restored_media"),
                                         mimeType = o.optString("mimeType", "image/jpeg"),
@@ -364,6 +432,13 @@ object VaultArchiveManager {
                                         takenAt = o.optLong("takenAt", System.currentTimeMillis()),
                                         importedAt = o.optLong("importedAt", System.currentTimeMillis()),
                                         isR18 = o.optBoolean("isR18", false),
+                                        manualR18 = o.opt("manualR18") as? Boolean,
+                                        modelR18 = o.opt("modelR18") as? Boolean,
+                                        ratingEditedAt = o.optLong("ratingEditedAt", if (o.has("manualR18")) o.optLong("tagsUpdatedAt") else 0L),
+                                        concepts = parseConceptRows(o.optJSONArray("concepts")),
+                                        ratingReview = o.optBoolean("ratingReview", false),
+                                        sampledMsJson = o.optJSONArray("sampledMs")?.toString() ?: "[]",
+                                        timedTagsJson = o.optJSONArray("timedTags")?.toString() ?: "[]",
                                         favorite = o.optBoolean("favorite", false),
                                         tags = strList("tags"),
                                         manualTags = strList(if (o.has("manualTags")) "manualTags" else "tags").toSet(),
@@ -376,6 +451,24 @@ object VaultArchiveManager {
                                         perceptualHash = o.optString("perceptualHash", "").takeIf { it.isNotBlank() },
                                         pcAiFeatures = parsedAi,
                                     )
+                                }
+                            }
+
+                            name.startsWith("features/") && name.endsWith(".json") -> {
+                                val key = name.removePrefix("features/").removeSuffix(".json")
+                                val meta = metaByKey[key]
+                                val buffer = ByteArray(20 * 1024 + 1)
+                                var used = 0
+                                while (used < buffer.size) {
+                                    val n = zipIn.read(buffer, used, buffer.size - used)
+                                    if (n < 0) break
+                                    used += n
+                                }
+                                if (meta != null && meta.pcAiFeatures == null && used < buffer.size) {
+                                    val obj = runCatching { JSONObject(String(buffer, 0, used, Charsets.UTF_8)) }.getOrNull()
+                                    if (obj != null) {
+                                        metaByKey[key] = meta.copy(pcAiFeatures = parseFeatures(obj, meta.durationMs ?: 0L))
+                                    }
                                 }
                             }
 
@@ -471,8 +564,28 @@ object VaultArchiveManager {
                             if (meta.favorite && !existing.favorite) {
                                 mediaDao.setFavoriteWithClock(existing.id, true, now)
                             }
-                            if (meta.isR18 && !existing.isR18) {
-                                mediaDao.setR18WithClock(existing.id, true, now)
+                            val concepts = database.mediaConceptDao()
+                            val prior = concepts.read(existing.id)
+                            val merged = (prior + meta.concepts).filter { it.displayName in mergedTags }
+                                .distinctBy { it.conceptId }.map { it.copy(mediaId = existing.id) }
+                            concepts.delete(existing.id)
+                            if (merged.isNotEmpty()) concepts.write(merged)
+                            if ((meta.sampledMsJson != "[]" || meta.modelR18 != null) && meta.taggedAt >= existing.taggedAt) {
+                                val stale = BinaryRating.stale(existing, TaggingResult(tags = emptyList(), isR18 = false, ratingReview = meta.ratingReview))
+                                mediaDao.updateTagEvidence(
+                                    existing.id, meta.ratingReview, stale,
+                                    meta.sampledMsJson.takeUnless { it == "[]" } ?: existing.sampledMsJson,
+                                    meta.timedTagsJson.takeUnless { it == "[]" } ?: existing.timedTagsJson,
+                                    meta.modelR18 ?: existing.modelR18,
+                                )
+                            }
+                            if (meta.ratingEditedAt > existing.ratingEditedAt ||
+                                (meta.manualR18 != null && existing.manualR18 == null && existing.ratingEditedAt == 0L)
+                            ) {
+                                if (meta.manualR18 != null) mediaDao.setR18WithClock(existing.id, meta.manualR18, meta.ratingEditedAt)
+                                else mediaDao.resetRating(existing.id, meta.ratingEditedAt)
+                            } else if (existing.manualR18 == null && meta.manualR18 == null && meta.isR18 && !existing.isR18) {
+                                mediaDao.setImportedRating(existing.id, true)
                             }
                             if (meta.displayName.isNotBlank() &&
                                 meta.displayName != "restored_media" &&
@@ -483,14 +596,22 @@ object VaultArchiveManager {
                             }
                             meta.pcAiFeatures?.let { ai ->
                                 val prevAi = mediaDao.getAiFeature(existing.id)
-                                var mask = (prevAi?.stageMask ?: 0) or 1
-                                val mergedSig = ai.siglipVec ?: prevAi?.siglipVec
+                                val engine = prevAi?.visualEngineId?.takeIf { it.isNotBlank() } ?: ai.engine
+                                val compatible = engine == ai.engine && engine.isNotBlank()
+                                val mergedSig = prevAi?.siglipVec?.takeIf { prevAi.visualEngineId == engine && AiFeatureCodec.validVector(it, 768) }
+                                    ?: ai.siglipVec?.takeIf { compatible }
+                                val mergedDino = prevAi?.dinov2Vec?.takeIf { prevAi.visualEngineId == engine && AiFeatureCodec.validVector(it, 1024) }
+                                    ?: ai.dinoVec?.takeIf { compatible }
+                                var mask = ((prevAi?.stageMask ?: 0) and (2 or 32).inv()) or 1
                                 if (mergedSig != null) mask = mask or 2
-                                if (meta.tagStatus == "done") mask = mask or 4
+                                if (mergedDino != null) mask = mask or 32
                                 mediaDao.upsertAiFeature(
-                                    MediaAiFeatureEntity(
-                                        mediaId = existing.id,
+                                    (prevAi ?: MediaAiFeatureEntity(mediaId = existing.id)).copy(
                                         siglipVec = mergedSig,
+                                        sceneVectors = prevAi?.sceneVectors?.takeIf { prevAi.visualEngineId == engine }
+                                            ?: ai.sceneVectors?.takeIf { compatible },
+                                        dinov2Vec = mergedDino,
+                                        visualEngineId = engine,
                                         wdJtpSparse = prevAi?.wdJtpSparse,
                                         blockHash = ai.blockHash ?: prevAi?.blockHash,
                                         faceCenterX = ai.faceCenterX ?: prevAi?.faceCenterX,
@@ -523,7 +644,13 @@ object VaultArchiveManager {
                             durationMs = meta.durationMs,
                             takenAt = meta.takenAt,
                             importedAt = meta.importedAt,
-                            isR18 = meta.isR18,
+                            isR18 = meta.manualR18 ?: meta.isR18,
+                            manualR18 = meta.manualR18,
+                            modelR18 = meta.modelR18,
+                            ratingEditedAt = meta.ratingEditedAt,
+                            ratingReview = meta.ratingReview,
+                            sampledMsJson = meta.sampledMsJson,
+                            timedTagsJson = meta.timedTagsJson,
                             favorite = meta.favorite,
                             tagsJson = tagsToJson(meta.tags),
                             tagStatus = meta.tagStatus,
@@ -542,15 +669,21 @@ object VaultArchiveManager {
                                 },
                             )
                         }
+                        if (meta.concepts.isNotEmpty()) {
+                            database.mediaConceptDao().write(meta.concepts.filter { it.displayName in meta.tags }.map { it.copy(mediaId = newId) })
+                        }
                         if (meta.pcAiFeatures != null || meta.tagStatus == "done") {
                             val ai = meta.pcAiFeatures
                             var mask = 1
                             if (ai?.siglipVec != null) mask = mask or 2
-                            if (meta.tagStatus == "done") mask = mask or 4
+                            if (ai?.dinoVec != null) mask = mask or 32
                             mediaDao.upsertAiFeature(
                                 MediaAiFeatureEntity(
                                     mediaId = newId,
                                     siglipVec = ai?.siglipVec,
+                                    sceneVectors = ai?.sceneVectors,
+                                    dinov2Vec = ai?.dinoVec,
+                                    visualEngineId = ai?.engine.orEmpty(),
                                     blockHash = ai?.blockHash,
                                     faceCenterX = ai?.faceCenterX,
                                     faceCenterY = ai?.faceCenterY,

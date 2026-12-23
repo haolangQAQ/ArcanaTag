@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "ArcanaTag 桌面端"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1"
 GITHUB_REPO_URL = "https://github.com/haolangQAQ/ArcanaTag"
 GITHUB_MODELS_URL = "https://github.com/haolangQAQ/Arcana-Models"
 
@@ -22,8 +22,6 @@ REPO_ROOT = PROJECT_ROOT.parent
 MODELS_DIR = PC_ROOT / "models"
 ANDROID_MODELS_DIR = PROJECT_ROOT / "PicTagAndroid" / "app" / "src" / "main" / "assets" / "models"
 TAXONOMY_PATH = PROJECT_ROOT / "PicTagAndroid" / "app" / "src" / "main" / "assets" / "taxonomy.json"
-if not TAXONOMY_PATH.is_file():
-    TAXONOMY_PATH = REPO_ROOT / "taxonomy.json"
 DEFAULT_ADB_PATH = PROJECT_ROOT / "PicTagAndroid" / "tools" / "android-sdk" / "platform-tools" / "adb.exe"
 
 DATA_DIR = PC_ROOT / "data"
@@ -42,6 +40,7 @@ DEFAULT_PORT = 18765
 
 _CUDA_DLL_INITIALIZED = False
 _CUDA_DLL_HANDLES: list[Any] = []
+_CUDA_DLL_LOCK = threading.Lock()
 
 
 def ensure_data_dirs() -> None:
@@ -62,14 +61,16 @@ def ensure_data_dirs() -> None:
 def ensure_cuda_dlls() -> Path | None:
     """Expose torch's bundled CUDA 12 / cuDNN 9 DLLs before importing onnxruntime."""
     global _CUDA_DLL_INITIALIZED
-    if _CUDA_DLL_INITIALIZED:
-        return None
-    _CUDA_DLL_INITIALIZED = True
-    try:
-        import torch  # noqa: WPS433
+    with _CUDA_DLL_LOCK:
+        if _CUDA_DLL_INITIALIZED:
+            return None
+        _CUDA_DLL_INITIALIZED = True
+        try:
+            import torch  # noqa: WPS433
 
-        torch_lib = Path(torch.__file__).resolve().parent / "lib"
-        if torch_lib.is_dir():
+            torch_lib = Path(torch.__file__).resolve().parent / "lib"
+            if not torch_lib.is_dir():
+                return None
             lib_str = str(torch_lib)
             cur_path = os.environ.get("PATH", "")
             if lib_str.lower() not in cur_path.lower():
@@ -77,19 +78,45 @@ def ensure_cuda_dlls() -> Path | None:
             if hasattr(os, "add_dll_directory"):
                 _CUDA_DLL_HANDLES.append(os.add_dll_directory(lib_str))
             return torch_lib
-    except Exception:
-        return None
-    return None
+        except Exception:
+            return None
+
+
+def adb_candidates() -> list[tuple[str, Path]]:
+    name = "adb.exe" if os.name == "nt" else "adb"
+    paths: list[tuple[str, Path]] = []
+    env_adb = os.environ.get("ADB_PATH", "").strip().strip('"')
+    if env_adb:
+        paths.append(("ADB_PATH", Path(env_adb).expanduser()))
+    paths.append(("项目自带", DEFAULT_ADB_PATH))
+    local_path = shutil.which("adb")
+    if local_path:
+        paths.append(("PATH", Path(local_path)))
+    for source in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        root = os.environ.get(source, "").strip()
+        if root:
+            paths.append((source, Path(root).expanduser() / "platform-tools" / name))
+    local = os.environ.get("LOCALAPPDATA", "").strip()
+    if local:
+        paths.append(("LocalAppData", Path(local) / "Android" / "Sdk" / "platform-tools" / name))
+    properties = PROJECT_ROOT / "PicTagAndroid" / "local.properties"
+    try:
+        for line in properties.read_text(encoding="utf-8-sig").splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() == "sdk.dir":
+                sdk = value.strip().replace(r"\:", ":").replace("\\\\", "\\").replace(r"\ ", " ")
+                paths.append(("local.properties", Path(sdk) / "platform-tools" / name))
+                break
+    except (OSError, UnicodeError):
+        pass
+    return paths
 
 
 def find_adb_path() -> str | None:
-    """Locate bundled adb.exe, ADB_PATH env, or system adb without network calls."""
-    env_adb = os.environ.get("ADB_PATH", "").strip()
-    if env_adb and Path(env_adb).is_file():
-        return env_adb
-    if DEFAULT_ADB_PATH.is_file():
-        return str(DEFAULT_ADB_PATH)
-    return shutil.which("adb")
+    for _, candidate in adb_candidates():
+        if candidate.is_file():
+            return str(candidate)
+    return None
 
 
 def get_model_search_roots(extra_dirs: list[str | Path] | None = None) -> list[Path]:
@@ -206,13 +233,13 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         note="支持自然语言描述直接搜图（中文/英文/日文对齐 768-d 语义空间）",
     ),
     ModelSpec(
-        key="marqo_nsfw",
-        name="Marqo NSFW（独立 R18 敏感度引擎）",
-        stage="R18 双路融合",
-        candidates=(("marqo_nsfw_384_q8.onnx",),),
-        license="Apache-2.0",
+        key="safety_s",
+        name="OwenElliott Safety S（全年龄 / R18）",
+        stage="内容分级",
+        candidates=(("image-safety-classifier-s.onnx",),),
+        license="MIT / Apache-2.0",
         optional=True,
-        note="与 Arcana 视觉头双路融合，精准判定 SFW / R18 分级",
+        note="本地二分级，视频孤立峰值结合相邻帧复核",
     ),
     ModelSpec(
         key="comic_bubble_det",

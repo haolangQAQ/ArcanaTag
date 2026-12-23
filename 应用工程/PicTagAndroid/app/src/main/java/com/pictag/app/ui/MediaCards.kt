@@ -43,7 +43,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -58,6 +60,7 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -65,6 +68,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pictag.app.GalleryViewModel
+import com.pictag.app.data.AiFeatureSummary
 import com.pictag.app.data.Album
 import com.pictag.app.data.MediaItem
 import com.pictag.app.data.trashDaysLeft
@@ -506,9 +510,9 @@ internal fun MediaCard(
                                 }
                             }
                         }
-                        if (item.tags.size > 2) {
+                        if (item.tagCount > 2) {
                             Text(
-                                "+${item.tags.size - 2}",
+                                "+${item.tagCount - 2}",
                                 style = PicTagType.monoNumber.copy(fontSize = 11.sp),
                                 color = MaterialTheme.colorScheme.primary,
                                 maxLines = 1,
@@ -824,7 +828,7 @@ internal fun MediaRow(
 }
 
 internal val LocalAiFeatureSummaries =
-    compositionLocalOf<Map<Long, com.pictag.app.data.AiFeatureSummary>> { emptyMap() }
+    compositionLocalOf<State<Map<Long, AiFeatureSummary>>> { mutableStateOf(emptyMap()) }
 
 /**
  * 网格里一个格子大概有多宽（像素）。
@@ -845,22 +849,26 @@ internal fun MediaThumb(
     viewModel: GalleryViewModel,
     modifier: Modifier = Modifier,
 ) {
-    val isFavorite = item.isFavoriteNow()
-    val targetPx = LocalThumbTargetPx.current
-    val syncCached = remember(item.id, item.entity.encryptedThumbName, targetPx) {
+    var measuredPx by remember { mutableStateOf(0) }
+    val targetPx = if (measuredPx > 0) measuredPx else LocalThumbTargetPx.current
+    val thumbName = item.entity.encryptedThumbName
+    val syncCached = remember(thumbName, targetPx) {
         viewModel.peekThumbnail(item.entity, targetPx)
     }
-    var asyncBitmap by remember(item.id, targetPx) { mutableStateOf<Bitmap?>(null) }
-    var finished by remember(item.id, targetPx) { mutableStateOf(syncCached != null) }
+    var asyncBitmap by remember(thumbName, targetPx) { mutableStateOf<Bitmap?>(null) }
+    var finished by remember(thumbName, targetPx) { mutableStateOf(thumbName == null || syncCached != null) }
 
     if (syncCached == null && !finished) {
-        LaunchedEffect(item.id, item.entity.encryptedThumbName, targetPx) {
+        LaunchedEffect(thumbName, targetPx) {
             asyncBitmap = viewModel.loadThumbnail(item.entity, targetPx)
             finished = true
         }
     }
 
-    val faceSummary = LocalAiFeatureSummaries.current[item.id]
+    val summaries = LocalAiFeatureSummaries.current
+    val faceSummary by remember(summaries, item.id) {
+        derivedStateOf { summaries.value[item.id] }
+    }
     val cropAlignment = remember(faceSummary?.faceCenterX, faceSummary?.faceCenterY) {
         val fx = faceSummary?.faceCenterX
         val fy = faceSummary?.faceCenterY
@@ -877,7 +885,11 @@ internal fun MediaThumb(
     val bitmap = syncCached ?: asyncBitmap
     val imageBitmap = remember(bitmap) { bitmap?.asImageBitmap() }
     Box(
-        modifier = modifier.background(MaterialTheme.colorScheme.surfaceContainer),
+        modifier = modifier.onSizeChanged { size ->
+            val width = size.width
+            val bucket = ((width + 31) / 32) * 32
+            if (measuredPx != bucket) measuredPx = bucket
+        }.background(MaterialTheme.colorScheme.surfaceContainer),
         contentAlignment = Alignment.Center,
     ) {
         if (imageBitmap != null) {

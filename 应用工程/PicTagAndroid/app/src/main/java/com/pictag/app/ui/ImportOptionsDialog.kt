@@ -110,8 +110,10 @@ internal fun ImportOptionsDialog(
     }
     var compressImages by remember { mutableStateOf(defaults.compressImages) }
     var profile by remember { mutableStateOf(defaults.profile) }
-    var sensitivity by remember { mutableStateOf(defaults.sensitivity) }
-    var maxTags by remember { mutableStateOf(defaults.clampedMaxTags) }
+    var importSensitivity by remember { mutableStateOf<TaggingSensitivity?>(null) }
+    var importTagLimit by remember { mutableStateOf<Int?>(null) }
+    val sensitivity = importSensitivity ?: defaults.sensitivity
+    val automaticTagLimit = importTagLimit ?: defaults.automaticTagLimit
     var includeCharacterTags by remember { mutableStateOf(defaults.includeCharacterTags) }
     var showCancelConfirm by remember { mutableStateOf(false) }
 
@@ -545,7 +547,7 @@ internal fun ImportOptionsDialog(
 
                         ExpandableSection(
                             title = "高级打标选项",
-                            subtitle = "画风偏好、标签上限 (${maxTags} 个)、芯片加速与抽帧",
+                            subtitle = "画风偏好、置信度阈值、芯片加速与抽帧",
                         ) {
                             Text(
                                 "画风偏好",
@@ -564,29 +566,16 @@ internal fun ImportOptionsDialog(
                                 modifier = Modifier.fillMaxWidth(),
                             )
 
-                            Text(
-                                "标签数量策略",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(top = 12.dp, bottom = 6.dp),
-                            )
-                            AntigravitySegmentedTrack(
-                                options = listOf(
-                                    TaggingSensitivity.STRICT to "精简",
-                                    TaggingSensitivity.BALANCED to "均衡",
-                                    TaggingSensitivity.RECALL to "丰富",
-                                ),
+                            TagDensitySelector(
                                 selected = sensitivity,
-                                onSelect = {
-                                    sensitivity = it
-                                    maxTags = it.maxTags
-                                },
-                                modifier = Modifier.fillMaxWidth(),
+                                onSelect = { importSensitivity = it },
+                                forImport = true,
                             )
+
                             AnimatedTagCountSlider(
-                                value = maxTags,
-                                onValueChange = { maxTags = it },
-                                modifier = Modifier.padding(top = 8.dp, bottom = 6.dp),
+                                value = automaticTagLimit,
+                                onValueChange = { importTagLimit = it },
+                                modifier = Modifier.padding(top = 10.dp),
                             )
 
                             Text(
@@ -613,11 +602,10 @@ internal fun ImportOptionsDialog(
                                 checked = includeCharacterTags,
                                 onCheckedChange = { includeCharacterTags = it },
                             )
-                            CompactImportSwitchRow(
-                                title = "视频与动图精简抽帧",
-                                subtitle = "加快长视频与动图处理速度（推荐）",
-                                checked = videoKeyframes,
-                                onCheckedChange = { videoKeyframes = it },
+                            Text(
+                                "视频与动图按每秒 1 帧采样（极短至少 3 帧，长视频最多 240 个基础帧，并按场景变化补充少量帧）。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             CompactImportSwitchRow(
                                 title = "跳过已有标签作品",
@@ -693,7 +681,7 @@ internal fun ImportOptionsDialog(
                                         compressImages = compressImages,
                                         profile = profile,
                                         sensitivity = sensitivity,
-                                        maxTags = maxTags,
+                                        automaticTagLimit = automaticTagLimit,
                                         includeCharacterTags = includeCharacterTags,
                                         enableFurryJtp = defaults.enableFurryJtp,
                                     ),

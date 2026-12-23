@@ -25,6 +25,10 @@ interface AlbumDao {
     @Query("SELECT * FROM albums ORDER BY createdAt ASC")
     suspend fun allAlbumsWithItemsOnce(): List<AlbumWithItems>
 
+    @Transaction
+    @Query("SELECT * FROM albums WHERE id = :albumId")
+    suspend fun albumWithItemsOnce(albumId: Long): AlbumWithItems?
+
     @Query("SELECT * FROM albums WHERE name = :name LIMIT 1")
     suspend fun findByName(name: String): AlbumEntity?
 
@@ -90,6 +94,9 @@ interface AlbumDao {
     @Query("DELETE FROM series_groups WHERE signature = :signature")
     suspend fun deleteSeriesGroup(signature: String)
 
+    @Query("DELETE FROM series_groups WHERE signature IN (:signatures)")
+    suspend fun deleteSeriesGroups(signatures: List<String>)
+
     /** 徽标只读持久化候选数：不在 Compose 组合过程中触发全库扫描（WP4 7.5）。 */
     @Query("SELECT COUNT(*) FROM series_groups")
     fun observeSeriesGroupCount(): Flow<Int>
@@ -97,6 +104,9 @@ interface AlbumDao {
     /** 用本次投影结果替换旧结果：早于 [cutoff] 的记录已不在当前候选中。 */
     @Query("DELETE FROM series_groups WHERE detectedAt < :cutoff")
     suspend fun deleteSeriesGroupsBefore(cutoff: Long)
+
+    @Query("SELECT * FROM album_media WHERE mediaId IN (:mediaIds)")
+    suspend fun seriesAlbumLinks(mediaIds: List<Long>): List<AlbumMediaCrossRef>
 
     @Query("SELECT mediaId FROM album_media WHERE albumId = :albumId")
     suspend fun mediaIdsForAlbum(albumId: Long): List<Long>
@@ -106,6 +116,9 @@ interface AlbumDao {
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun link(ref: AlbumMediaCrossRef)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun linkBatch(refs: List<AlbumMediaCrossRef>)
 
     @Query("DELETE FROM album_media WHERE albumId = :albumId AND mediaId = :mediaId")
     suspend fun unlink(albumId: Long, mediaId: Long)
